@@ -2,12 +2,12 @@
 # Source this file from .zshrc or .bashrc.
 safe-ai() (
     if [ "$#" -eq 0 ]; then
-        printf '%s\n' 'Użycie: safe-ai claude|codex|agy [argumenty]' >&2
+        printf '%s\n' 'Usage: safe-ai <claude|codex|agy> [args...]' >&2
         return 2
     fi
     bundle="${DLP_STACK_DIR:-$HOME/agent-dlp-proxy}/ca-bundle.pem"
     if [ ! -r "$bundle" ]; then
-        printf '%s\n' 'Brak pakietu CA. Uruchom start-stack.sh.' >&2
+        printf '%s\n' 'Missing CA bundle. Run start-stack.sh first.' >&2
         return 1
     fi
     if command -v cygpath >/dev/null 2>&1; then

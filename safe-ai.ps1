@@ -1,6 +1,6 @@
 ﻿$bundle = Join-Path $PSScriptRoot 'ca-bundle.pem'
-if (-not $args.Count) { throw 'Użycie: .\safe-ai.ps1 codex [argumenty]' }
-if (-not (Test-Path -LiteralPath $bundle)) { throw 'Brak pakietu CA. Uruchom stos.' }
+if (-not $args.Count) { throw 'Usage: .\safe-ai.ps1 <codex|claude|agy> [args...]' }
+if (-not (Test-Path -LiteralPath $bundle)) { throw 'Missing CA bundle. Start the stack first (stack.py start).' }
 
 $settings = @{
     HTTP_PROXY = 'http://127.0.0.1:8080'
