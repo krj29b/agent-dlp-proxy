@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  quality-gate:
+    name: Quality gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Create runtime and quality virtualenvs
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venv
+          uv venv --python 3.11 .quality-venv
+
+          dlp_python=.venv/bin/python
+          quality_python=.quality-venv/bin/python
+          if [[ -x .venv/Scripts/python.exe ]]; then
+            dlp_python=.venv/Scripts/python.exe
+            quality_python=.quality-venv/Scripts/python.exe
+          fi
+
+          uv pip install --python "$dlp_python" 'mitmproxy==12.3.1' psutil certifi
+
+          quality_pkgs=(
+            'unref==0.3.2' 'ruff==0.17.6' 'radon==6.0.1'
+            'pyright==1.1.414' 'coverage==7.17.5' 'pip-audit==2.10.1'
+          )
+          if [[ "$(uname -s)-$(uname -m)" == "Linux-aarch64" ]]; then
+            command -v shellcheck >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y shellcheck)
+          else
+            quality_pkgs+=('shellcheck-py==0.11.0.1')
+          fi
+          uv pip install --python "$quality_python" "${quality_pkgs[@]}"
+
+      - name: Run quality gate
+        shell: bash
+        run: |
+          quality_python=.quality-venv/bin/python
+          if [[ -x .quality-venv/Scripts/python.exe ]]; then
+            quality_python=.quality-venv/Scripts/python.exe
+          fi
+          "$quality_python" quality_gate.py
+
+      - name: Lint PowerShell scripts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -SkipPublisherCheck
+          $findings = Get-ChildItem -Filter *.ps1 | ForEach-Object {
+            Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error,Warning
+          }
+          if ($findings) {
+            $findings | Format-Table -AutoSize
+            exit 1
+          }
+          Write-Output "PASS: *.ps1 clean"
+
+  dependency-audit:
+    name: Dependency CVE audit (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install runtime venv and pip-audit
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venv
+          uv venv --python 3.11 .quality-venv
+          uv pip install --python .venv/bin/python 'mitmproxy==12.3.1' psutil certifi
+          uv pip install --python .quality-venv/bin/python 'pip-audit==2.10.1'
+
+      - name: Audit .venv dependencies
+        shell: bash
+        run: .quality-venv/bin/pip-audit --progress-spinner off --path .venv/lib/python3.12/site-packages
