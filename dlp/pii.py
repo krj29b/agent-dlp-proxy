@@ -10,11 +10,13 @@ from dlp.types import PRIO_PII, Span
 
 IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9_.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_.])")
 IPV6_PATTERN = re.compile(r"(?<![A-Za-z0-9_:])[0-9A-Fa-f:]{4,45}(?![A-Za-z0-9_:])")
-IPV4_DOC_NETS = (
+IPV4_IGNORED_NETS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
     ipaddress.IPv4Network("192.0.2.0/24"),
     ipaddress.IPv4Network("198.51.100.0/24"),
     ipaddress.IPv4Network("203.0.113.0/24"),
 )
+VERSION_PREFIX_OPS = frozenset({"==", ">=", "<=", "~=", "!="})
 IPV6_DOC_NET = ipaddress.IPv6Network("2001:db8::/32")
 IPV6_TWO_COLON_PREFIXES = ("fe80::", "fc", "fd", "20", "24", "26", "28", "2a", "2c")
 
@@ -62,12 +64,18 @@ IGNORED_USERNAMES = frozenset({
 })
 
 
+def _is_version_prefix(text: str, start: int) -> bool:
+    if start > 0 and text[start - 1] in "vV^~":
+        return True
+    return start >= 2 and text[start - 2:start] in VERSION_PREFIX_OPS
+
+
 def _is_masked_ipv4(raw: str, *, mask_private: bool) -> bool:
     try:
         addr = ipaddress.IPv4Address(raw)
     except ValueError:
         return False
-    if addr.is_loopback or addr.is_unspecified or any(addr in net for net in IPV4_DOC_NETS):
+    if addr.is_loopback or addr.is_unspecified or any(addr in net for net in IPV4_IGNORED_NETS):
         return False
     return mask_private or not addr.is_private
 
@@ -75,7 +83,7 @@ def _is_masked_ipv4(raw: str, *, mask_private: bool) -> bool:
 def _scan_ipv4(text: str, *, mask_private: bool) -> list[Span]:
     spans: list[Span] = []
     for match in IPV4_PATTERN.finditer(text):
-        if match.start() > 0 and text[match.start() - 1] in "vV":
+        if _is_version_prefix(text, match.start()):
             continue
         if _is_masked_ipv4(match.group(0), mask_private=mask_private):
             spans.append(Span(match.start(), match.end(), "IP_ADDRESS", PRIO_PII, 1.0))

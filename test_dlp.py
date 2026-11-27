@@ -315,6 +315,7 @@ class CodeFirstScannerTests(unittest.TestCase):
             ROOT / "dlp_headroom_addon.py",
             ROOT / "stack.py",
             ROOT / "quality_gate.py",
+            ROOT / "pyproject.toml",
             ROOT / "README.md",
             *sorted((ROOT / "dlp").glob("*.py")),
         ]

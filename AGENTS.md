@@ -13,13 +13,11 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 
 Run `.quality-venv/bin/python quality_gate.py --audit` periodically (or in CI) to also run `pip-audit` against `.venv` and `PSScriptAnalyzer` on `*.ps1` (if installed on Windows).
 
-Install the tools in a separate `.quality-venv` environment using Python 3.11.
+Install the tools in a separate `.quality-venv` environment using Python 3.11 (versions pinned in `pyproject.toml` under `[dependency-groups].quality`).
 
 ```bash
 uv venv --python 3.11 .quality-venv
-uv pip install --python .quality-venv/bin/python \
-  'unref==0.3.2' 'ruff==0.17.6' 'radon==6.0.1' \
-  'pyright==1.1.414' 'coverage==7.17.5' 'shellcheck-py==0.11.0.1' 'pip-audit==2.10.1'
+uv pip install --python .quality-venv/bin/python --group quality
 .quality-venv/bin/python quality_gate.py
 ```
 

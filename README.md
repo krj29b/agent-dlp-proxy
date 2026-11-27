@@ -86,12 +86,12 @@ if [[ -x .venv/Scripts/python.exe ]]; then
     headroom_python=.headroom-venv/Scripts/python.exe
 fi
 
-# Default code-first stack (fast, zero ML dependencies):
-uv pip install --python "$dlp_python" 'mitmproxy==12.3.1' psutil certifi
-uv pip install --python "$headroom_python" 'headroom-ai[proxy]==0.45.0'
+# Default code-first stack (fast, zero ML dependencies; versions pinned in pyproject.toml):
+uv pip install --python "$dlp_python" -r pyproject.toml
+uv pip install --python "$headroom_python" --group headroom
 
 # Optional: only needed if you enable Layer 4 prose NER (DLP_PROSE_NER=1):
-# uv pip install --python "$dlp_python" transformers 'optimum[onnxruntime]' torch
+# uv pip install --python "$dlp_python" -r pyproject.toml --extra prose
 
 "$dlp_python" test_dlp.py
 bash ./start-stack.sh

@@ -46,18 +46,11 @@ jobs:
             quality_python=.quality-venv/Scripts/python.exe
           fi
 
-          uv pip install --python "$dlp_python" 'mitmproxy==12.3.1' psutil certifi
-
-          quality_pkgs=(
-            'unref==0.3.2' 'ruff==0.17.6' 'radon==6.0.1'
-            'pyright==1.1.414' 'coverage==7.17.5' 'pip-audit==2.10.1'
-          )
+          uv pip install --python "$dlp_python" -r pyproject.toml
           if [[ "$(uname -s)-$(uname -m)" == "Linux-aarch64" ]]; then
             command -v shellcheck >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y shellcheck)
-          else
-            quality_pkgs+=('shellcheck-py==0.11.0.1')
           fi
-          uv pip install --python "$quality_python" "${quality_pkgs[@]}"
+          uv pip install --python "$quality_python" --group quality
 
       - name: Run quality gate
         shell: bash
@@ -101,8 +94,8 @@ jobs:
         run: |
           uv venv --python 3.12 .venv
           uv venv --python 3.11 .quality-venv
-          uv pip install --python .venv/bin/python 'mitmproxy==12.3.1' psutil certifi
-          uv pip install --python .quality-venv/bin/python 'pip-audit==2.10.1'
+          uv pip install --python .venv/bin/python -r pyproject.toml
+          uv pip install --python .quality-venv/bin/python --group audit
 
       - name: Audit .venv dependencies
         shell: bash
