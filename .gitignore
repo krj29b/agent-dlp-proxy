@@ -1,0 +1,14 @@
+.venv/
+.headroom-venv/
+.quality-venv/
+.python/
+.uv-cache/
+model-cache/
+.mitmproxy/
+__pycache__/
+.ruff_cache/
+.coverage*
+.build/
+logs/
+ca-bundle.pem
+dlp-policy.toml

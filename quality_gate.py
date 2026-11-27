@@ -1,0 +1,344 @@
+"""Run the project's static, type, coverage, script, and hygiene quality checks."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tokenize
+
+
+ROOT = Path(__file__).resolve().parent
+MAX_CC = 10
+MIN_BRANCH_COVERAGE = 85
+RUFF_RULES = "E4,E7,E9,F,B,S,UP"
+RUFF_PER_FILE_IGNORES = {
+    "test_dlp.py": ("S101", "S105", "S106"),
+}
+REQUIRED_GITIGNORE = ("dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/")
+FORBIDDEN_TRACKED_RE = re.compile(r"(?i)(?:^|/)(?:dlp-policy\.toml|ca-bundle\.pem|mitmproxy-ca\.pem|logs/|\.mitmproxy/|.*\.key$)")
+UNREF_INLINE_RE = re.compile(r"#\s*unref:\s*ignore\[([^\]]+)\]")
+NOQA_INLINE_RE = re.compile(r"#[ \t]*noqa:[ \t]*([A-Z0-9, \t]+)")
+TYPE_IGNORE_RE = re.compile(r"#[ \t]*type:[ \t]*ignore(?:\[([^\]]+)\])?")
+BACKTICK_RE = re.compile(r"`([^`]+)`")
+
+
+def tool(name: str) -> str | None:
+    scripts = Path(sysconfig.get_path("scripts"))
+    binary = scripts / (f"{name}.exe" if sys.platform == "win32" else name)
+    return str(binary) if binary.is_file() else shutil.which(name)
+
+
+def venv_python(env_name: str) -> Path:
+    folder = "Scripts" if sys.platform == "win32" else "bin"
+    binary = "python.exe" if sys.platform == "win32" else "python"
+    return ROOT / env_name / folder / binary
+
+
+def run(command, *, capture: bool = False, env: dict[str, str] | None = None):
+    try:
+        result = subprocess.run(  # noqa: S603
+            command, cwd=ROOT, capture_output=capture, encoding="utf-8",
+            errors="replace", check=False, env=env,
+        )
+    except OSError as exc:
+        print(f"{command[0]}: {exc}", file=sys.stderr)
+        return None
+    if capture and result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    return result
+
+
+def _passed_proc(result) -> bool:
+    return result is not None and result.returncode == 0
+
+
+def check_complexity(files, visit, add_inner_blocks) -> bool:
+    print(f"\n[Radon] CC <= {MAX_CC}", flush=True)
+    failed = False
+    for file in files:
+        try:
+            with tokenize.open(ROOT / file) as source:
+                blocks = add_inner_blocks(visit(source.read()))
+        except (OSError, SyntaxError, UnicodeError) as exc:
+            print(f"{file}: {exc}", file=sys.stderr)
+            failed = True
+            continue
+        for block in sorted(blocks, key=lambda item: item.lineno):
+            if block.complexity > MAX_CC:
+                print(f"{file}:{block.lineno}: {block.fullname}: CC {block.complexity} > {MAX_CC}")
+                failed = True
+    if not failed:
+        print(f"PASS: all blocks have CC <= {MAX_CC}")
+    return not failed
+
+
+def _normalize_path(raw: str) -> str:
+    return raw.replace("\\", "/").lstrip("./")
+
+
+def _extract_inline(text: str, norm: str) -> set[tuple[str, str, str]]:
+    found: set[tuple[str, str, str]] = set()
+    for tool_name, pattern in (("unref", UNREF_INLINE_RE), ("ruff", NOQA_INLINE_RE)):
+        for match in pattern.finditer(text):
+            for code in match.group(1).split(","):
+                if code.strip():
+                    found.add((tool_name, code.strip(), norm))
+    for match in TYPE_IGNORE_RE.finditer(text):
+        codes = match.group(1) or "type-ignore"
+        for code in codes.split(","):
+            if code.strip():
+                found.add(("pyright", code.strip(), norm))
+    return found
+
+
+def _collect_active_exceptions(files: list[str]) -> set[tuple[str, str, str]]:
+    active: set[tuple[str, str, str]] = set()
+    for file in files:
+        text = (ROOT / file).read_text(encoding="utf-8", errors="replace")
+        active.update(_extract_inline(text, _normalize_path(file)))
+    for file, codes in RUFF_PER_FILE_IGNORES.items():
+        norm = _normalize_path(file)
+        active.update(("ruff", code, norm) for code in codes)
+    return active
+
+
+def _parse_register_row(line: str) -> set[tuple[str, str, str]]:
+    cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+    if len(cells) < 4 or cells[0].lower() == "tool" or set(cells[0]) <= {"-", " "}:
+        return set()
+    rules = BACKTICK_RE.findall(cells[1])
+    scopes = BACKTICK_RE.findall(cells[2])
+    if not rules or not scopes:
+        return set()
+    tool_name = cells[0].lower()
+    file_scope = _normalize_path(scopes[0])
+    return {
+        (tool_name, code.strip(), file_scope)
+        for group in rules
+        for code in group.split(",")
+        if code.strip()
+    }
+
+
+def _parse_exception_register(agents_path: Path) -> set[tuple[str, str, str]]:
+    registered: set[tuple[str, str, str]] = set()
+    in_section = False
+    for line in agents_path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            in_section = line.strip().lower() == "## exception register"
+        elif in_section and line.startswith("|"):
+            registered.update(_parse_register_row(line))
+    return registered
+
+
+def check_exception_register(files: list[str]) -> bool:
+    print("\n[AGENTS.md] Exception register sync", flush=True)
+    agents_path = ROOT / "AGENTS.md"
+    if not agents_path.is_file():
+        print("AGENTS.md not found.", file=sys.stderr)
+        return False
+    active = _collect_active_exceptions(files)
+    registered = _parse_exception_register(agents_path)
+    missing = sorted(active - registered)
+    stale = sorted(registered - active)
+    for item in missing:
+        print(f"MISSING in AGENTS.md: {item[0]} {item[1]} in {item[2]}")
+    for item in stale:
+        print(f"STALE in AGENTS.md: {item[0]} {item[1]} in {item[2]}")
+    if not missing and not stale:
+        print(f"PASS: {len(active)} active exception(s) match AGENTS.md")
+        return True
+    return False
+
+
+def _run_ruff(ruff: str, files: list[str]) -> bool:
+    print(f"\n[Ruff] {RUFF_RULES}", flush=True)
+    cmd = [ruff, "check", "--isolated", "--no-fix", "--no-cache", "--select", RUFF_RULES]
+    for file, codes in RUFF_PER_FILE_IGNORES.items():
+        for code in codes:
+            cmd.extend(["--per-file-ignores", f"{file}:{code}"])
+    cmd.extend(["--", *files])
+    return _passed_proc(run(cmd))
+
+
+def _run_pyright(pyright: str) -> bool:
+    print("\n[Pyright] Static type check", flush=True)
+    cmd = [pyright, "--project", str(ROOT / "pyrightconfig.json")]
+    runtime_py = venv_python(".venv")
+    if runtime_py.is_file():
+        cmd.extend(["--pythonpath", str(runtime_py)])
+    return _passed_proc(run(cmd))
+
+
+def _run_shellcheck(shellcheck: str) -> bool:
+    print("\n[ShellCheck] *.sh", flush=True)
+    scripts = sorted(path.name for path in ROOT.glob("*.sh"))
+    if not scripts:
+        print("PASS: no shell scripts found")
+        return True
+    ok = _passed_proc(run([shellcheck, "-S", "warning", *scripts]))
+    if ok:
+        print(f"PASS: {len(scripts)} shell script(s) clean")
+    return ok
+
+
+def _run_branch_coverage() -> bool:
+    print(f"\n[Coverage] Branch coverage >= {MIN_BRANCH_COVERAGE}%", flush=True)
+    runtime_py = venv_python(".venv")
+    if not runtime_py.is_file():
+        print("Runtime .venv not found; cannot run coverage.", file=sys.stderr)
+        return False
+    quality_site = sysconfig.get_path("purelib")
+    cov_file = ROOT / ".coverage.quality-gate"
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{quality_site}{os.pathsep}{existing_pp}" if existing_pp else quality_site
+    env["COVERAGE_FILE"] = str(cov_file)
+    try:
+        ran = _passed_proc(run(
+            [str(runtime_py), "-m", "coverage", "run", "--branch", "--source=dlp,dlp_headroom_addon", "test_dlp.py"],
+            capture=True, env=env,
+        ))
+        if not ran:
+            print("FAIL: test_dlp.py failed under coverage", file=sys.stderr)
+            return False
+        report = run(
+            [str(runtime_py), "-m", "coverage", "report", "-m", "--omit=dlp/prose.py",
+             f"--fail-under={MIN_BRANCH_COVERAGE}"],
+            env=env,
+        )
+        return _passed_proc(report)
+    finally:
+        cov_file.unlink(missing_ok=True)
+
+
+def check_repo_hygiene() -> bool:
+    print("\n[Hygiene] Sensitive artifacts & .gitignore", flush=True)
+    gitignore = ROOT / ".gitignore"
+    if not gitignore.is_file():
+        print("FAIL: .gitignore missing", file=sys.stderr)
+        return False
+    entries = {line.strip() for line in gitignore.read_text(encoding="utf-8").splitlines()}
+    missing = [item for item in REQUIRED_GITIGNORE if item not in entries]
+    for item in missing:
+        print(f"MISSING in .gitignore: {item}")
+    tracked_bad = _check_git_tracked()
+    if not missing and not tracked_bad:
+        print("PASS: sensitive files protected")
+        return True
+    return False
+
+
+def _check_git_tracked() -> list[str]:
+    if not (ROOT / ".git").exists():
+        return []
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return []
+    result = run([git_bin, "ls-files"], capture=True)
+    if result is None or result.returncode != 0:
+        return []
+    bad = [line for line in result.stdout.splitlines() if FORBIDDEN_TRACKED_RE.search(line)]
+    for path in bad:
+        print(f"FORBIDDEN tracked file: {path}")
+    return bad
+
+
+def _venv_site_packages(env_name: str) -> Path | None:
+    if sys.platform == "win32":
+        candidate = ROOT / env_name / "Lib" / "site-packages"
+        return candidate if candidate.is_dir() else None
+    matches = sorted((ROOT / env_name / "lib").glob("python*/site-packages"))
+    return matches[0] if matches else None
+
+
+def _run_audit() -> bool:
+    print("\n[Audit] pip-audit (.venv)", flush=True)
+    pip_audit = tool("pip-audit")
+    site_packages = _venv_site_packages(".venv")
+    if not pip_audit or site_packages is None:
+        print("pip-audit or .venv site-packages unavailable.", file=sys.stderr)
+        return False
+    ok = _passed_proc(run([pip_audit, "--progress-spinner", "off", "--path", str(site_packages)]))
+    return ok and _run_pssa()
+
+
+def _run_pssa() -> bool:
+    if sys.platform != "win32":
+        return True
+    ps = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if not ps:
+        return True
+    check_cmd = "if (Get-Module -ListAvailable PSScriptAnalyzer) { exit 0 } else { exit 3 }"
+    probe = run([ps, "-NoProfile", "-Command", check_cmd], capture=True)
+    if probe is None or probe.returncode == 3:
+        print("\n[PSScriptAnalyzer] Skipped (module not installed)")
+        return True
+    print("\n[PSScriptAnalyzer] *.ps1", flush=True)
+    lint_cmd = (
+        "$r = Get-ChildItem -Filter *.ps1 | ForEach-Object { Invoke-ScriptAnalyzer -Path $_.FullName -Severity Error,Warning }; "
+        "if ($r) { $r | Format-Table -AutoSize; exit 1 } else { Write-Output 'PASS: *.ps1 clean' }"
+    )
+    return _passed_proc(run([ps, "-NoProfile", "-Command", lint_cmd]))
+
+
+def discover_files(unref: str) -> list[str]:
+    result = run([unref, "--show-files"], capture=True)
+    if result is None or result.returncode or not result.stdout.strip():
+        print("Could not discover Python sources with unref.", file=sys.stderr)
+        return []
+    return result.stdout.splitlines()
+
+
+def _resolve_tools():
+    raw_tools = {name: tool(name) for name in ("unref", "ruff", "pyright", "shellcheck")}
+    try:
+        from radon.complexity import add_inner_blocks, cc_visit
+    except ImportError:
+        print("Radon is unavailable. See AGENTS.md for setup.", file=sys.stderr)
+        return None
+    missing = [name for name, path in raw_tools.items() if not path]
+    if missing:
+        print(f"Missing quality tool(s): {', '.join(missing)}. See AGENTS.md for setup.", file=sys.stderr)
+        return None
+    tools: dict[str, str] = {name: path for name, path in raw_tools.items() if path}
+    return tools, add_inner_blocks, cc_visit
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--audit", action="store_true", help="Also run network/host audit checks (pip-audit, PSScriptAnalyzer)")
+    args = parser.parse_args()
+
+    resolved = _resolve_tools()
+    if resolved is None:
+        return 1
+    tools, add_inner_blocks, cc_visit = resolved
+    files = discover_files(tools["unref"])
+    if not files:
+        return 1
+
+    print("[unref] Dead code", flush=True)
+    checks = [
+        _passed_proc(run([tools["unref"], "--show-transitive"])),
+        _run_ruff(tools["ruff"], files),
+        check_complexity(files, cc_visit, add_inner_blocks),
+        _run_pyright(tools["pyright"]),
+        _run_shellcheck(tools["shellcheck"]),
+        _run_branch_coverage(),
+        check_exception_register(files),
+        check_repo_hygiene(),
+    ]
+    if args.audit:
+        checks.append(_run_audit())
+    passed = all(checks)
+    print("\nQuality gate: " + ("PASS" if passed else "FAIL"))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,15 @@
+{
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "basic",
+  "include": [
+    "dlp",
+    "dlp_headroom_addon.py",
+    "stack.py",
+    "quality_gate.py",
+    "test_dlp.py"
+  ],
+  "extraPaths": [
+    ".quality-venv/Lib/site-packages",
+    ".quality-venv/lib/python3.11/site-packages"
+  ]
+}

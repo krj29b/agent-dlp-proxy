@@ -1,0 +1,136 @@
+# agent-dlp-proxy
+
+Local code-first DLP and token-compression proxy stack for CLI coding agents (Claude Code, Codex, and Antigravity `agy`). The mitmproxy addon applies a **code-first, deterministic DLP engine** to JSON payloads before forwarding them to Headroom for context optimization, and restores original values whenever the provider returns the corresponding placeholders.
+
+```text
+CLI agent → mitmproxy (dlp/ code-first DLP) → Headroom → provider
+CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
+```
+
+| Port on `127.0.0.1` | Service | Supported model routes |
+| --- | --- | --- |
+| `8080` | mitmproxy | Entry point for CLI agents |
+| `8781` | Headroom for Anthropic | `api.anthropic.com` for Messages and token counting |
+| `8782` | Headroom for OpenAI | `api.openai.com` for Chat Completions and Responses. `chatgpt.com` for the Codex Responses backend |
+| `8783` | Headroom for Google | Gemini API and supported Cloud Code Assist routes |
+
+## Protection Layers
+
+The scanner in `dlp/` uses Python 3.11's standard library for its default layers (instant startup, no ML dependencies required):
+
+1. **Layer 1 — Code-aware secrets (`dlp/secrets.py`)**: PEM private keys, provider-prefixed API tokens (OpenAI, Anthropic, AWS, GitHub, GitLab, GCP, Slack, Stripe, HuggingFace, PyPI, npm, SendGrid, Age, Vault), header-validated JWTs, `Authorization` headers, URI credentials, JSON `SECRET_KEYS`, and context-gated assignment secrets (`password`, `hasło`, `api_key`, etc.) with filters for type hints, null/env/call expressions, and Git/SHA hashes.
+2. **Layer 2 — Validated structured PII (`dlp/pii.py`)**: IPv4/IPv6 (masking private + public IPs while allowing loopback `127.0.0.0/8`, `0.0.0.0`, `::1`, RFC 5737/3849 documentation ranges, version strings, and `::` code slices), emails, ISO 7064 mod-97 IBANs, Luhn-validated credit cards, checksum-validated Polish `PESEL` and `NIP`, formatted phone numbers, Polish legal suffixes (`Sp. z o.o.`, `Sp. k.`, `Sp. j.`), and local OS usernames in home-directory paths (`C:\Users\<user>`, `/home/<user>`, `/Users/<user>`).
+3. **Layer 3 — Local policy (`dlp/policy.py`, `dlp-policy.toml`)**: Optional gitignored TOML policy file (see `dlp-policy.example.toml`) for custom `deny_terms`, `internal_domains`, multi-word-safe `allow_terms`, and toggles for private IPs / local usernames.
+4. **Layer 4 — Optional prose-only NER (`dlp/prose.py`, OFF by default)**: Enable with `DLP_PROSE_NER=1` or `[prose_ner] enabled = true` in `dlp-policy.toml`. Calls `transformers` / ONNX models directly (no Presidio, `llm-guard`, or spaCy), strictly gated to non-code natural-language prose (skipping fenced/inline code, JSON/XML, diffs, stack traces, and line-numbered file reads) and restricted to `PERSON`, `ORGANIZATION`, and `LOCATION`.
+
+The addon restores values from the per-request mapping only in the response to the corresponding request. It forwards authorization headers and session cookies as received and tunnels traffic to separate OAuth sign-in domains. Headroom disables telemetry and the Kompress model while keeping its other optimizations active.
+
+## Running the stack
+
+Install the unified wrappers into your `PATH` (defaults to `~/bin`; override with `BIN_DIR=/path ./install-wrappers.sh` or `--bin-dir`):
+
+```bash
+./install-wrappers.sh
+```
+
+This installs `safe-codex`, `safe-claude`, `safe-agy`, `safe-ai-stats`, and `safe-ai-stop` (plus `.cmd` shims and Windows User `PATH` registration on Windows). They can be run from any project directory — they auto-start the stack if needed, set proxy and CA variables for the agent, print the session stats table on exit, and leave the stack running for fast subsequent launches:
+
+```bash
+safe-codex                # or safe-claude / safe-agy from any directory
+safe-ai-stats             # session tokens, compression, and DLP counts
+safe-ai-stop
+```
+
+You can also run the project scripts directly (`codex.sh`, `claude.sh`, `agy.sh`, `stats.sh`, `stop-stack.sh`) or manage the stack explicitly with `start-stack.sh` and `safe-ai`:
+
+```bash
+cd ~/agent-dlp-proxy
+./start-stack.sh
+safe-ai codex             # or safe-ai claude or safe-ai agy
+./stats.sh
+./stop-stack.sh
+```
+
+From PowerShell without Cygwin:
+
+```powershell
+Set-Location "$HOME\agent-dlp-proxy"
+.\.venv\Scripts\python.exe .\stack.py start
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\safe-ai.ps1 codex.cmd
+.\.venv\Scripts\python.exe .\stack.py stats
+.\.venv\Scripts\python.exe .\stack.py stop
+```
+
+### Customizing local policy
+
+Copy `dlp-policy.example.toml` to `dlp-policy.toml` (gitignored) or point `DLP_POLICY_FILE` to a custom path. To enable optional prose NER:
+
+```bash
+DLP_PROSE_NER=1 ./start-stack.sh
+```
+
+You can override the default prose NER models with any HuggingFace token-classification model (including commercial-friendly Apache-2.0/MIT models) via `DLP_PROSE_EN_MODEL` / `DLP_PROSE_PL_MODEL` or `[prose_ner]` in `dlp-policy.toml`.
+
+## Installation from scratch
+
+You need Python 3.12+ (for `.venv` with `mitmproxy 12+`), Python 3.11 (for `.headroom-venv`), `uv`, available ports `8080` and `8781–8783`, and network access for initial installation.
+
+```bash
+uv venv --seed --python 3.12 .venv
+uv venv --python 3.11 .headroom-venv
+
+dlp_python=.venv/bin/python
+headroom_python=.headroom-venv/bin/python
+if [[ -x .venv/Scripts/python.exe ]]; then
+    dlp_python=.venv/Scripts/python.exe
+    headroom_python=.headroom-venv/Scripts/python.exe
+fi
+
+# Default code-first stack (fast, zero ML dependencies):
+uv pip install --python "$dlp_python" 'mitmproxy==12.3.1' psutil certifi
+uv pip install --python "$headroom_python" 'headroom-ai[proxy]==0.45.0'
+
+# Optional: only needed if you enable Layer 4 prose NER (DLP_PROSE_NER=1):
+# uv pip install --python "$dlp_python" transformers 'optimum[onnxruntime]' torch
+
+"$dlp_python" test_dlp.py
+bash ./start-stack.sh
+```
+
+## CA certificate
+
+On its first start, mitmproxy generates a public certificate at `~/.mitmproxy/mitmproxy-ca-cert.pem`. The startup script creates `ca-bundle.pem` by combining the certificates from `certifi` with the local mitmproxy CA certificate. `safe-ai` configures the agent to use that bundle. Keep `mitmproxy-ca.pem` local because it contains the CA private key.
+
+If a client on macOS or Linux requires the certificate in the system trust store, run the appropriate command manually.
+
+**Ubuntu or Debian**
+
+```bash
+sudo install -m 0644 "$HOME/.mitmproxy/mitmproxy-ca-cert.pem" /usr/local/share/ca-certificates/ai-dlp-mitmproxy.crt && sudo update-ca-certificates
+```
+
+**macOS**
+
+```bash
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$HOME/.mitmproxy/mitmproxy-ca-cert.pem"
+```
+
+## Testing and troubleshooting
+
+- `python test_dlp.py` runs transport, mock mitmproxy hook, canary/round-trip, clean-code false-positive corpus, custom policy, and ReDoS latency tests without loading ML models.
+- `python test_dlp.py --transport-only` runs only transport and hook tests.
+- `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.
+- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyrightconfig.json`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally run `pip-audit` and optional `PSScriptAnalyzer`.
+- Run `./stats.sh` (or `python stack.py stats`) to inspect saved tokens, compression ratio, and DLP redaction counts from `logs/dlp-stats.json` (categories and counts only, never secret values).
+
+## Scope of protection
+
+- The filter covers HTTPS POST requests with JSON payloads only for the hosts and paths listed in [dlp_headroom_addon.py](dlp_headroom_addon.py). Unrecognized routes may pass through unfiltered. WebSocket traffic, traffic outside the proxy, and technical keys skipped during scanning fall outside the scope of protection.
+- The SSE buffer reconstructs a placeholder split across network chunks within the same event. A placeholder can remain masked if the model splits it across separate SSE events.
+- Default mode relies on deterministic secret patterns, validated structured PII, and local policy rules. Share only the data the agent may need for the task.
+
+## License
+
+This repository's code is licensed under the [MIT License](LICENSE).
+
+Default code-first mode does not load any ML models. If you opt into Layer 4 prose NER (`DLP_PROSE_NER=1`), third-party models downloaded at runtime are governed by their own licenses; the default cached English model (`Isotonic/deberta-v3-base_finetuned_ai4privacy_v2`) is licensed under **CC-BY-NC-4.0** (non-commercial use) and can be overridden via `DLP_PROSE_EN_MODEL` or `dlp-policy.toml`, while the default Polish model (`pczarnik/herbert-base-ner`) is licensed under **CC-BY-4.0**.

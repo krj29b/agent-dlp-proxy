@@ -1,0 +1,46 @@
+# Copy to dlp-policy.toml (gitignored) to customize local DLP policy.
+# Override location with DLP_POLICY_FILE=/path/to/dlp-policy.toml.
+
+# Mask local OS usernames in home-directory paths (C:\Users\<user>, /home/<user>, /Users/<user>).
+mask_local_usernames = true
+
+# Mask private RFC 1918 IP addresses (e.g. 192.168.x.x, 10.x.x.x).
+# Loopback (127.0.0.0/8, ::1), unspecified (0.0.0.0, ::), and RFC 5737/3849 doc IPs are always allowed.
+mask_private_ips = true
+
+# Terms never masked by policy or optional prose NER (case-insensitive, supports multi-word spans).
+allow_terms = [
+  "React", "Next.js", "Vue", "Angular", "Docker", "Kubernetes",
+  "Postgres", "PostgreSQL", "MySQL", "MongoDB", "Redis",
+  "Linux", "macOS", "Windows", "Python", "TypeScript", "JavaScript",
+  "Node", "Git", "GitHub", "AWS", "GCP", "Azure",
+  "Anthropic", "OpenAI", "Google", "Gemini", "Claude", "Codex", "Headroom",
+]
+
+# Internal domain suffixes to mask as [REDACTED_INTERNAL_DOMAIN_...].
+internal_domains = [
+  # "corp.internal",
+  # "acme.local",
+]
+
+# Custom sensitive terms grouped by redaction category.
+[deny_terms]
+ORGANIZATION = [
+  # "Acme Corp",
+]
+PERSON = [
+  # "Jan Kowalski",
+]
+PROJECT = [
+  # "Project Apollo",
+]
+
+# Optional Layer 4: prose-only NER (OFF by default; zero ML loaded at startup).
+# Can also be toggled with environment variables:
+#   DLP_PROSE_NER=1, DLP_ONNX=1, DLP_PROSE_EN_MODEL=..., DLP_PROSE_PL_MODEL=...
+[prose_ner]
+enabled = false
+threshold = 0.80
+use_onnx = true
+english_model = ""
+polish_model = ""

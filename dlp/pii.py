@@ -1,0 +1,270 @@
+"""Layer 2: Mathematically and structurally validated PII detection (stdlib only)."""
+
+from datetime import date
+import ipaddress
+import re
+
+from dlp.policy import Policy
+from dlp.types import PRIO_PII, Span
+
+
+IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9_.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_.])")
+IPV6_PATTERN = re.compile(r"(?<![A-Za-z0-9_:])[0-9A-Fa-f:]{4,45}(?![A-Za-z0-9_:])")
+IPV4_DOC_NETS = (
+    ipaddress.IPv4Network("192.0.2.0/24"),
+    ipaddress.IPv4Network("198.51.100.0/24"),
+    ipaddress.IPv4Network("203.0.113.0/24"),
+)
+IPV6_DOC_NET = ipaddress.IPv6Network("2001:db8::/32")
+IPV6_TWO_COLON_PREFIXES = ("fe80::", "fc", "fd", "20", "24", "26", "28", "2a", "2c")
+
+EMAIL_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24})(?![A-Za-z0-9._%+-])"
+)
+IGNORED_EMAIL_DOMAINS = frozenset({
+    "example.com", "example.org", "example.net", "localhost", "test.local", "users.noreply.github.com",
+})
+IMAGE_TLDS = frozenset({"png", "jpg", "jpeg", "gif", "svg", "webp", "ico"})
+
+IBAN_PATTERN = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30})(?![A-Za-z0-9])")
+IBAN_LENGTHS = {
+    "AL": 28, "AD": 24, "AT": 20, "AZ": 28, "BH": 22, "BE": 16, "BA": 20, "BR": 29, "BG": 22,
+    "CR": 22, "HR": 21, "CY": 28, "CZ": 24, "DK": 18, "DO": 28, "EE": 20, "FO": 18, "FI": 18,
+    "FR": 27, "GE": 22, "DE": 22, "GI": 23, "GR": 27, "GL": 18, "GT": 28, "HU": 28, "IS": 26,
+    "IE": 22, "IL": 23, "IT": 27, "JO": 30, "KZ": 20, "KW": 30, "LV": 21, "LB": 28, "LI": 21,
+    "LT": 20, "LU": 20, "MK": 19, "MT": 31, "MR": 27, "MU": 30, "MC": 27, "MD": 24, "ME": 22,
+    "NL": 18, "NO": 15, "PK": 24, "PS": 29, "PL": 28, "PT": 25, "QA": 29, "RO": 24, "SM": 27,
+    "SA": 24, "RS": 22, "SK": 24, "SI": 19, "ES": 24, "SE": 24, "CH": 21, "TN": 24, "TR": 26,
+    "AE": 23, "GB": 22, "UA": 29, "VG": 24,
+}
+
+CC_PATTERN = re.compile(r"(?<![A-Za-z0-9-])((?:\d[ -]?){12,18}\d)(?![A-Za-z0-9-])")
+PESEL_PATTERN = re.compile(r"(?<!\d)(\d{11})(?!\d)")
+NIP_PATTERN = re.compile(r"(?<!\d)(\d{10}|\d{3}-\d{2}-\d{2}-\d{3}|\d{3}-\d{3}-\d{2}-\d{2})(?!\d)")
+NIP_CONTEXT = re.compile(r"(?i)\b(?:nip|vat|tax|podat|regon|faktura|invoice)\b")
+INTL_PHONE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9+])(\+[1-9]\d{0,2}[ \t.-]?(?:\(\d{1,4}\)[ \t.-]?)?\d{2,4}(?:[ \t.-]?\d{2,4}){1,3})(?![A-Za-z0-9])"
+)
+LOCAL_PHONE_PATTERN = re.compile(
+    r"(?<!\d)(\(\d{2,3}\)[ \t.-]?\d{3}[ \t.-]?\d{3,4}|\d{3}[ \t.-]\d{3}[ \t.-]\d{3,4})(?!\d)"
+)
+PHONE_CONTEXT = re.compile(r"(?i)\b(?:phone|tel|telephone|telefon|mobile|cell|kom|call|fax)\b")
+POLISH_ORG_PATTERN = re.compile(
+    r"\b[A-ZĄĆĘŁŃÓŚŹŻ][\w.-]{1,40}(?:[ \t]+[A-ZĄĆĘŁŃÓŚŹŻ][\w.-]{0,40}){0,3}[ \t]+(?i:sp\.[ \t]*z[ \t]*o\.[ \t]*o\.|sp\.[ \t]*k\.|sp\.[ \t]*j\.)"
+)
+PATH_USER_PATTERNS = (
+    re.compile(r"(?i)(?:[A-Za-z]:)?[\\/]+Users[\\/]+([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=[\\/\s\"'`<>|:,;)\]}]|$)"),
+    re.compile(r"(?<![A-Za-z0-9_])/home/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=[/\s\"'`<>|:,;)\]}]|$)"),
+)
+IGNORED_USERNAMES = frozenset({
+    "public", "default", "default user", "all users", "shared", "root", "nobody",
+    "runner", "ubuntu", "vscode", "codespace", "node", "admin", "administrator",
+})
+
+
+def _is_masked_ipv4(raw: str, *, mask_private: bool) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(raw)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_unspecified or any(addr in net for net in IPV4_DOC_NETS):
+        return False
+    return mask_private or not addr.is_private
+
+
+def _scan_ipv4(text: str, *, mask_private: bool) -> list[Span]:
+    spans: list[Span] = []
+    for match in IPV4_PATTERN.finditer(text):
+        if match.start() > 0 and text[match.start() - 1] in "vV":
+            continue
+        if _is_masked_ipv4(match.group(0), mask_private=mask_private):
+            spans.append(Span(match.start(), match.end(), "IP_ADDRESS", PRIO_PII, 1.0))
+    return spans
+
+
+def _has_valid_ipv6_shape(raw: str) -> bool:
+    colons = raw.count(":")
+    if colons < 2:
+        return False
+    if sum(1 for group in raw.split(":") if group) < 2:
+        return False
+    return colons >= 3 or raw.lower().startswith(IPV6_TWO_COLON_PREFIXES)
+
+
+def _is_masked_ipv6(raw: str, *, mask_private: bool) -> bool:
+    if not _has_valid_ipv6_shape(raw):
+        return False
+    try:
+        addr = ipaddress.IPv6Address(raw)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_unspecified or addr in IPV6_DOC_NET:
+        return False
+    return mask_private or not addr.is_private
+
+
+def _scan_ipv6(text: str, *, mask_private: bool) -> list[Span]:
+    if text.count(":") < 2:
+        return []
+    spans: list[Span] = []
+    for match in IPV6_PATTERN.finditer(text):
+        if _is_masked_ipv6(match.group(0), mask_private=mask_private):
+            spans.append(Span(match.start(), match.end(), "IP_ADDRESS", PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_emails(text: str) -> list[Span]:
+    if "@" not in text:
+        return []
+    spans: list[Span] = []
+    for match in EMAIL_PATTERN.finditer(text):
+        email = match.group(1)
+        domain = email.rsplit("@", 1)[1].lower()
+        tld = domain.rsplit(".", 1)[1]
+        if domain in IGNORED_EMAIL_DOMAINS or tld in IMAGE_TLDS:
+            continue
+        spans.append(Span(match.start(1), match.end(1), "EMAIL_ADDRESS", PRIO_PII, 1.0))
+    return spans
+
+
+def _valid_iban(raw: str) -> bool:
+    compact = raw.replace(" ", "").replace("-", "")
+    expected = IBAN_LENGTHS.get(compact[:2])
+    if expected is None or len(compact) != expected:
+        return False
+    rearranged = compact[4:] + compact[:4]
+    digits = "".join(str(ord(ch) - 55) if ch.isalpha() else ch for ch in rearranged)
+    return int(digits) % 97 == 1
+
+
+def _valid_luhn(digits: str) -> bool:
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        num = int(ch)
+        if idx % 2 == 1:
+            num *= 2
+            if num > 9:
+                num -= 9
+        total += num
+    return total % 10 == 0
+
+
+def _valid_card_prefix(digits: str) -> bool:
+    length = len(digits)
+    if digits.startswith("4") and length in {13, 16, 19}:
+        return True
+    if length == 16 and (51 <= int(digits[:2]) <= 55 or 2221 <= int(digits[:4]) <= 2720):
+        return True
+    if length == 15 and digits[:2] in {"34", "37"}:
+        return True
+    return length == 16 and (digits.startswith("6011") or digits.startswith("65"))
+
+
+def _valid_pesel(digits: str) -> bool:
+    month_code = int(digits[2:4])
+    day = int(digits[4:6])
+    century_map = {0: 1900, 20: 2000, 40: 2100, 60: 2200, 80: 1800}
+    offset = (month_code // 20) * 20
+    month = month_code - offset
+    if offset not in century_map or not 1 <= month <= 12:
+        return False
+    try:
+        date(century_map[offset] + int(digits[:2]), month, day)
+    except ValueError:
+        return False
+    weights = (1, 3, 7, 9, 1, 3, 7, 9, 1, 3)
+    checksum = (10 - sum(int(d) * w for d, w in zip(digits[:10], weights, strict=True)) % 10) % 10
+    return checksum == int(digits[10])
+
+
+def _valid_nip(digits: str) -> bool:
+    weights = (6, 5, 7, 2, 3, 4, 5, 6, 7)
+    rem = sum(int(d) * w for d, w in zip(digits[:9], weights, strict=True)) % 11
+    return rem != 10 and rem == int(digits[9])
+
+
+def _scan_ibans(text: str) -> list[Span]:
+    return [
+        Span(match.start(1), match.end(1), "IBAN_CODE", PRIO_PII, 1.0)
+        for match in IBAN_PATTERN.finditer(text)
+        if _valid_iban(match.group(1))
+    ]
+
+
+def _scan_cards(text: str) -> list[Span]:
+    spans: list[Span] = []
+    for match in CC_PATTERN.finditer(text):
+        digits = re.sub(r"[ -]", "", match.group(1))
+        if _valid_card_prefix(digits) and _valid_luhn(digits):
+            spans.append(Span(match.start(1), match.end(1), "CREDIT_CARD", PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_pesels(text: str) -> list[Span]:
+    return [
+        Span(match.start(1), match.end(1), "PESEL", PRIO_PII, 1.0)
+        for match in PESEL_PATTERN.finditer(text)
+        if _valid_pesel(match.group(1))
+    ]
+
+
+def _scan_nips(text: str) -> list[Span]:
+    spans: list[Span] = []
+    for match in NIP_PATTERN.finditer(text):
+        raw = match.group(1)
+        digits = raw.replace("-", "")
+        if not _valid_nip(digits):
+            continue
+        is_unix_ts = "-" not in raw and 1_000_000_000 <= int(digits) <= 2_147_483_647
+        window = text[max(0, match.start() - 32):match.end() + 16]
+        if is_unix_ts and not NIP_CONTEXT.search(window):
+            continue
+        spans.append(Span(match.start(1), match.end(1), "NIP", PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_phones(text: str) -> list[Span]:
+    spans: list[Span] = []
+    if "+" in text:
+        for match in INTL_PHONE_PATTERN.finditer(text):
+            digit_count = sum(ch.isdigit() for ch in match.group(1))
+            if 9 <= digit_count <= 15:
+                spans.append(Span(match.start(1), match.end(1), "PHONE_NUMBER", PRIO_PII, 1.0))
+    if PHONE_CONTEXT.search(text):
+        for match in LOCAL_PHONE_PATTERN.finditer(text):
+            window = text[max(0, match.start() - 32):match.end() + 16]
+            if PHONE_CONTEXT.search(window):
+                spans.append(Span(match.start(1), match.end(1), "PHONE_NUMBER", PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_path_usernames(text: str) -> list[Span]:
+    if "Users" not in text and "users" not in text and "/home/" not in text:
+        return []
+    spans: list[Span] = []
+    for pattern in PATH_USER_PATTERNS:
+        for match in pattern.finditer(text):
+            username = match.group(1)
+            if username.lower() in IGNORED_USERNAMES or username.startswith("[REDACTED_"):
+                continue
+            spans.append(Span(match.start(1), match.end(1), "USERNAME", PRIO_PII, 1.0))
+    return spans
+
+
+def scan_pii(text: str, policy: Policy) -> list[Span]:
+    """Run all validated structured PII recognizers."""
+    spans = [
+        *_scan_ipv4(text, mask_private=policy.mask_private_ips),
+        *_scan_ipv6(text, mask_private=policy.mask_private_ips),
+        *_scan_emails(text),
+        *_scan_ibans(text),
+        *_scan_cards(text),
+        *_scan_pesels(text),
+        *_scan_nips(text),
+        *_scan_phones(text),
+    ]
+    for match in POLISH_ORG_PATTERN.finditer(text):
+        spans.append(Span(match.start(), match.end(), "ORGANIZATION", PRIO_PII, 1.0))
+    if policy.mask_local_usernames:
+        spans.extend(_scan_path_usernames(text))
+    return spans

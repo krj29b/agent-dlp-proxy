@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -lt 1 ]; then
+    printf '%s\n' 'Usage: run-agent.sh <codex|claude|agy> [args...]' >&2
+    exit 2
+fi
+
+agent="$1"
+shift
+
+case "$agent" in
+    codex|claude|agy) ;;
+    *)
+        printf 'Unsupported agent: %s (expected: codex, claude, agy)\n' "$agent" >&2
+        exit 2
+        ;;
+esac
+
+if ! command -v "$agent" >/dev/null 2>&1; then
+    printf 'Agent "%s" was not found in PATH.\n' "$agent" >&2
+    exit 127
+fi
+
+stack_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+python="$stack_dir/.venv/bin/python"
+if [[ -x "$stack_dir/.venv/Scripts/python.exe" ]]; then
+    python="$stack_dir/.venv/Scripts/python.exe"
+fi
+
+"$python" "$stack_dir/stack.py" ensure
+
+bundle="$stack_dir/ca-bundle.pem"
+if [ ! -r "$bundle" ]; then
+    printf 'Missing CA bundle: %s\n' "$bundle" >&2
+    exit 1
+fi
+if command -v cygpath >/dev/null 2>&1; then
+    bundle="$(cygpath -am "$bundle")"
+fi
+
+status=0
+(
+    export HTTP_PROXY=http://127.0.0.1:8080 HTTPS_PROXY=http://127.0.0.1:8080
+    export NO_PROXY=localhost,127.0.0.1
+    export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" no_proxy="$NO_PROXY"
+    export NODE_EXTRA_CA_CERTS="$bundle" SSL_CERT_FILE="$bundle" REQUESTS_CA_BUNDLE="$bundle"
+    "$agent" "$@"
+) || status=$?
+
+printf '\n' >&2
+"$python" "$stack_dir/stack.py" stats >&2 || true
+exit "$status"
