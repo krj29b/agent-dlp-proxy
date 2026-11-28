@@ -139,10 +139,27 @@ class TransportTests(unittest.TestCase):
             ("openai", 8782, {
                 "source": "live", "requests": 2, "compressed": 2,
                 "tokens_before": 1000, "tokens_saved": 250, "compression_pct": 25.0,
+                "saved_usd": 0.125,
             }),
         ]))
         self.assertIn("Tokens In", headroom_text)
         self.assertIn("25.00%", headroom_text)
+        self.assertIn("Saved $", headroom_text)
+        self.assertIn("$0.1250", headroom_text)
+
+    def test_stack_stats_watch_validates_and_stops_on_interrupt(self):
+        with self.assertRaises(RuntimeError):
+            stack.stats(watch=0)
+        printed: list[str] = []
+        with (
+            patch.object(stack, "format_stats_snapshot", return_value="SNAPSHOT"),
+            patch.object(stack.time, "sleep", side_effect=KeyboardInterrupt),
+            patch("builtins.print", side_effect=lambda *a, **kw: printed.append(str(a[0]))),
+        ):
+            stack.stats(watch=1.5)
+        self.assertEqual(len(printed), 1)
+        self.assertIn("SNAPSHOT", printed[0])
+        self.assertIn("every 1.5s", printed[0])
 
     def test_stack_ensure_starts_only_when_not_ready(self):
         with tempfile.TemporaryDirectory() as folder:

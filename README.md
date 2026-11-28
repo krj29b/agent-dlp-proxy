@@ -37,7 +37,8 @@ This installs `safe-codex`, `safe-claude`, `safe-agy`, `safe-ai-stats`, and `saf
 
 ```bash
 safe-codex                # or safe-claude / safe-agy from any directory
-safe-ai-stats             # session tokens, compression, and DLP counts
+safe-ai-stats             # session tokens, compression, saved $, and DLP counts
+safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --watch 1)
 safe-ai-stop
 ```
 

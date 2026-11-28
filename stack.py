@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import time
 from typing import Any
 from urllib.request import ProxyHandler, build_opener
@@ -268,27 +269,31 @@ def render_table(headers, rows, align_right=()):
 
 
 def format_headroom_stats(entries):
-    headers = ("Service", "Port", "Source", "Reqs", "Comp", "Tokens In", "Saved", "Ratio")
+    headers = ("Service", "Port", "Source", "Reqs", "Comp", "Tokens In", "Saved", "Ratio", "Saved $")
     rows = []
     total_req = total_comp = total_before = total_saved = 0
+    total_usd = 0.0
     for name, port, item in entries:
         if item is None:
-            rows.append((name, str(port), "offline", "-", "-", "-", "-", "-"))
+            rows.append((name, str(port), "offline", "-", "-", "-", "-", "-", "-"))
             continue
+        usd = float(item.get("saved_usd", 0.0))
         total_req += item["requests"]
         total_comp += item["compressed"]
         total_before += item["tokens_before"]
         total_saved += item["tokens_saved"]
+        total_usd += usd
         rows.append((
             name, str(port), item["source"], str(item["requests"]), str(item["compressed"]),
-            str(item["tokens_before"]), str(item["tokens_saved"]), f"{item['compression_pct']:.2f}%",
+            str(item["tokens_before"]), str(item["tokens_saved"]),
+            f"{item['compression_pct']:.2f}%", f"${usd:.4f}",
         ))
     total_pct = (total_saved * 100.0 / total_before) if total_before else 0.0
     rows.append((
         "total", "", "", str(total_req), str(total_comp),
-        str(total_before), str(total_saved), f"{total_pct:.2f}%",
+        str(total_before), str(total_saved), f"{total_pct:.2f}%", f"${total_usd:.4f}",
     ))
-    table, rule = render_table(headers, rows, align_right={1, 3, 4, 5, 6, 7})
+    table, rule = render_table(headers, rows, align_right={1, 3, 4, 5, 6, 7, 8})
     table.insert(-1, rule)
     return ["Headroom", *table]
 
@@ -312,21 +317,41 @@ def format_dlp_stats(path=DLP_STATS):
     return ["DLP", *table, f"Categories: {categories}"]
 
 
-def stats():
+def format_stats_snapshot() -> str:
     entries = [
         (name, port, headroom_live_stats(port) or headroom_log_stats(name))
         for name, port in HEADROOM_SERVICES
     ]
-    print("\n".join(format_headroom_stats(entries) + [""] + format_dlp_stats()))
+    return "\n".join(format_headroom_stats(entries) + [""] + format_dlp_stats())
+
+
+def stats(watch: float | None = None):
+    if watch is None:
+        print(format_stats_snapshot())
+        return
+    if watch <= 0:
+        raise RuntimeError("--watch interval must be greater than 0")
+    clear = "\x1b[2J\x1b[H" if sys.stdout.isatty() else ""
+    try:
+        while True:
+            header = f"agent-dlp-proxy stats ({time.strftime('%H:%M:%S')}, every {watch:g}s — Ctrl+C to stop)"
+            print(f"{clear}{header}\n\n{format_stats_snapshot()}", flush=True)
+            time.sleep(watch)
+    except KeyboardInterrupt:
+        return
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("start", "stop", "ensure", "stats"))
+    parser.add_argument(
+        "--watch", nargs="?", const=2.0, type=float, metavar="SECONDS",
+        help="Refresh stats continuously (stats action only; default: 2s)",
+    )
     args = parser.parse_args()
     try:
         if args.action == "stats":
-            stats()
+            stats(watch=args.watch)
         else:
             with stack_lock():
                 {"start": start, "stop": stop, "ensure": ensure}[args.action]()
