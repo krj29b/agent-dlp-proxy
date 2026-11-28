@@ -42,6 +42,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
     commands.add_parser("stop", help="Stop the stack")
+    commands.add_parser("restart", help="Stop owned services and start with the selected configuration")
+    status = commands.add_parser("status", help="Report the lifecycle state and protection")
+    status.add_argument("--json", action="store_true", help="Print versioned JSON")
     stats = commands.add_parser("stats", help="Show aggregate proxy statistics")
     stats.add_argument("--watch", nargs="?", const=2.0, type=float, metavar="SECONDS", help="Refresh stats (default: 2s)")
     stats.add_argument("--recent", type=int, default=8, metavar="COUNT", help="Show this many recent events (0 to hide)")
@@ -132,6 +135,29 @@ def _stats(watch: float | None, recent: int, config: RuntimeConfig) -> None:
     stack.stats(watch=watch, recent=recent, config=config)
 
 
+def _show_status(config: RuntimeConfig, json_output: bool) -> None:
+    report = stack.status(config)
+    if json_output:
+        print(json.dumps(report))
+        return
+    print(f"State {report['state']}")
+    print(f"Mode {report['mode'] or 'unknown'} (configured {report['configured_mode']})")
+    print("Protection " + str(report["protection"]).replace("_", " "))
+    if report["reason"]:
+        print(f"{report['reason']}. {report['remediation']}")
+    for component in report["components"]:
+        print(f"  {component['name']} on port {component['port']} {component['state']}")
+
+
+def _show_config(config: RuntimeConfig, json_output: bool) -> None:
+    data = {**config.settings(), "dlp_enabled": config.mode.dlp_enabled}
+    if json_output:
+        print(json.dumps({"schema_version": 1, **data}, sort_keys=True))
+    else:
+        for key, value in sorted(data.items()):
+            print(f"{key} = {value}")
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
     if args.command == "doctor":
@@ -142,17 +168,17 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "run":
         return _run_agent(args.agent, args.agent_args, config)
     if args.command == "config":
-        data = {**config.settings(), "dlp_enabled": config.mode.dlp_enabled}
-        if args.json:
-            print(json.dumps({"schema_version": 1, **data}, sort_keys=True))
-        else:
-            for key, value in sorted(data.items()):
-                print(f"{key} = {value}")
+        _show_config(config, args.json)
+    elif args.command == "status":
+        _show_status(config, args.json)
     elif args.command == "stats":
         _stats(args.watch, args.recent, config)
     else:
         with stack.stack_lock():
-            {"start": stack.start, "stop": stack.stop}[args.command](config)
+            if args.command == "stop":
+                stack.stop(config, warn=True)
+            else:
+                {"start": stack.start, "restart": stack.restart}[args.command](config)
     return 0
 
 

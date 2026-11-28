@@ -407,6 +407,7 @@ def running_stack(
                 configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
                 processes = stack.launch_services(
                     commands, env, config, quiet=protocol_probe, cwd=folder if protocol_probe else stack.ROOT,
+                    bounded_logs=False,
                 )
                 wait_for_fixture(processes, config)
                 yield RunningStack(folder, config.proxy_port, provider, {name: process for name, _port, process in processes})
@@ -432,6 +433,34 @@ def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_pro
 
 
 class FullStackTests(unittest.TestCase):
+    def test_managed_lifecycle_is_idempotent_and_restarts_only_owned_services(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dlp-lifecycle-") as temp:
+            folder = Path(temp)
+            config = fixture_config(folder, Mode.DLP_ONLY, stats_unavailable=False)
+            env = child_environment(folder, config, 0, None)
+            with (patch.object(stack, "STATE", folder / "processes.json"),
+                  patch.object(stack, "service_environment", return_value=env),
+                  patch.dict(os.environ, {"DLP_POLICY_FILE": env["DLP_POLICY_FILE"]}),
+                  redirect_stdout(StringIO()), redirect_stderr(warning := StringIO()), stack.stack_lock()):
+                self._assert_lifecycle_cycle(config, warning)
+
+    def _assert_lifecycle_cycle(self, config: RuntimeConfig, warning: StringIO) -> None:
+        try:
+            self.assertEqual(stack.status(config)["state"], "STOPPED")
+            stack.start(config)
+            current = stack.read_state(stack.STATE).processes
+            self.assertEqual(stack.status(config)["state"], "READY")
+            stack.start(config)
+            self.assertEqual(stack.read_state(stack.STATE).processes, current)
+            stack.restart(config)
+            self.assertIn("may interrupt active agent sessions", warning.getvalue())
+            self.assertNotEqual(stack.read_state(stack.STATE).processes, current)
+            self.assertEqual(stack.status(config)["state"], "READY")
+        finally:
+            stack.stop(config)
+        self.assertEqual(stack.status(config)["state"], "STOPPED")
+        self.assertFalse(stack.STATE.exists())
+
     def test_doctor_observes_json_and_sse_in_the_selected_mode(self) -> None:
         import agent_dlp
 

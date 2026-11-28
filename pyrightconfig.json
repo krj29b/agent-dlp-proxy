@@ -6,6 +6,8 @@
     "agent_dlp.py",
     "diagnostics.py",
     "runtime_config.py",
+    "service_runner.py",
+    "stack_state.py",
     "dlp_headroom_addon.py",
     "stack.py",
     "quality_gate.py",

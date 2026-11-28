@@ -1,8 +1,11 @@
 """Start and stop loopback services from Windows, Linux, or macOS."""
 
+from __future__ import annotations
+
 import argparse
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
+from dataclasses import replace
 import errno
 import json
 import os
@@ -12,16 +15,47 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.request import ProxyHandler, build_opener
 
 from dlp.policy import load_policy
-from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, ConfigError, RuntimeConfig, load_runtime_config
+from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, ConfigError, Mode, RuntimeConfig, load_runtime_config
+from stack_state import Phase, StackState, StateError, read_state, write_state
 
+if TYPE_CHECKING:
+    from psutil import Process
 
 ROOT = Path(__file__).resolve().parent
 STATE = DEFAULT_CONFIG.state_dir / "processes.json"
 PERF_RE = re.compile(r"\bPERF\b.*\btok_before=(\d+)\b.*\btotal_saved=(\d+)\b")
+STATUS_REMEDIES = {
+    "CA_BUNDLE_MISSING": "Restart the stack to regenerate the CA bundle.",
+    "COMPONENT_UNREADY": "Check the service logs, then restart the stack.",
+    "CONFIG_MISMATCH": "Restart to apply the selected configuration.",
+    "OPERATION_INTERRUPTED": "Stop any remaining owned services before starting the stack.",
+    "PORT_IN_USE": "Free the affected listener or choose a different port.",
+    "STALE_STATE": "Start the stack to replace stale process records.",
+    "START_FAILED": "Check the service logs and retry startup.",
+    "STATE_INVALID": "Check the local process registry before attempting cleanup.",
+    "STOP_FAILED": "Check the remaining owned services and retry shutdown.",
+}
+
+
+class ComponentStatus(TypedDict):
+    name: str
+    port: int
+    state: str
+
+
+class StatusReport(TypedDict):
+    schema_version: int
+    state: Phase
+    mode: Mode | None
+    configured_mode: Mode
+    protection: str
+    reason: str | None
+    remediation: str
+    components: list[ComponentStatus]
 
 
 def executable(environment, name):
@@ -37,13 +71,15 @@ def listening(port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-def ready(port: int, config: RuntimeConfig = DEFAULT_CONFIG, *, timeout: float = 1.0) -> bool:
+def ready(
+    port: int, config: RuntimeConfig = DEFAULT_CONFIG, *, timeout: float = 1.0, scanner_started: bool = False,
+) -> bool:
     try:
         if port == config.proxy_port:
             log = config.state_dir / "mitmdump.log"
-            return listening(port, min(0.25, timeout)) and config.mode.proxy_ready_message in log.read_text(
-                encoding="utf-8", errors="replace",
-            )
+            if not listening(port, min(0.25, timeout)):
+                return False
+            return scanner_started or config.mode.proxy_ready_message in log.read_text(encoding="utf-8", errors="replace")
         with build_opener(ProxyHandler({})).open(f"http://{LOOPBACK}:{port}/health", timeout=timeout) as response:
             return response.status == 200
     except OSError:
@@ -71,53 +107,53 @@ def stack_lock() -> Iterator[None]:
         yield
 
 
-def _process_records(value: object) -> list[dict[str, Any]]:
-    if not isinstance(value, list) or any(
-        not isinstance(item, dict)
-        or type(item.get("pid")) is not int
-        or item["pid"] <= 0
-        or type(item.get("created")) not in (int, float)
-        for item in value
-    ):
-        raise RuntimeError(f"Invalid stack process state in {STATE}")
-    return value
+def _identity(pid: int) -> dict[str, int | float]:
+    import psutil
+
+    return {"pid": pid, "created": psutil.Process(pid).create_time()}
 
 
-def _read_state() -> tuple[list[dict[str, Any]], str | None]:
+def _owned_process(item: dict[str, Any]) -> Process | None:
+    import psutil
+
     try:
-        saved = STATE.read_text(encoding="utf-8")
-        # Older versions could leave an empty file if interrupted during startup.
-        state = json.loads(saved) if saved.strip() else []
-    except FileNotFoundError:
-        return [], None
-    except (json.JSONDecodeError, UnicodeError) as exc:
-        raise RuntimeError(f"Invalid stack process state in {STATE}") from exc
-    if isinstance(state, list):
-        return _process_records(state), None
-    if isinstance(state, dict) and isinstance(state.get("config"), str):
-        return _process_records(state.get("processes")), state["config"]
-    raise RuntimeError(f"Invalid stack process state in {STATE}")
+        process = psutil.Process(item["pid"])
+        if process.create_time() == item["created"] and process.status() != psutil.STATUS_ZOMBIE:
+            return process
+    except psutil.NoSuchProcess:
+        pass
+    except psutil.AccessDenied:
+        raise StateError("Could not verify ownership of a recorded stack process.") from None
+    return None
 
 
-def _owned_processes(items: list[dict[str, Any]]) -> list[Any]:
+def _owned_processes(state: StackState) -> dict[int, Process]:
+    return {item["pid"]: process for item in state.processes if (process := _owned_process(item)) is not None}
+
+
+def _has_listener(owner: Process, port: int) -> bool:
     import psutil
 
-    processes = []
-    for item in items:
+    try:
+        processes = [owner, *owner.children(recursive=True)]
+    except (psutil.AccessDenied, psutil.NoSuchProcess):
+        return False
+    for process in processes:
         try:
-            process = psutil.Process(item["pid"])
-            if abs(process.create_time() - item["created"]) < 0.01:
-                processes.append(process)
-        except psutil.NoSuchProcess:
+            connections = process.net_connections(kind="tcp")
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
             continue
-    return processes
+        if any(connection.laddr == (LOOPBACK, port) and connection.status == psutil.CONN_LISTEN
+               for connection in connections):
+            return True
+    return False
 
 
-def stop(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+def _terminate(owners: Sequence[Process], config: RuntimeConfig) -> None:
     import psutil
 
     processes = []
-    for process in _owned_processes(_read_state()[0]):
+    for process in owners:
         processes.append(process)
         try:
             processes.extend(process.children(recursive=True))
@@ -131,42 +167,79 @@ def stop(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     grace = config.shutdown_timeout_seconds * (8 / 11)
     _, alive = psutil.wait_procs(processes, timeout=grace)
     for process in alive:
-        process.kill()
+        with suppress(psutil.NoSuchProcess):
+            process.kill()
     _, alive = psutil.wait_procs(alive, timeout=config.shutdown_timeout_seconds - grace)
     if alive:
         raise RuntimeError("Some stack processes could not be stopped")
+
+
+def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False) -> None:
+    state = read_state(STATE)
+    owners = list(_owned_processes(state).values())
+    if owners:
+        stopping = replace(state, phase=Phase.STOPPING, operator=_identity(os.getpid()), failure=None)
+        write_state(STATE, stopping)
+        if warn:
+            print("Stopping services may interrupt active agent sessions.", file=sys.stderr)
+        try:
+            _terminate(owners, config)
+        except BaseException:
+            write_state(STATE, replace(stopping, phase=Phase.FAILED, operator=None, failure="STOP_FAILED"))
+            raise
     STATE.unlink(missing_ok=True)
 
 
 def launch_services(
     services: Sequence[tuple[str, int, list[str]]], env: dict[str, str], config: RuntimeConfig = DEFAULT_CONFIG,
-    *, quiet: bool = False, cwd: Path = ROOT,
+    *, quiet: bool = False, cwd: Path = ROOT, bounded_logs: bool = True,
 ) -> list[tuple[str, int, subprocess.Popen[bytes]]]:
-    import psutil
-
-    options: dict[str, Any] = (
-        {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
-        if os.name == "nt" else {"start_new_session": True}
-    )
-    pids = []
+    creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     children = []
     config.state_dir.mkdir(parents=True, exist_ok=True)
-    STATE.parent.mkdir(parents=True, exist_ok=True)
+    state = StackState(config=config.fingerprint(), phase=Phase.STARTING,
+                       mode=config.mode, operator=_identity(os.getpid()))
+    write_state(STATE, state)
     for name, port, command in services:
         if name != "mitmdump":
             command = command + ["--port", str(port)]
-        output = nullcontext(subprocess.DEVNULL) if quiet else (config.state_dir / f"{name}.log").open("wb")
+        log_path = config.state_dir / f"{name}.log"
+        if not quiet and bounded_logs:
+            command = _bounded_command(name, command, log_path)
+        output = nullcontext(subprocess.DEVNULL) if quiet or bounded_logs else log_path.open("wb")
         with output as log:
             process = subprocess.Popen(  # noqa: S603
                 command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                env=env, cwd=cwd, **options,
+                env=env, cwd=cwd, text=False, creationflags=creationflags, start_new_session=os.name != "nt",
             )
-        pids.append({"pid": process.pid, "created": psutil.Process(process.pid).create_time()})
+        _record_service(state, name, port, process, config)
         children.append((name, port, process))
-        temporary = STATE.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"processes": pids, "config": config.fingerprint()}), encoding="utf-8")
-        temporary.replace(STATE)
     return children
+
+
+def _bounded_command(name: str, command: list[str], log: Path) -> list[str]:
+    if not Path(command[0]).is_file():
+        raise FileNotFoundError
+    env, entry_point = (".venv", "mitmdump") if name == "mitmdump" else (".headroom-venv", "headroom")
+    return [executable(env, "python"), str(ROOT / "service_runner.py"), str(log), entry_point, *command[1:]]
+
+
+def _record_service(
+    state: StackState, name: str, port: int, process: subprocess.Popen[bytes], config: RuntimeConfig,
+) -> None:
+    record = None
+    try:
+        record = {**_identity(process.pid), "name": name, "port": port}
+        state.processes.append(record)
+        write_state(STATE, state)
+    except BaseException:
+        owner = _owned_process(record) if record is not None else None
+        if owner is not None:
+            _terminate([owner], config)
+        elif process.poll() is None:
+            process.kill()
+            process.wait(timeout=config.shutdown_timeout_seconds)
+        raise
 
 
 def _pending_services(
@@ -177,9 +250,18 @@ def _pending_services(
         if process.poll() is not None:
             raise RuntimeError(f"{name} exited. See {config.state_dir / (name + '.log')}")
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not ready(port, config, timeout=min(1.0, remaining)):
+        if remaining <= 0 or not _service_ready(process.pid, port, config, min(1.0, remaining)):
             pending.append(name)
     return pending
+
+
+def _service_ready(pid: int, port: int, config: RuntimeConfig, timeout: float) -> bool:
+    import psutil
+
+    try:
+        return _has_listener(psutil.Process(pid), port) and ready(port, config, timeout=timeout)
+    except psutil.NoSuchProcess:
+        return False
 
 
 def wait_until_ready(
@@ -242,43 +324,145 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
         load_policy()
     import certifi
 
-    if _owned_processes(_read_state()[0]):
-        raise RuntimeError("Stack processes are already running. Stop the stack before starting it again.")
+    state = read_state(STATE)
+    owners = _owned_processes(state)
+    if owners:
+        if _health(config, state, owners)[0] == Phase.READY:
+            print("Stack already ready.")
+            return
+        raise RuntimeError("The stack has running services. Check status before restarting.")
     for port in config.ports:
         if listening(port):
+            write_state(STATE, StackState(config=config.fingerprint(), mode=config.mode, phase=Phase.FAILED,
+                                          failure="PORT_IN_USE"))
             raise RuntimeError(f"Stack port {port} is already in use. Select another port or free the listener.")
-    STATE.unlink(missing_ok=True)
     try:
         wait_until_ready(launch_services(service_commands(config), service_environment(config), config), config)
         ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()
         config.ca_bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
+        write_state(STATE, replace(read_state(STATE), phase=Phase.READY, operator=None))
         print(f"Listening on {LOOPBACK} ports", *config.ports)
         print(config.mode.summary)
     except BaseException:
         stop(config)
+        write_state(STATE, StackState(config=config.fingerprint(), mode=config.mode, phase=Phase.FAILED,
+                                      failure="START_FAILED"))
         raise
 
 
-def _matching_processes(config: RuntimeConfig) -> int:
-    records, active_fingerprint = _read_state()
-    count = len(_owned_processes(records))
-    accepted = active_fingerprint == config.fingerprint() or (active_fingerprint is None and config == DEFAULT_CONFIG)
-    if count and not accepted:
-        raise RuntimeError("Stack configuration changed. Stop the running stack and start it with the new configuration.")
-    return count
+def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+    if config.mode.dlp_enabled:
+        load_policy()
+    owners = _owned_processes(read_state(STATE))
+    for port in config.ports:
+        if listening(port) and not any(_has_listener(owner, port) for owner in owners.values()):
+            raise RuntimeError(f"Stack port {port} is already in use. Select another port or free the listener.")
+    stop(config, warn=True)
+    start(config)
+
+
+def _components(
+    config: RuntimeConfig, state: StackState, owners: dict[int, Process], *, probe: bool,
+) -> list[ComponentStatus]:
+    ports = {"mitmdump": config.proxy_port}
+    if config.mode.uses_headroom:
+        ports = {**config.headroom, **ports}
+    named = {item.get("name", name): item for name, item in zip(ports, state.processes, strict=False)}
+    return [
+        {"name": name, "port": port, "state": _component_state(
+            config, state, _component_owner(named.get(name), owners, port), port, probe,
+        )}
+        for name, port in ports.items()
+    ]
+
+
+def _component_owner(record: dict[str, Any] | None, owners: dict[int, Process], port: int) -> Process | None:
+    if record is None or record.get("port", port) != port:
+        return None
+    return owners.get(record["pid"])
+
+
+def _component_state(
+    config: RuntimeConfig, state: StackState, owner: Process | None, port: int, probe: bool,
+) -> str:
+    if not probe:
+        return "unverified"
+    if owner is None:
+        return "port_conflict" if listening(port) else "stopped"
+    if _has_listener(owner, port) and ready(port, config, scanner_started=state.phase == Phase.READY):
+        return "ready"
+    return "unready"
+
+
+def _matches(config: RuntimeConfig, state: StackState) -> bool:
+    if state.mode is not None and state.mode != config.mode:
+        return False
+    return state.config == config.fingerprint() or (state.config is None and config == DEFAULT_CONFIG)
+
+
+def _health(
+    config: RuntimeConfig, state: StackState, owners: dict[int, Process],
+) -> tuple[Phase, str | None, list[ComponentStatus]]:
+    phase = state.phase
+    if phase is not None and phase in (Phase.STARTING, Phase.STOPPING):
+        components = _components(config, state, owners, probe=False)
+        if state.operator is not None and _owned_process(state.operator) is not None:
+            return phase, None, components
+        return Phase.FAILED, "OPERATION_INTERRUPTED", components
+    if state.phase == Phase.FAILED:
+        return Phase.FAILED, state.failure, _components(config, state, owners, probe=False)
+    if owners and not _matches(config, state):
+        return Phase.DEGRADED, "CONFIG_MISMATCH", _components(config, state, owners, probe=False)
+    components = _components(config, state, owners, probe=True)
+    if not owners and state.phase is None:
+        return Phase.STOPPED, _stopped_reason(state, components), components
+    phase, reason = _ready_phase(config, components, len(owners))
+    return phase, reason, components
+
+
+def _stopped_reason(state: StackState, components: list[ComponentStatus]) -> str | None:
+    if any(component["state"] == "port_conflict" for component in components):
+        return "PORT_IN_USE"
+    return "STALE_STATE" if state.processes else None
+
+
+def _ready_phase(config: RuntimeConfig, components: list[ComponentStatus], owners: int) -> tuple[Phase, str | None]:
+    if owners != len(components) or any(component["state"] != "ready" for component in components):
+        return Phase.DEGRADED, "COMPONENT_UNREADY"
+    if not config.ca_bundle.is_file():
+        return Phase.DEGRADED, "CA_BUNDLE_MISSING"
+    return Phase.READY, None
+
+
+def status(config: RuntimeConfig = DEFAULT_CONFIG) -> StatusReport:
+    try:
+        state = read_state(STATE)
+        owners = _owned_processes(state)
+        phase, reason, components = _health(config, state, owners)
+    except (StateError, OSError):
+        state, owners = StackState(), {}
+        phase, reason, components = Phase.FAILED, "STATE_INVALID", _components(config, state, owners, probe=False)
+    mode = state.mode if reason == "CONFIG_MISMATCH" else state.mode or config.mode
+    protection = "disabled" if mode is not None and not mode.dlp_enabled else "unverified"
+    if phase == Phase.READY and mode is not None and mode.dlp_enabled:
+        protection = "enabled_on_mapped_routes"
+    return {
+        "schema_version": 1, "state": phase, "mode": mode, "configured_mode": config.mode,
+        "protection": protection, "reason": reason, "remediation": STATUS_REMEDIES.get(reason, "") if reason else "",
+        "components": components,
+    }
 
 
 def is_ready(config: RuntimeConfig) -> bool:
-    return (
-        _matching_processes(config) == len(config.ports)
-        and config.ca_bundle.is_file()
-        and all(ready(port, config) for port in config.ports)
-    )
+    return status(config)["state"] == Phase.READY
 
 
 def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
-    if not is_ready(config):
+    report = status(config)
+    if report["state"] == Phase.STOPPED:
         start(config)
+    elif report["state"] != Phase.READY:
+        raise RuntimeError(f"Stack is {report['state']} ({report['reason'] or 'operation in progress'}). Check agent-dlp status.")
     elif config.mode.dlp_enabled:
         load_policy()
 
@@ -308,10 +492,8 @@ def headroom_live_stats(port):
 
 def headroom_log_stats(name: str, config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, Any] | None:
     log = config.state_dir / f"{name}.log"
-    if not log.is_file():
-        return None
     requests = compressed = before = saved = 0
-    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _log_lines(log.with_suffix(".log.1"), log):
         match = PERF_RE.search(line)
         if not match:
             continue
@@ -329,6 +511,15 @@ def headroom_log_stats(name: str, config: RuntimeConfig = DEFAULT_CONFIG) -> dic
         "compression_pct": (saved * 100.0 / before) if before else 0.0,
         "saved_usd": 0.0,
     }
+
+
+def _log_lines(*paths: Path) -> Iterator[str]:
+    for path in paths:
+        try:
+            with path.open(encoding="utf-8", errors="replace") as log:
+                yield from log
+        except FileNotFoundError:
+            continue
 
 
 def render_table(headers, rows, align_right=()):
@@ -468,18 +659,26 @@ def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
     launch_output = args.agent_env or ("text" if args.action == "agent-env" else None)
     if launch_output and not config.mode.dlp_enabled:
         raise ConfigError("Legacy safe-* launchers require DLP. Use agent-dlp run for compression-only mode.")
-    with stack_lock():
-        if args.action == "agent-env":
-            load_policy()
-            if not is_ready(config):
-                raise RuntimeError("The protected stack is unready. Run agent-dlp start first.")
-        elif args.agent_env:
-            with redirect_stdout(sys.stderr):
-                ensure(config)
-        else:
-            {"start": start, "stop": stop, "ensure": ensure}[args.action](config)
     if launch_output:
+        with stack_lock():
+            _legacy_agent_env(args.action, config)
         _print_agent_env(config, launch_output)
+        return
+    with stack_lock():
+        if args.action == "stop":
+            stop(config, warn=True)
+        else:
+            {"start": start, "ensure": ensure}[args.action](config)
+
+
+def _legacy_agent_env(action: str, config: RuntimeConfig) -> None:
+    if action == "agent-env":
+        load_policy()
+        if not is_ready(config):
+            raise RuntimeError("The protected stack is unready. Check agent-dlp status.")
+    else:
+        with redirect_stdout(sys.stderr):
+            ensure(config)
 
 
 if __name__ == "__main__":

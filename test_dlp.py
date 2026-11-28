@@ -26,6 +26,7 @@ from mitmproxy.proxy.context import Context
 from mitmproxy.proxy.layers import http as proxy_http
 from mitmproxy.proxy.layers.http._events import RequestData, RequestEndOfMessage, RequestHeaders
 from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
+import psutil
 
 import agent_dlp
 import diagnostics
@@ -49,7 +50,9 @@ from dlp_headroom_addon import (
 )
 import stack
 from stack import format_dlp_stats, format_headroom_stats
+from stack_state import Phase, StackState, read_state, write_state
 import runtime_config
+import service_runner
 from runtime_config import DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, child_runtime_config, load_runtime_config
 
 
@@ -85,7 +88,7 @@ class AgentCliTests(unittest.TestCase):
         self.assertRegex(output.getvalue(), r"^agent-dlp \d+\.\d+\.\d+\n$")
 
     def test_rejects_invalid_invocations(self) -> None:
-        for args in ([], ["run", "unknown"], ["status"], ["stop", "--watch"]):
+        for args in ([], ["run", "unknown"], ["status", "--watch"], ["stop", "--watch"]):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_info:
                 agent_dlp.main(args)
             self.assertEqual(exit_info.exception.code, 2)
@@ -98,7 +101,7 @@ class AgentCliTests(unittest.TestCase):
             self.assertEqual(agent_dlp.main(["stats", "--watch", "--recent", "0"]), 0)
             config = load_runtime_config()
             cast(Mock, stack.start).assert_called_once_with(config)
-            cast(Mock, stack.stop).assert_called_once_with(config)
+            cast(Mock, stack.stop).assert_called_once_with(config, warn=True)
             cast(Mock, stack.stats).assert_called_once_with(watch=2.0, recent=0, config=config)
             self.assertEqual(lock.call_count, 2)
 
@@ -306,10 +309,10 @@ class RuntimeConfigTests(unittest.TestCase):
 
     def test_active_config_change_requires_restart(self) -> None:
         config = replace(DEFAULT_CONFIG, proxy_port=18000)
-        with (patch.object(stack, "_read_state", return_value=([], DEFAULT_CONFIG.fingerprint())),
-              patch.object(stack, "_owned_processes", return_value=[object()] * 4),
+        with (patch.object(stack, "read_state", return_value=StackState(config=DEFAULT_CONFIG.fingerprint())),
+              patch.object(stack, "_owned_processes", return_value={1: object()}),
               patch.object(stack, "ready") as ready, patch.object(stack, "start") as start):
-            with self.assertRaisesRegex(RuntimeError, "configuration changed"):
+            with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH"):
                 stack.ensure(config)
             ready.assert_not_called()
             start.assert_not_called()
@@ -317,35 +320,148 @@ class RuntimeConfigTests(unittest.TestCase):
     def test_mode_switch_requires_stopping_even_when_services_match(self) -> None:
         config = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY)
         self.assertEqual(config.ports, DEFAULT_CONFIG.ports)
-        with (patch.object(stack, "_read_state", return_value=([], DEFAULT_CONFIG.fingerprint())),
-              patch.object(stack, "_owned_processes", return_value=[object()] * 4),
+        with (patch.object(stack, "read_state", return_value=StackState(config=DEFAULT_CONFIG.fingerprint())),
+              patch.object(stack, "_owned_processes", return_value={1: object()}),
               patch.object(stack, "ready") as ready, patch.object(stack, "start") as start):
-            with self.assertRaisesRegex(RuntimeError, "configuration changed"):
+            with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH"):
                 stack.ensure(config)
             ready.assert_not_called()
             start.assert_not_called()
 
     def test_occupied_port_prevents_launch(self) -> None:
         config = replace(DEFAULT_CONFIG, proxy_port=18000)
-        with (patch.object(stack, "_read_state", return_value=([], None)),
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(stack, "STATE", Path(folder) / "processes.json"),
               patch.object(stack, "listening", side_effect=lambda port: port == config.proxy_port),
               patch.object(stack, "launch_services") as services):
             with self.assertRaisesRegex(RuntimeError, "18000 is already in use"):
                 stack.start(config)
             services.assert_not_called()
+            self.assertEqual(stack.status(config)["reason"], "PORT_IN_USE")
 
     def test_process_state_accepts_legacy_records_and_rejects_invalid_entries(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder) / "processes.json"
-            with patch.object(stack, "STATE", state):
-                records = [{"pid": 10, "created": 10.5}]
-                state.write_text(json.dumps(records), encoding="utf-8")
-                self.assertEqual(stack._read_state(), (records, None))
-                state.write_text(json.dumps({"config": "fingerprint", "processes": records}), encoding="utf-8")
-                self.assertEqual(stack._read_state(), (records, "fingerprint"))
-                state.write_text('[{"pid": true, "created": 1}]', encoding="utf-8")
-                with self.assertRaisesRegex(RuntimeError, "Invalid stack process state"):
-                    stack._read_state()
+            records = [{"pid": 10, "created": 10.5}]
+            state.write_text(json.dumps(records), encoding="utf-8")
+            self.assertEqual(read_state(state), StackState(processes=records))
+            state.write_text(json.dumps({"config": "fingerprint", "processes": records}), encoding="utf-8")
+            self.assertEqual(read_state(state), StackState(processes=records, config="fingerprint"))
+            state.write_text('[{"pid": true, "created": 1}]', encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Invalid stack process state"):
+                read_state(state)
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path: Path = Path(folder.name) / "processes.json"
+        self.config = replace(DEFAULT_CONFIG, state_dir=self.path.parent, mode=Mode.DLP_ONLY)
+        self.record: dict[str, Any] = {"pid": 42, "created": 100.0, "name": "mitmdump", "port": self.config.proxy_port}
+        state_patch = patch.object(stack, "STATE", self.path)
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
+
+    def _state(self, phase: Phase) -> StackState:
+        return StackState(processes=[self.record], config=self.config.fingerprint(), mode=self.config.mode, phase=phase)
+
+    def test_status_reports_transitions_and_interrupted_operation(self) -> None:
+        for phase in (Phase.STARTING, Phase.STOPPING):
+            with self.subTest(phase=phase), patch.object(stack, "_owned_process", return_value=Mock()) as owner:
+                write_state(self.path, replace(self._state(phase), operator={"pid": 43, "created": 100.0}))
+                self.assertEqual(stack.status(self.config)["state"], phase)
+                owner.return_value = None
+                report = stack.status(self.config)
+                self.assertEqual((report["state"], report["reason"]), (Phase.FAILED, "OPERATION_INTERRUPTED"))
+
+    def test_status_detects_unowned_listener_and_dependency_crash(self) -> None:
+        self.config.ca_bundle.touch()
+        write_state(self.path, self._state(Phase.READY))
+        with (patch.object(stack, "_owned_process", return_value=Mock()) as owner,
+              patch.object(stack, "listening", return_value=True),
+              patch.object(stack, "_has_listener", return_value=False) as listener,
+              patch.object(stack, "ready", return_value=True) as probe):
+            report = stack.status(self.config)
+            self.assertEqual((report["state"], report["reason"]), (Phase.DEGRADED, "COMPONENT_UNREADY"))
+            probe.assert_not_called()
+            listener.return_value = True
+            self.assertEqual(stack.status(self.config)["protection"], "enabled_on_mapped_routes")
+            owner.return_value = None
+            report = stack.status(self.config)
+            self.assertEqual(report["state"], Phase.DEGRADED)
+            self.assertEqual(report["components"][0]["state"], "port_conflict")
+
+    def test_reused_pid_and_stale_registry_are_never_signaled(self) -> None:
+        write_state(self.path, StackState(processes=[self.record]))
+        reused = Mock(create_time=Mock(return_value=100.001))
+        with (patch.object(psutil, "Process", return_value=reused), patch.object(stack, "listening", return_value=False),
+              patch.object(stack, "_terminate") as terminate):
+            report = stack.status(self.config)
+            self.assertEqual((report["state"], report["reason"]), (Phase.STOPPED, "STALE_STATE"))
+            stack.stop(self.config)
+            stack.stop(self.config)
+            terminate.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_start_failure_is_recoverable_only_through_explicit_management(self) -> None:
+        with (patch.object(stack, "launch_services", side_effect=RuntimeError("synthetic startup failure")) as launch,
+              patch.object(stack, "listening", return_value=False)):
+            with self.assertRaisesRegex(RuntimeError, "synthetic startup failure"):
+                stack.start(self.config)
+            self.assertEqual((stack.status(self.config)["state"], read_state(self.path).failure), (Phase.FAILED, "START_FAILED"))
+            with self.assertRaisesRegex(RuntimeError, "START_FAILED"):
+                stack.ensure(self.config)
+            launch.assert_called_once()
+
+    def test_shutdown_timeout_leaves_failed_registry(self) -> None:
+        write_state(self.path, self._state(Phase.READY))
+        service = Mock(children=Mock(return_value=[]))
+        with (patch.object(stack, "_owned_processes", return_value={42: service}),
+              patch.object(psutil, "wait_procs", return_value=([], [service]))):
+            with self.assertRaisesRegex(RuntimeError, "could not be stopped"):
+                stack.stop(self.config)
+        service.terminate.assert_called_once()
+        service.kill.assert_called_once()
+        self.assertEqual(read_state(self.path).failure, "STOP_FAILED")
+
+    def test_restart_warns_before_disrupting_sessions_and_preserves_config(self) -> None:
+        write_state(self.path, self._state(Phase.READY))
+        with (patch.object(stack, "_owned_processes", return_value={42: Mock()}),
+              patch.object(stack, "listening", return_value=False), patch.object(stack, "start") as start,
+              redirect_stderr(output := StringIO()), patch.object(stack, "_terminate") as terminate):
+            def check_warning(owners: object, config: object) -> None:
+                self.assertIn("may interrupt active agent sessions", output.getvalue())
+                self.assertEqual(read_state(self.path).phase, Phase.STOPPING)
+
+            terminate.side_effect = check_warning
+            stack.restart(self.config)
+        start.assert_called_once_with(self.config)
+        self.assertFalse(self.path.exists())
+
+    def test_concurrent_lifecycle_operation_cannot_take_the_same_lock(self) -> None:
+        with stack.stack_lock():
+            with self.assertRaisesRegex(RuntimeError, "in progress"), stack.stack_lock():
+                self.fail("A competing lifecycle operation acquired the lock")
+
+    def test_status_json_keeps_mode_and_protection_separate(self) -> None:
+        fake = replace(self.config, mode=Mode.COMPRESSION_ONLY)
+        with redirect_stdout(output := StringIO()), patch.object(stack, "listening", return_value=False):
+            args = ["--mode", fake.mode, "--state-dir", str(fake.state_dir), "status", "--json"]
+            self.assertEqual(agent_dlp.main(args), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual((report["schema_version"], report["state"]), (1, "STOPPED"))
+        self.assertEqual((report["mode"], report["protection"]), ("compression-only", "disabled"))
+
+    def test_service_logs_retain_only_two_bounded_segments(self) -> None:
+        log = self.path.with_name("service.log")
+        with (open(os.devnull, "wb") as sink, patch.object(service_runner, "LOG_LIMIT", 8192),
+              service_runner.RollingLog(log, sink.fileno()) as data):
+            self.assertTrue(data.writable())
+            self.assertEqual(data.fileno(), sink.fileno())
+            data.write(b"x" * 24576 + b"tail")
+        self.assertEqual(log.read_bytes(), b"tail")
+        self.assertEqual(log.with_suffix(".log.1").stat().st_size, 8192)
 
 
 class FakeMessage:
@@ -485,23 +601,20 @@ class TransportTests(unittest.TestCase):
         self.assertIn("every 1.5s", printed[0])
 
     def test_stack_ensure_starts_only_when_not_ready(self):
-        with tempfile.TemporaryDirectory() as folder:
-            config = replace(DEFAULT_CONFIG, state_dir=Path(folder))
-            with (patch.object(stack, "_matching_processes", return_value=4),
-                  patch.object(stack, "ready", return_value=True), patch.object(stack, "start") as start_mock):
-                stack.ensure(config)
-                start_mock.assert_called_once()
-                config.ca_bundle.write_text("cert", encoding="utf-8")
-                start_mock.reset_mock()
-                stack.ensure(config)
-                start_mock.assert_not_called()
+        with (patch.object(stack, "status", side_effect=[{"state": Phase.STOPPED}, {"state": Phase.READY}]),
+              patch.object(stack, "start") as start_mock):
+            stack.ensure()
+            start_mock.assert_called_once_with(DEFAULT_CONFIG)
+            start_mock.reset_mock()
+            stack.ensure()
+            start_mock.assert_not_called()
 
     def test_stack_detects_exit_of_previously_ready_service(self) -> None:
         ready_child = cast(Popen[bytes], Mock(poll=Mock(side_effect=[None, 1])))
         pending_child = cast(Popen[bytes], Mock(poll=Mock(return_value=None)))
         children = [("openai", 8782, ready_child), ("mitmdump", 8080, pending_child)]
         with (
-            patch.object(stack, "ready", side_effect=lambda port, config, timeout: port == 8782),
+            patch.object(stack, "_service_ready", side_effect=lambda pid, port, config, timeout: port == 8782),
             patch.object(stack.time, "sleep"),
         ):
             with self.assertRaisesRegex(RuntimeError, "openai exited"):
@@ -1322,7 +1435,7 @@ class PolicyLoadingTests(unittest.TestCase):
                     with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
                         stack.start()
                     launch.assert_not_called()
-                with patch.object(stack, "is_ready", return_value=True):
+                with patch.object(stack, "status", return_value={"state": Phase.READY}):
                     with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
                         stack.ensure()
                 addon = DLP(root / "dlp-stats.json")
@@ -1367,6 +1480,7 @@ if __name__ == "__main__":
     if not args.transport_only:
         tests.addTests(loader.loadTestsFromTestCase(AgentCliTests))
         tests.addTests(loader.loadTestsFromTestCase(RuntimeConfigTests))
+        tests.addTests(loader.loadTestsFromTestCase(LifecycleTests))
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
     if args.with_prose_ner:

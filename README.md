@@ -59,7 +59,7 @@ Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp 
 | `dlp-only` | mitmproxy | DLP masks detected values before forwarding over verified HTTPS to the original provider and restores matching placeholders locally. |
 | `compression-only` | mitmproxy router and Headroom | **DLP disabled.** Headroom and the provider can receive sensitive content from the original request. |
 
-Select a mode with `--mode` before the command, with `DLP_MODE`, or with `mode` in `agent-dlp.toml`. Legacy `safe-*` agent launchers accept the two protected modes. To start using another mode, finish your active agent sessions, stop the stack, then start or launch with the new setting. An active stack rejects launches that request a different mode. Required service failures stop the operation in the selected mode.
+Select a mode with `--mode` before the command, with `DLP_MODE`, or with `mode` in `agent-dlp.toml`. Legacy `safe-*` agent launchers accept the two protected modes. To switch modes, finish your active agent sessions and restart with the new setting. An active stack rejects launches that request a different mode. Required service failures stop the operation in the selected mode.
 
 ```bash
 agent-dlp --mode dlp-only run codex
@@ -99,6 +99,29 @@ Set-Location "$HOME\agent-dlp-proxy"
 .\.venv\Scripts\python.exe .\agent_dlp.py stats
 .\.venv\Scripts\python.exe .\agent_dlp.py stop
 ```
+
+### Lifecycle and status
+
+```bash
+agent-dlp status
+agent-dlp status --json
+agent-dlp restart
+```
+
+`start` leaves a ready stack running when it already matches the selected configuration. `stop` can be repeated. `restart` stops owned services and starts the selected configuration. Stop and restart warn before interrupting an owned stack. Finish active agent sessions before either command, including sessions launched through the legacy wrappers. Launches and health checks never stop a degraded stack automatically.
+
+Status reports the lifecycle state, running or last-recorded mode when known, configured mode, and protection separately. It lists each configured component and its readiness or port conflict. JSON output uses schema version 1 and includes a fixed reason code and remediation when available. A status report can be read successfully even when the stack is degraded or failed.
+
+| State | Meaning |
+| --- | --- |
+| `STOPPED` | No managed services are active. Status can still report a stale registry or occupied port. |
+| `STARTING` | A lifecycle command is bringing up the selected services. |
+| `READY` | Required listeners belong to the recorded services, readiness checks pass, and the client CA bundle exists. |
+| `DEGRADED` | A required component is unhealthy, a trust bundle is missing, or the running and requested configurations differ. |
+| `STOPPING` | A lifecycle command is shutting down owned services. |
+| `FAILED` | A lifecycle operation failed or was interrupted, or the process registry could not be verified. |
+
+Process ownership uses a PID and its creation time. Lifecycle commands use a checkout-level lock to keep concurrent invocations from starting duplicate stacks. Startup and shutdown use the configured timeouts. Each managed service keeps up to two 1 MiB segments of Python output. Native writes to the inherited descriptor, such as Headroom watchdog dumps, go to the discard stream. The watchdog remains enabled. Statistics use live counters when available and can fall back to the retained logs.
 
 ### Customizing local policy
 
@@ -146,7 +169,7 @@ ca_dir = "~/.mitmproxy"
 
 Ports in use for the selected mode must be distinct, and listeners bind to `127.0.0.1`. Timeout values are in seconds and must be positive and finite. Relative paths resolve from the checkout root. Keep custom state directories outside tracked files. The state directory holds service logs and DLP statistics and, when customized, the generated client CA bundle. The process registry and lock stay under the checkout's `logs/` directory so changing the state directory still leaves the running stack discoverable.
 
-Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effective settings. This output contains operational settings only. Use the same settings when starting the stack and launching an agent. For settings you share with the `safe-*` wrappers, use a TOML file or environment variables. To change settings for a running stack, run `agent-dlp stop` and then start or launch with the new configuration.
+Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effective settings. This output contains operational settings only. Use the same settings when starting the stack and launching an agent. For settings you share with the `safe-*` wrappers, use a TOML file or environment variables. Use `agent-dlp restart` to apply new settings to a running stack after finishing active agent sessions.
 
 ## Installation from scratch
 
