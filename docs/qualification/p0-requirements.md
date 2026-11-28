@@ -1,9 +1,9 @@
 # P0 Security and Correctness Qualification (`STAB-05`)
 
 **Tracking:** [NEXT_ACTIONS_PLAN.md](../NEXT_ACTIONS_PLAN.md#stab-05--qualify-p0-security-and-correctness) · [STABILIZATION_STATUS.md](../STABILIZATION_STATUS.md)  
-**Verified local revision:** `main` working tree on `98db820` (post-`STAB-04` `prose` exclusion & `STAB-06` `RouteRegistry` scope enforcement)  
-**Platform & runtimes:** `Windows-10-10.0.19045-SP0` (x86_64), `.venv` Python `3.12.15`, `.headroom-venv` Python `3.11.17`  
-**Status:** `In progress` (not release-qualified — `INV-01`–`INV-08` and `P0-01`–`P0-04`/`P0-06` pass local verification; final candidate qualification remains blocked on `P0-05`/`LEDGER-03` Tornado advisory, hosted cross-platform CI on the final candidate SHA, and maintainer review)
+**Verified revision:** `e66c8961bf503297ec251b12df522ac6b0d1856c` (`e66c896`) — hosted CI run `46191312363` (`success`, 7/7 jobs) + local Windows verification  
+**Platform & runtimes:** Hosted CI (`ubuntu-latest`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`) + local `Windows-10-10.0.19045-SP0` (x86_64), `.venv` Python `3.12.15`, `.headroom-venv` Python `3.11.17`  
+**Status:** `Verified` (all `INV-01`–`INV-08` and `P0-01`–`P0-06` verified on `e66c896`; `Release-qualified` status remains gated on `STAB-08` final candidate SHA and maintainer sign-off)
 
 ---
 
@@ -26,9 +26,9 @@
 
 | Item | Scope | State | Notes |
 | --- | --- | --- | --- |
-| `P0-01` | Strict policy loading and validation | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
-| `P0-02` | Fail-closed protected request processing | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
-| `P0-03` | Telemetry isolation and sanitized diagnostics | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
-| `P0-04` | Full-stack integration and streaming correctness | `Verified` | Ubuntu CI passed on `98db820` (`141078006555`); local Windows integration verified |
-| `P0-05` | Complete deployed dependency stack audit | `In progress` | `.headroom-venv` passed (`0` findings); `prose` extra excluded (`Out of scope`); `.venv` has maintainer-approved time-bounded exception (`expires 2026-12-31`) for unreachable Tornado `6.5.10` CVEs (`LEDGER-03`), pending CI rerun |
+| `P0-01` | Strict policy loading and validation | `Verified` | Verified locally and across all 4 OS quality gates on CI run `46191312363` (`e66c896`) |
+| `P0-02` | Fail-closed protected request processing | `Verified` | Verified locally and across all 4 OS quality gates + `Full-stack integration` on CI run `46191312363` (`e66c896`) |
+| `P0-03` | Telemetry isolation and sanitized diagnostics | `Verified` | Verified locally and across all 4 OS quality gates + `Full-stack integration` on CI run `46191312363` (`e66c896`) |
+| `P0-04` | Full-stack integration and streaming correctness | `Verified` | Ubuntu `Full-stack integration` passed on CI run `46191312363` (job `141122481696`, `e66c896`); local Windows integration verified |
+| `P0-05` | Complete deployed dependency stack audit | `Verified` | CI run `46191312363` (`e66c896`): `Dependency audit (headroom)` passed (`0` findings, job `141122481374`); `Dependency audit (dlp)` passed with maintainer-approved time-bounded `LEDGER-03` exception (`expires 2026-12-31`, job `141122481660`); `prose` extra excluded (`Out of scope`) |
 | `P0-06` | Threat model and protection boundary | `Verified` | [THREAT_MODEL.md](../THREAT_MODEL.md), [SECURITY.md](../../SECURITY.md), and [README.md](../../README.md) aligned with tested guarantees and `STAB-06` scope |
