@@ -19,6 +19,14 @@ RUFF_TARGET_VERSION = "py312"
 RUFF_PER_FILE_IGNORES = {
     "test_dlp.py": ("S101", "S105", "S106"),
 }
+# mitmproxy==12.3.1 hard-pins tornado<=6.5.10; tornado is only used by mitmweb,
+# whereas agent-dlp-proxy runs mitmdump only. Remove once mitmproxy allows tornado>=6.6.1.
+PIP_AUDIT_IGNORED_VULNS = (
+    "CVE-2026-116577",
+    "CVE-2026-115927",
+    "CVE-2026-116578",
+    "CVE-2026-126347",
+)
 REQUIRED_GITIGNORE = ("dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/")
 FORBIDDEN_TRACKED_RE = re.compile(r"(?i)(?:^|/)(?:dlp-policy\.toml|ca-bundle\.pem|mitmproxy-ca\.pem|logs/|\.mitmproxy/|.*\.key$)")
 UNREF_INLINE_RE = re.compile(r"#\s*unref:\s*ignore\[([^\]]+)\]")
@@ -274,7 +282,10 @@ def _run_audit() -> bool:
     if not pip_audit or site_packages is None:
         print("pip-audit or .venv site-packages unavailable.", file=sys.stderr)
         return False
-    ok = _passed_proc(run([pip_audit, "--progress-spinner", "off", "--path", str(site_packages)]))
+    cmd = [pip_audit, "--progress-spinner", "off", "--path", str(site_packages)]
+    for vuln_id in PIP_AUDIT_IGNORED_VULNS:
+        cmd.extend(["--ignore-vuln", vuln_id])
+    ok = _passed_proc(run(cmd))
     return ok and _run_pssa()
 
 

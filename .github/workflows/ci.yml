@@ -99,4 +99,13 @@ jobs:
 
       - name: Audit .venv dependencies
         shell: bash
-        run: .quality-venv/bin/pip-audit --progress-spinner off --path .venv/lib/python3.12/site-packages
+        # mitmproxy==12.3.1 hard-pins tornado<=6.5.10; tornado is only used by mitmweb,
+        # whereas agent-dlp-proxy runs mitmdump only. Remove once mitmproxy allows tornado>=6.6.1.
+        run: |
+          .quality-venv/bin/pip-audit \
+            --progress-spinner off \
+            --path .venv/lib/python3.12/site-packages \
+            --ignore-vuln CVE-2026-116577 \
+            --ignore-vuln CVE-2026-115927 \
+            --ignore-vuln CVE-2026-116578 \
+            --ignore-vuln CVE-2026-126347
