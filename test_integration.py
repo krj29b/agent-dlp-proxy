@@ -2,11 +2,12 @@
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from inspect import getsource
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,7 @@ from mitmproxy import certs
 from mitmproxy import http as mitm_http
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
-from dlp_headroom_addon import DLP, ENDPOINTS
+from dlp_headroom_addon import DLP, ENDPOINTS, route
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
 import stack
 
@@ -89,6 +90,13 @@ class IntegrationDLP(DLP):
         unavailable = folder / "statistics"
         super().__init__(unavailable / "dlp-stats.json" if unavailable.is_file() else None)
         self.events_path = folder / "addon-events.jsonl"
+        self.probe = os.environ.get("DLP_TEST_PROTOCOL_PROBE") == "1"
+
+    def running(self) -> None:
+        super().running()
+        if self.probe:
+            marker = self.config.state_dir / "mitmdump.log"
+            marker.write_text(self.config.mode.proxy_ready_message, encoding="utf-8")
 
     def server_connect(self, data: ServerConnectionHookData) -> None:  # unref: ignore[unused-method]
         target = data.server.address
@@ -102,6 +110,13 @@ class IntegrationDLP(DLP):
             events.write(json.dumps({"phase": phase, "flow": flow.id, "active": flow.id in self.mappings, **fields}) + "\n")
 
     async def request(self, flow: mitm_http.HTTPFlow) -> None:
+        if self.probe:
+            request = flow.request
+            recognized = route(request.host, request.path, self.config) is not None
+            await super().request(flow)
+            with self.events_path.open("a", encoding="utf-8") as events:
+                events.write(json.dumps({"recognized": recognized, "accepted": recognized and flow.response is None}) + "\n")
+            return
         await super().request(flow)
         if flow.id in self.mappings:
             # Retain only boundary assertions and identifiers, even for this synthetic traffic.
@@ -111,11 +126,13 @@ class IntegrationDLP(DLP):
 
     def response(self, flow: mitm_http.HTTPFlow) -> None:
         super().response(flow)
-        self._observe("response", flow)
+        if not self.probe:
+            self._observe("response", flow)
 
     def error(self, flow: mitm_http.HTTPFlow) -> None:
         super().error(flow)
-        self._observe("error", flow)
+        if not self.probe:
+            self._observe("error", flow)
 
 
 addons: list[IntegrationDLP] = []
@@ -145,14 +162,19 @@ def provider_cases(text: str) -> tuple[ProviderCase, ...]:
 
 
 class MockProvider(ThreadingHTTPServer):
-    def __init__(self) -> None:
+    def __init__(self, *, quiet: bool = False) -> None:
         super().__init__(("127.0.0.1", 0), ProviderHandler)
+        self.quiet = quiet
         self.lock = Lock()
         self.observed: list[tuple[str, dict[str, Any]]] = []
         self.release_stream = Event()
         self.release_stalled_request = Event()
         self.stream_finished = Event()
         self.auth_at_origin: list[tuple[str, bool]] = []
+
+    def handle_error(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        if not self.quiet:
+            super().handle_error(request, client_address)
 
     def observe(self, path: str, body: dict[str, Any], host: str, authenticated: bool) -> None:
         with self.lock:
@@ -331,7 +353,10 @@ class RunningStack:
 
     def events(self) -> list[dict[str, Any]]:
         path = self.folder / "addon-events.jsonl"
-        complete, _, _ = path.read_text(encoding="utf-8").rpartition("\n")
+        try:
+            complete, _, _ = path.read_text(encoding="utf-8").rpartition("\n")
+        except FileNotFoundError:
+            return []
         return [json.loads(line) for line in complete.splitlines()]
 
     def wait_for_cleanup(self, flow: str) -> dict[str, Any]:
@@ -366,11 +391,11 @@ def wait_for_fixture(processes: list[tuple[str, int, Popen[bytes]]], config: Run
 @contextmanager
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
-    mode: Mode = Mode.COMBINED, trusted_upstream: bool = True,
+    mode: Mode = Mode.COMBINED, trusted_upstream: bool = True, protocol_probe: bool = False,
 ) -> Iterator[RunningStack]:
-    with tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp, MockProvider() as provider:
+    with tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp, MockProvider(quiet=protocol_probe) as provider:
         folder = Path(temp)
-        config = fixture_config(folder, mode, stats_unavailable)
+        config = fixture_config(folder, mode, stats_unavailable or protocol_probe)
         upstream_ca = enable_provider_tls(provider, folder) if mode == Mode.DLP_ONLY else None
         commands = local_services(config, provider.server_port, upstream_ca if trusted_upstream else None)
         thread = Thread(target=provider.serve_forever, daemon=True)
@@ -379,9 +404,10 @@ def running_stack(
             processes: list[tuple[str, int, Popen[bytes]]] = []
             try:
                 env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds)
-                if invalid_policy:
-                    Path(env["DLP_POLICY_FILE"]).write_text("unknown_key = true\n", encoding="utf-8")
-                processes = stack.launch_services(commands, env, config)
+                configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
+                processes = stack.launch_services(
+                    commands, env, config, quiet=protocol_probe, cwd=folder if protocol_probe else stack.ROOT,
+                )
                 wait_for_fixture(processes, config)
                 yield RunningStack(folder, config.proxy_port, provider, {name: process for name, _port, process in processes})
             finally:
@@ -398,7 +424,72 @@ def running_stack(
                     thread.join()
 
 
+def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_probe: bool) -> None:
+    if invalid_policy:
+        Path(env["DLP_POLICY_FILE"]).write_text("unknown_key = true\n", encoding="utf-8")
+    if protocol_probe:
+        env["DLP_TEST_PROTOCOL_PROBE"] = "1"
+
+
 class FullStackTests(unittest.TestCase):
+    def test_doctor_observes_json_and_sse_in_the_selected_mode(self) -> None:
+        import agent_dlp
+
+        for mode in (Mode.COMBINED, Mode.COMPRESSION_ONLY):
+            with (self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder,
+                  redirect_stdout(output := StringIO()), redirect_stderr(errors := StringIO())):
+                user_state = Path(folder) / "processes.json"
+                user_state.write_text("user stack fixture", encoding="utf-8")
+                with patch.object(stack, "STATE", user_state):
+                    status = agent_dlp.main(["--mode", mode, "doctor", "--protocol-probe", "--json"])
+                self.assertEqual(user_state.read_text(encoding="utf-8"), "user stack fixture")
+                self.assertEqual(status, 0, output.getvalue())
+                self.assertEqual(errors.getvalue(), "")
+                self._assert_probe_report(output.getvalue(), mode)
+
+    def _assert_probe_report(self, payload: str, mode: Mode) -> None:
+        report = json.loads(payload)
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["mode"], mode)
+        self.assertIs(report["dlp_enabled"], mode.dlp_enabled)
+        self.assertEqual([result["transport"] for result in report["routes"]], ["json", "sse"])
+        for result in report["routes"]:
+            self.assertEqual(result["route"], "openai.responses")
+            stages = result["stages"]
+            self.assertEqual(len(stages), 5)
+            self.assertEqual([(stage["status"], stage["count"]) for stage in stages[:4]], [("pass", 1)] * 4)
+            expected = ("pass", 1) if mode.dlp_enabled else ("not_applicable", 0)
+            self.assertEqual((stages[4]["status"], stages[4]["count"]), expected)
+        self._assert_private_probe_output(payload)
+
+    def test_doctor_classifies_malformed_response_and_keeps_probe_artifacts_private(self) -> None:
+        import agent_dlp
+        import diagnostics
+
+        with running_stack(mode=Mode.DLP_ONLY, protocol_probe=True) as services:
+            case = diagnostics._probe_sample("json")
+            case.body["metadata"]["scenario"] = "malformed"
+            result = diagnostics.probe_route(services, case, "json", Mode.DLP_ONLY)
+            self.assertEqual([stage.status for stage in result.stages], ["pass", "pass", "pass", "fail", "not_run"])
+            self.assertEqual(services.events(), [{"recognized": True, "accepted": True}])
+            self.assertEqual(sorted(path.name for path in (services.folder / "logs").iterdir()),
+                             ["mitmdump.log", "processes.json"])
+            self._assert_private_probe_output((services.folder / "addon-events.jsonl").read_text(encoding="utf-8"))
+        fixture = diagnostics.Diagnostic("PROBE_FIXTURE", "pass", 1)
+        with patch.object(diagnostics, "_protocol_probe", return_value=(fixture, [result])):
+            for options in ([], ["--json"]):
+                with redirect_stdout(output := StringIO()), redirect_stderr(errors := StringIO()):
+                    self.assertEqual(agent_dlp.main(["--mode", Mode.DLP_ONLY, "doctor", "--protocol-probe", *options]), 1)
+                self.assertEqual(errors.getvalue(), "")
+                self.assertIn("PROBE_RESPONSE_COMPLETION", output.getvalue())
+                self._assert_private_probe_output(output.getvalue())
+
+    def _assert_private_probe_output(self, payload: str) -> None:
+        from diagnostics import PROBE_KEY, PROBE_QUERY
+
+        for fragment in (CANARY, OTHER_CANARY, PROBE_KEY, PROBE_QUERY, "integration-fixture", "[REDACTED_", "/v1/responses"):
+            self.assertNotIn(fragment, payload)
+
     def test_dlp_only_restores_json_and_streams_without_headroom(self) -> None:
         with running_stack(mode=Mode.DLP_ONLY) as services:
             self.assertEqual(set(services.processes), {"mitmdump"})

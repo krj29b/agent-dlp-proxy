@@ -205,6 +205,33 @@ sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keyc
 
 ## Testing and troubleshooting
 
+### Doctor and synthetic protocol probe
+
+`agent-dlp doctor` checks the selected runtime configuration, required executables and Python packages, and the DLP policy in protected modes. It performs a read-only preflight without starting services or inspecting traffic.
+
+```bash
+agent-dlp doctor
+agent-dlp doctor --protocol-probe
+agent-dlp --mode dlp-only doctor --protocol-probe --json
+```
+
+The opt-in probe starts its own temporary stack on free loopback ports with a fixture policy, mock provider, and synthetic client traffic. It leaves a running stack and its files untouched. It requires no provider credentials. Both JSON and SSE cases use the fixed `openai.responses` route label. The probe checks that the addon recognizes and accepts the request, that the mock provider receives the expected forwarded input, and that the client receives a complete response. For SSE it checks text, structured tool arguments, and the terminal event. In protected modes it also checks that the upstream receives a placeholder and the client receives the restored value.
+
+Output includes the selected mode and DLP protection separately. Compression-only reports **DLP disabled** and marks restoration `not_applicable`. A stage blocked by an earlier failure is marked `not_run`. Reports contain fixed labels, diagnostic IDs, counts, and remediation text. Probe subprocess logs and DLP statistics are suppressed, and fixture files are cleaned up. The probe checks the synthetic fixture path using the installed runtimes. Live providers, real agent versions, and the user's active stack are outside that coverage.
+
+`--json` writes a versioned report to stdout with top-level diagnostics and route results. Exit codes are `0` for success, `1` for probe failure, `2` for invalid configuration or policy, and `3` for missing runtime requirements.
+
+| Diagnostic ID | What to check when it fails |
+| --- | --- |
+| `CONFIG_INVALID` / `POLICY_INVALID` | Review the selected runtime TOML or DLP policy. |
+| `RUNTIME_MISSING` | Repair the runtime installation for the selected mode. |
+| `PROBE_FIXTURE` | Check the local runtime installation and retry the isolated probe. |
+| `PROBE_ROUTE_RECOGNITION` / `PROBE_REQUEST_ACCEPTANCE` | Check the route match and supported HTTPS JSON request handling. |
+| `PROBE_FORWARDING` | Check mode-specific upstream routing and request handling. |
+| `PROBE_RESPONSE_COMPLETION` / `PROBE_PLACEHOLDER_RESTORATION` | Check response framing, format, or restoration for the reported transport. |
+
+### Local test suite
+
 - `python test_dlp.py` runs transport, mock mitmproxy hook, canary/round-trip, clean-code false-positive corpus, custom policy, and ReDoS latency tests without loading ML models.
 - `python test_dlp.py --transport-only` runs only transport and hook tests.
 - `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.

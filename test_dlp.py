@@ -28,6 +28,7 @@ from mitmproxy.proxy.layers.http._events import RequestData, RequestEndOfMessage
 from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 
 import agent_dlp
+import diagnostics
 from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
@@ -56,6 +57,23 @@ ROOT = Path(__file__).resolve().parent
 
 
 class AgentCliTests(unittest.TestCase):
+    def test_plain_doctor_does_not_start_a_fixture_or_touch_stack_state(self) -> None:
+        runtime = diagnostics.Diagnostic("RUNTIME_MISSING", "pass", 0)
+        with (patch.object(diagnostics, "load_runtime_config", return_value=DEFAULT_CONFIG),
+              patch.object(diagnostics, "_runtime", return_value=runtime),
+              patch.object(diagnostics, "load_policy") as policy,
+              patch.object(diagnostics, "_protocol_probe") as probe,
+              patch.object(stack, "stack_lock") as lock,
+              redirect_stdout(output := StringIO())):
+            self.assertEqual(agent_dlp.main(["doctor", "--json"]), 0)
+        policy.assert_called_once_with()
+        probe.assert_not_called()
+        lock.assert_not_called()
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["check"], "preflight")
+        self.assertEqual(report["routes"], [])
+        self.assertTrue(report["dlp_enabled"])
+
     def test_help_and_version(self) -> None:
         output = StringIO()
         with redirect_stdout(output), self.assertRaises(SystemExit) as exit_info:

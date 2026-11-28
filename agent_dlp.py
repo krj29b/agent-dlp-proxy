@@ -13,6 +13,7 @@ import sys
 import tomllib
 
 from dlp.policy import PolicyError
+from diagnostics import doctor
 from runtime_config import ENV_KEYS, LOOPBACK, ConfigError, RuntimeConfig, load_runtime_config
 import stack
 
@@ -44,6 +45,9 @@ def _parser() -> argparse.ArgumentParser:
     stats = commands.add_parser("stats", help="Show aggregate proxy statistics")
     stats.add_argument("--watch", nargs="?", const=2.0, type=float, metavar="SECONDS", help="Refresh stats (default: 2s)")
     stats.add_argument("--recent", type=int, default=8, metavar="COUNT", help="Show this many recent events (0 to hide)")
+    diagnostics = commands.add_parser("doctor", help="Check local runtime prerequisites")
+    diagnostics.add_argument("--protocol-probe", action="store_true", help="Run synthetic JSON and SSE fixtures on loopback")
+    diagnostics.add_argument("--json", action="store_true", help="Print versioned JSON")
     config = commands.add_parser("config", help="Inspect the effective runtime configuration")
     config_actions = config.add_subparsers(dest="config_action", required=True)
     show = config_actions.add_parser("show", help="Print effective configuration")
@@ -130,6 +134,10 @@ def _stats(watch: float | None, recent: int, config: RuntimeConfig) -> None:
 
 def _dispatch(args: argparse.Namespace) -> int:
     overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
+    if args.command == "doctor":
+        return doctor(
+            config_file=args.config_file, overrides=overrides, protocol_probe=args.protocol_probe, json_output=args.json,
+        )
     config = load_runtime_config(config_file=args.config_file, overrides=overrides)
     if args.command == "run":
         return _run_agent(args.agent, args.agent_args, config)

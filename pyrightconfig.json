@@ -4,6 +4,7 @@
   "include": [
     "dlp",
     "agent_dlp.py",
+    "diagnostics.py",
     "runtime_config.py",
     "dlp_headroom_addon.py",
     "stack.py",

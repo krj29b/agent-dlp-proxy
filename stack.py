@@ -2,7 +2,7 @@
 
 import argparse
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 import errno
 import json
 import os
@@ -140,6 +140,7 @@ def stop(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
 
 def launch_services(
     services: Sequence[tuple[str, int, list[str]]], env: dict[str, str], config: RuntimeConfig = DEFAULT_CONFIG,
+    *, quiet: bool = False, cwd: Path = ROOT,
 ) -> list[tuple[str, int, subprocess.Popen[bytes]]]:
     import psutil
 
@@ -154,10 +155,11 @@ def launch_services(
     for name, port, command in services:
         if name != "mitmdump":
             command = command + ["--port", str(port)]
-        with (config.state_dir / f"{name}.log").open("wb") as log:
+        output = nullcontext(subprocess.DEVNULL) if quiet else (config.state_dir / f"{name}.log").open("wb")
+        with output as log:
             process = subprocess.Popen(  # noqa: S603
                 command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                env=env, cwd=ROOT, **options,
+                env=env, cwd=cwd, **options,
             )
         pids.append({"pid": process.pid, "created": psutil.Process(process.pid).create_time()})
         children.append((name, port, process))
