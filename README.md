@@ -74,11 +74,19 @@ You can override the default prose NER models with any HuggingFace token-classif
 
 ## Installation from scratch
 
-You need Python 3.12+ (for `.venv` with `mitmproxy 12+`), Python 3.11 (for `.headroom-venv`), `uv`, available ports `8080` and `8781–8783`, and network access for initial installation.
+Run the one-shot installer from the repository root (works in Windows Git Bash, macOS, and Linux — installs `uv` if missing, downloads managed Python 3.12 & 3.11, creates `.venv` and `.headroom-venv`, installs dependencies, runs `test_dlp.py`, installs `safe-*` wrappers into `PATH`, and starts the stack):
 
 ```bash
-uv venv --seed --python 3.12 .venv
-uv venv --python 3.11 .headroom-venv
+./install.sh
+```
+
+Useful flags: `./install.sh --with-prose` (optional Layer 4 prose NER), `./install.sh --with-quality` (`.quality-venv` lint/test tools), `./install.sh --bin-dir DIR`, `./install.sh --recreate`, `./install.sh --no-start`.
+
+If you prefer to install manually (requires `uv`, available ports `8080` and `8781–8783`, and network access):
+
+```bash
+uv venv --seed --python 3.12 --python-preference only-managed .venv
+uv venv --python 3.11 --python-preference only-managed .headroom-venv
 
 dlp_python=.venv/bin/python
 headroom_python=.headroom-venv/bin/python
@@ -95,6 +103,7 @@ uv pip install --python "$headroom_python" --group headroom
 # uv pip install --python "$dlp_python" -r pyproject.toml --extra prose
 
 "$dlp_python" test_dlp.py
+bash ./install-wrappers.sh
 bash ./start-stack.sh
 ```
 
