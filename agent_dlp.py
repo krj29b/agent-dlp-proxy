@@ -18,7 +18,6 @@ from runtime_config import ENV_KEYS, LOOPBACK, ConfigError, RuntimeConfig, load_
 import stack
 
 
-AGENTS = ("codex", "claude", "agy")
 NPM_TARGET = re.compile(r'"%_prog%"\s+"%dp0%\\(node_modules\\[^"\r\n]+)"\s+%\*\s*\Z', re.IGNORECASE)
 
 
@@ -38,7 +37,7 @@ def _parser() -> argparse.ArgumentParser:
         parser.add_argument("--" + key.replace("_", "-"), help=f"Override {variable} and the configuration file")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     run = commands.add_parser("run", help="Start the selected mode and run a coding agent")
-    run.add_argument("agent", choices=AGENTS)
+    run.add_argument("agent", help="Agent CLI name (default: codex, claude, agy)")
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
     commands.add_parser("stop", help="Stop the stack")
@@ -158,7 +157,7 @@ def _show_config(config: RuntimeConfig, json_output: bool) -> None:
             print(f"{key} = {value}")
 
 
-def _dispatch(args: argparse.Namespace) -> int:
+def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
     if args.command == "doctor":
         return doctor(
@@ -166,6 +165,10 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
     config = load_runtime_config(config_file=args.config_file, overrides=overrides)
     if args.command == "run":
+        allowed_agents = config.routes.agent_names()
+        if args.agent not in allowed_agents:
+            choices = ", ".join(allowed_agents)
+            parser.error(f"argument agent: invalid choice: {args.agent!r} (choose from {choices})")
         return _run_agent(args.agent, args.agent_args, config)
     if args.command == "config":
         _show_config(config, args.json)
@@ -192,7 +195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.error("a command is required")
     try:
-        return _dispatch(args)
+        return _dispatch(args, parser)
     except (UsageError, PolicyError, ConfigError) as exc:
         print(f"agent-dlp: {exc}", file=sys.stderr)
         return 2

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.request import ProxyHandler, build_opener
 
 from dlp.policy import load_policy
+from route_registry import RouteRegistry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, ConfigError, Mode, RuntimeConfig, load_runtime_config
 from stack_state import Phase, StackState, StateError, read_state, write_state
 
@@ -277,7 +278,7 @@ def wait_until_ready(
         raise RuntimeError(f"Startup timed out. Check {', '.join(pending)} logs")
 
 
-def service_environment(config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, str]:
+def service_environment(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None) -> dict[str, str]:
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().endswith("_PROXY")
@@ -289,6 +290,9 @@ def service_environment(config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, str
         HF_HUB_DISABLE_TELEMETRY="1", PYTHONUTF8="1", OMP_NUM_THREADS="2",
         HEADROOM_DISABLE_KOMPRESS="1", HEADROOM_KOMPRESS_WARMUP="0",
     )
+    registry = routes if routes is not None else config.routes
+    if registry.allowed_base_urls():
+        env["HEADROOM_ALLOWED_BASE_URLS"] = ",".join(registry.allowed_base_urls())
     env[SNAPSHOT_ENV] = config.snapshot()
     return env
 
@@ -305,11 +309,10 @@ def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]
     ]
 
 
-def service_commands(config: RuntimeConfig = DEFAULT_CONFIG) -> list[tuple[str, int, list[str]]]:
-    from dlp_headroom_addon import ENDPOINTS
-
+def service_commands(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None) -> list[tuple[str, int, list[str]]]:
+    registry = routes if routes is not None else config.routes
     services = _headroom_commands(config) if config.mode.uses_headroom else []
-    hosts = "(?i)^(?:" + "|".join(map(re.escape, ENDPOINTS)) + r")\.?:443$"
+    hosts = registry.allow_hosts_regex()
     services.append(("mitmdump", config.proxy_port, [
         executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
         "--listen-host", LOOPBACK, "--set", f"confdir={config.ca_dir}", "--allow-hosts", hosts,

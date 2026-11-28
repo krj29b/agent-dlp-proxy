@@ -53,6 +53,14 @@ from stack import format_dlp_stats, format_headroom_stats
 from stack_state import Phase, StackState, read_state, write_state
 import runtime_config
 import service_runner
+from route_registry import (
+    DEFAULT_ROUTES,
+    AgentSpec,
+    RouteError,
+    RouteRegistry,
+    RouteSpec,
+    load_route_registry,
+)
 from runtime_config import DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, child_runtime_config, load_runtime_config
 
 
@@ -350,6 +358,144 @@ class RuntimeConfigTests(unittest.TestCase):
             state.write_text('[{"pid": true, "created": 1}]', encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Invalid stack process state"):
                 read_state(state)
+
+
+class RouteRegistryTests(unittest.TestCase):
+    def test_default_registry_snapshot_and_pack_precedence(self) -> None:
+        self.assertEqual(RouteRegistry.from_dict(DEFAULT_ROUTES.to_dict()), DEFAULT_ROUTES)
+        self.assertIn("api.openai.com", DEFAULT_ROUTES.hosts())
+        self.assertRegex("api.anthropic.com:443", DEFAULT_ROUTES.allow_hosts_regex())
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            pack = root / "z-ai.toml"
+            pack.write_text(
+                'schema_version = 1\n'
+                '[[agents]]\nname = "custom-cli"\n'
+                '[[routes]]\nhost = "api.z.ai"\n'
+                'path_pattern = "/api/paas/v4/chat/completions"\n'
+                'backend = "openai"\n'
+                'forward_base_url = "https://api.z.ai"\n'
+                'forward_original_path = true\n'
+                'headroom_path = "/v1/chat/completions"\n',
+                encoding="utf-8",
+            )
+            cfg_file = root / "agent-dlp.toml"
+            cfg_file.write_text(f'[paths]\nroutes_files = ["{pack.as_posix()}"]\n', encoding="utf-8")
+            config = load_runtime_config(config_file=str(cfg_file), environ={})
+            self.assertEqual(config.routes_files, (pack,))
+            self.assertIn("api.z.ai", config.routes.hosts())
+            self.assertIn("custom-cli", config.routes.agent_names())
+            self.assertEqual(route("api.z.ai", "/api/paas/v4/chat/completions", config), config.openai_port)
+            self.assertIn("api\\.z\\.ai", stack.service_commands(config)[-1][2][8])
+            allowed = stack.service_environment(config)["HEADROOM_ALLOWED_BASE_URLS"]
+            self.assertIn("https://api.z.ai", allowed)
+            with patch.dict(os.environ, {SNAPSHOT_ENV: config.snapshot()}, clear=True):
+                self.assertEqual(child_runtime_config(), config)
+            old_fp = config.fingerprint()
+            pack.write_text(
+                'schema_version = 1\n'
+                '[[routes]]\nhost = "api.deepseek.com"\n'
+                'path_pattern = "/chat/completions"\n'
+                'backend = "openai"\n',
+                encoding="utf-8",
+            )
+            env_cfg = load_runtime_config(environ={"DLP_ROUTES_FILES": str(pack)})
+            self.assertNotEqual(env_cfg.fingerprint(), old_fp)
+            cli_cfg = load_runtime_config(environ={}, overrides={"routes_files": str(pack)})
+            self.assertIn("api.deepseek.com", cli_cfg.routes.hosts())
+
+    def test_rejects_invalid_route_packs_and_ssrf_origins(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            missing = root / "missing.toml"
+            with self.assertRaises(RouteError):
+                load_route_registry((missing,))
+            bad_cases = (
+                "[broken",
+                "schema_version = 2\n",
+                "schema_version = 1\nextra = true\n",
+                'schema_version = 1\n[[agents]]\nname = "../bad"\n',
+                'schema_version = 1\n[[routes]]\nhost = "127.0.0.1"\npath_pattern = "/v1/x"\nbackend = "openai"\n',
+                'schema_version = 1\n[[routes]]\nhost = "*.openai.com"\npath_pattern = "/v1/x"\nbackend = "openai"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.z.ai"\npath_pattern = "relative"\nbackend = "openai"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.z.ai"\npath_pattern = "/(a+)+$"\nbackend = "openai"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.z.ai"\npath_pattern = "/v1/x"\nbackend = "unknown"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.z.ai"\npath_pattern = "/v1/x"\nbackend = "openai"\nforward_base_url = "http://api.z.ai"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.z.ai"\npath_pattern = "/v1/x"\nbackend = "openai"\nforward_base_url = "https://127.0.0.1"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.z.ai"\npath_pattern = "/v1/x"\nbackend = "openai"\nforward_base_url = "https://api.z.ai:8443"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.z.ai"\npath_pattern = "/v1/x"\nbackend = "openai"\nheadroom_path = "/../secret"\n',
+                'schema_version = 1\n[[routes]]\nhost = "api.openai.com"\npath_pattern = "/v1/(?:chat/completions|responses(?:/compact)?)"\nbackend = "openai"\n',
+            )
+            pack = root / "bad.toml"
+            for content in bad_cases:
+                with self.subTest(content=content):
+                    pack.write_text(content, encoding="utf-8")
+                    with self.assertRaises(ConfigError):
+                        load_runtime_config(environ={}, overrides={"routes_files": str(pack)})
+
+    def test_di_addon_rewrites_headroom_path_and_cli_accepts_pack_agent(self) -> None:
+        custom_spec = RouteSpec(
+            host="api.z.ai",
+            path_pattern="/api/paas/v4/chat/completions",
+            backend="openai",
+            forward_base_url="https://api.z.ai",
+            forward_original_path=True,
+            headroom_path="/v1/chat/completions",
+        )
+        registry = DEFAULT_ROUTES.merge((custom_spec,), (AgentSpec("custom-cli"),))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            addon = DLP(stats_file=root / "dlp-stats.json", routes=registry)
+            combined_cfg = replace(DEFAULT_CONFIG, state_dir=root, routes=registry)
+            with patch.dict(os.environ, {SNAPSHOT_ENV: combined_cfg.snapshot()}):
+                addon.running()
+            secret = "sk-test1234567890abcdefghij"
+            req = FakeRequest(
+                host="api.z.ai",
+                path="/api/paas/v4/chat/completions?stream=false",
+                content=json.dumps({"messages": [{"role": "user", "content": f"k={secret}"}]}).encode(),
+                headers={"content-type": "application/json", "x-headroom-base-url": "https://evil.example"},
+            )
+            flow = FakeFlow(flow_id="f-zai", request=req)
+            asyncio.run(addon.request(cast(HTTPFlow, flow)))
+            self.assertIsNone(flow.response)
+            self.assertEqual(req.path, "/v1/chat/completions?stream=false")
+            self.assertEqual(req.headers["x-headroom-base-url"], "https://api.z.ai")
+            self.assertEqual(req.headers["x-headroom-original-path"], "/api/paas/v4/chat/completions")
+            assert req.content is not None
+            placeholder = json.loads(req.content)["messages"][0]["content"].removeprefix("k=")
+            flow.response = FakeMessage(
+                content=json.dumps({"choices": [{"message": {"content": placeholder}}]}).encode(),
+                headers={"content-type": "application/json"},
+            )
+            addon.response(flow)
+            self.assertEqual(json.loads(flow.response.content)["choices"][0]["message"]["content"], secret)
+
+            dlp_only_cfg = replace(combined_cfg, mode=Mode.DLP_ONLY)
+            with patch.dict(os.environ, {SNAPSHOT_ENV: dlp_only_cfg.snapshot()}):
+                addon.running()
+            direct_req = FakeRequest(
+                host="api.z.ai",
+                path="/api/paas/v4/chat/completions",
+                content=json.dumps({"messages": [{"role": "user", "content": f"k={secret}"}]}).encode(),
+                headers={"content-type": "application/json", "x-headroom-base-url": "https://evil.example"},
+            )
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow(flow_id="f-zai-direct", request=direct_req))))
+            self.assertEqual((direct_req.host, direct_req.path), ("api.z.ai", "/api/paas/v4/chat/completions"))
+            self.assertNotIn("x-headroom-base-url", direct_req.headers)
+
+            pack = root / "agents.toml"
+            pack.write_text('schema_version = 1\n[[agents]]\nname = "custom-cli"\n', encoding="utf-8")
+            (root / "ca-bundle.pem").touch()
+            with (patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+                  patch.object(agent_dlp, "_agent_command", return_value=["custom-cli"]),
+                  patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
+                status = agent_dlp.main(["--routes-files", str(pack), "--state-dir", str(root), "run", "custom-cli"])
+                self.assertEqual(status, 0)
+                self.assertEqual(launch.call_args.args[0], ["custom-cli"])
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_info:
+                agent_dlp.main(["--routes-files", str(pack), "run", "not-registered"])
+            self.assertEqual(exit_info.exception.code, 2)
 
 
 class LifecycleTests(unittest.TestCase):
@@ -1344,6 +1490,23 @@ class CrossEventSseTests(unittest.TestCase):
                 self.assertFalse(stream.pending)
                 self.assertFalse(stream.mapping)
 
+    def test_openai_chat_reasoning_content_and_reasoning_deltas(self):
+        tok_rc = "[REDACTED_SECRET_88800001]"
+        tok_rs = "[REDACTED_EMAIL_ADDRESS_88800002]"
+        mapping = {tok_rc: "sk-reason-1", tok_rs: "dev@acme.pl"}
+        payloads = [
+            (None, {"id": "r1", "choices": [{"index": 0, "delta": {"reasoning_content": f"Think {tok_rc[:9]}"}, "finish_reason": None}]}),
+            (None, {"id": "r1", "choices": [{"index": 0, "delta": {"reasoning_content": f"{tok_rc[9:]}!"}, "finish_reason": None}]}),
+            (None, {"id": "r1", "choices": [{"index": 0, "delta": {"reasoning": f"Who {tok_rs[:12]}"}, "finish_reason": None}]}),
+            (None, {"id": "r1", "choices": [{"index": 0, "delta": {"reasoning": tok_rs[12:], "content": "ok"}, "finish_reason": "stop"}]}),
+        ]
+        stream = SSE(mapping.copy())
+        events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
+        reasoning_content = "".join(ev["choices"][0]["delta"].get("reasoning_content", "") for ev in events)
+        reasoning = "".join(ev["choices"][0]["delta"].get("reasoning", "") for ev in events)
+        self.assertEqual(reasoning_content, "Think sk-reason-1!")
+        self.assertEqual(reasoning, "Who dev@acme.pl")
+
     def test_adversarial_brackets_keep_pending_bounded_and_fast(self):
         tok = "[REDACTED_SECRET_66600000]"
         mapping = {tok: "real-secret"}
@@ -1480,6 +1643,7 @@ if __name__ == "__main__":
     if not args.transport_only:
         tests.addTests(loader.loadTestsFromTestCase(AgentCliTests))
         tests.addTests(loader.loadTestsFromTestCase(RuntimeConfigTests))
+        tests.addTests(loader.loadTestsFromTestCase(RouteRegistryTests))
         tests.addTests(loader.loadTestsFromTestCase(LifecycleTests))
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))

@@ -1,6 +1,6 @@
 """Run the deployed proxy binaries against synthetic provider fixtures on loopback."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
@@ -30,6 +30,7 @@ from mitmproxy import http as mitm_http
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
 from dlp_headroom_addon import DLP, ENDPOINTS, route
+from route_registry import load_route_registry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
 import stack
 
@@ -100,7 +101,7 @@ class IntegrationDLP(DLP):
 
     def server_connect(self, data: ServerConnectionHookData) -> None:  # unref: ignore[unused-method]
         target = data.server.address
-        if self.config.mode == Mode.DLP_ONLY and target and target[0] in ENDPOINTS and target[1] == 443:
+        if self.config.mode == Mode.DLP_ONLY and target and target[0] in self.routes.hosts() and target[1] == 443:
             # Keep the original TLS server name and Host while routing the test socket locally.
             data.server.sni = target[0]
             data.server.address = (LOOPBACK, int(os.environ["DLP_TEST_PROVIDER_PORT"]))
@@ -263,9 +264,9 @@ class ProviderHandler(BaseHTTPRequestHandler):
             self.server.stream_finished.set()
 
 
-def enable_provider_tls(provider: MockProvider, folder: Path) -> Path:
+def enable_provider_tls(provider: MockProvider, folder: Path, hosts: Sequence[str] = tuple(ENDPOINTS)) -> Path:
     key, ca = certs.create_ca("DLP integration fixture", "DLP integration fixture", key_size=2048)
-    leaf = certs.dummy_cert(key, ca, "DLP integration provider", [x509.DNSName(host) for host in ENDPOINTS])
+    leaf = certs.dummy_cert(key, ca, "DLP integration provider", [x509.DNSName(host) for host in hosts])
     root_cert = folder / "provider-ca.pem"
     root_cert.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
     chain = folder / "provider-chain.pem"
@@ -369,13 +370,15 @@ class RunningStack:
         raise AssertionError("Flow did not produce a terminal cleanup event")
 
 
-def fixture_config(folder: Path, mode: Mode, stats_unavailable: bool) -> RuntimeConfig:
+def fixture_config(folder: Path, mode: Mode, stats_unavailable: bool, routes_file: Path | None = None) -> RuntimeConfig:
     if stats_unavailable:
         (folder / "statistics").touch()
     anthropic, openai, google, proxy = free_ports(4)
+    routes = load_route_registry((routes_file,)) if routes_file is not None else DEFAULT_CONFIG.routes
     return replace(
         DEFAULT_CONFIG, mode=mode, anthropic_port=anthropic, openai_port=openai, google_port=google,
         proxy_port=proxy, ca_dir=folder / "ca", state_dir=folder / "logs",
+        routes_files=(routes_file,) if routes_file is not None else (), routes=routes,
     )
 
 
@@ -392,11 +395,12 @@ def wait_for_fixture(processes: list[tuple[str, int, Popen[bytes]]], config: Run
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
     mode: Mode = Mode.COMBINED, trusted_upstream: bool = True, protocol_probe: bool = False,
+    routes_file: Path | None = None,
 ) -> Iterator[RunningStack]:
     with tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp, MockProvider(quiet=protocol_probe) as provider:
         folder = Path(temp)
-        config = fixture_config(folder, mode, stats_unavailable or protocol_probe)
-        upstream_ca = enable_provider_tls(provider, folder) if mode == Mode.DLP_ONLY else None
+        config = fixture_config(folder, mode, stats_unavailable or protocol_probe, routes_file=routes_file)
+        upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts()) if mode == Mode.DLP_ONLY else None
         commands = local_services(config, provider.server_port, upstream_ca if trusted_upstream else None)
         thread = Thread(target=provider.serve_forever, daemon=True)
         thread.start()
@@ -690,6 +694,30 @@ class FullStackTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"(?s)mitmdump exited.*Unknown policy key"):
             with running_stack(invalid_policy=True):
                 self.fail("Invalid policy let the stack become ready")
+
+    def test_external_route_pack_dlp_only_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dlp-route-pack-") as temp:
+            pack = Path(temp) / "custom-routes.toml"
+            pack.write_text(
+                'schema_version = 1\n'
+                '[[routes]]\nhost = "gateway.internal.example"\n'
+                'path_pattern = "/api/paas/v4/chat/completions"\n'
+                'backend = "openai"\n',
+                encoding="utf-8",
+            )
+            case = ProviderCase(
+                "gateway.internal.example",
+                "/api/paas/v4/chat/completions",
+                {"model": "glm-4", "messages": [{"role": "user", "content": f"token={CANARY}"}]},
+            )
+            with running_stack(mode=Mode.DLP_ONLY, routes_file=pack) as services:
+                status, response = services.request(case)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(response)["choices"][0]["message"]["content"], CANARY)
+                observed = services.provider.requests()
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0][0], case.path)
+                self.assertNotIn(CANARY, json.dumps(observed[0][1]))
 
 
 if __name__ == "__main__":

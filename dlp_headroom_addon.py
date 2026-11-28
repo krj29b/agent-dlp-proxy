@@ -23,26 +23,13 @@ if str(ROOT) not in sys.path:
 
 from dlp.engine import Scanner  # noqa: E402
 from dlp.sse import MAX_BODY, SSE, dump, restore_json  # noqa: E402
+from route_registry import DEFAULT_ROUTES, RouteRegistry, RouteSpec  # noqa: E402
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, child_runtime_config  # noqa: E402
 
 
 LOG = logging.getLogger("ai-dlp")
-ANTHROPIC_PATH = re.compile(r"/v1/messages(?:/count_tokens)?")
-OPENAI_PATH = re.compile(r"/v1/(?:chat/completions|responses(?:/compact)?)")
-CODEX_PATH = re.compile(r"/backend-api/(?:codex/)?responses(?:/compact)?")
-GEMINI_PATH = re.compile(r"/v1(?:beta)?/models/[A-Za-z0-9_.-]+:(?:streamGenerateContent|generateContent|countTokens)")
-CLOUDCODE_PATH = re.compile(r"/v1internal:(?:streamGenerateContent|generateContent|countTokens)")
-GOOGLE_CLOUDCODE = {
-    "cloudcode-pa.googleapis.com",
-    "daily-cloudcode-pa.googleapis.com",
-    "autopush-cloudcode-pa.googleapis.com",
-}
-ENDPOINTS = {
-    "api.anthropic.com": (ANTHROPIC_PATH, "anthropic"),
-    "api.openai.com": (OPENAI_PATH, "openai"),
-    "chatgpt.com": (CODEX_PATH, "openai"),
-    "generativelanguage.googleapis.com": (GEMINI_PATH, "google"),
-    **{host: (CLOUDCODE_PATH, "google") for host in GOOGLE_CLOUDCODE},
+ENDPOINTS: dict[str, tuple[re.Pattern[str], str]] = {
+    spec.host: (spec.compiled(), spec.backend) for spec in DEFAULT_ROUTES.routes
 }
 STATS_FILE = DEFAULT_CONFIG.stats_file
 MAX_RECENT_EVENTS = 15
@@ -161,11 +148,10 @@ class DLPStats:
                 temporary.unlink(missing_ok=True)
 
 
-def route(host: str, path: str, config: RuntimeConfig = DEFAULT_CONFIG) -> int | None:
-    endpoint = ENDPOINTS.get(host.lower().rstrip("."))
-    if endpoint and endpoint[0].fullmatch(path.split("?", 1)[0]):
-        return config.headroom[endpoint[1]]
-    return None
+def route(host: str, path: str, config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None) -> int | None:
+    registry = routes if routes is not None else config.routes
+    spec = registry.match(host, path)
+    return config.headroom[spec.backend] if spec is not None else None
 
 
 def content_type(message):
@@ -187,8 +173,10 @@ def is_supported_request(request: http.Request) -> bool:
     )
 
 
-def classify_request(request: http.Request, config: RuntimeConfig = DEFAULT_CONFIG) -> tuple[RequestOutcome, int | None]:
-    port = route(request.host, request.path, config)
+def classify_request(
+    request: http.Request, config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None,
+) -> tuple[RequestOutcome, int | None]:
+    port = route(request.host, request.path, config, routes)
     if port is None:
         return RequestOutcome.UNSUPPORTED, None
     if not is_supported_request(request) or request.trailers:
@@ -240,32 +228,32 @@ async def _scan_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, di
         raise
 
 
-def prepare_origin(request: http.Request, _port: int, content: bytes) -> None:
+def prepare_origin(request: http.Request, _port: int, content: bytes, _spec: RouteSpec | None = None) -> None:
     request.content = content
     request.headers.pop("x-headroom-base-url", None)
     request.headers.pop("x-headroom-original-path", None)
     request.headers["accept-encoding"] = "identity"
 
 
-def prepare_forwarding(request: http.Request, port: int, content: bytes) -> None:
-    prepare_origin(request, port, content)
-    if request.host.lower().rstrip(".") == "chatgpt.com":
-        request.headers["x-headroom-base-url"] = "https://chatgpt.com"
-        request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
+def prepare_forwarding(request: http.Request, port: int, content: bytes, spec: RouteSpec | None = None) -> None:
+    prepare_origin(request, port, content, spec)
+    if spec is not None:
+        if spec.forward_base_url:
+            request.headers["x-headroom-base-url"] = spec.forward_base_url
+        if spec.forward_original_path:
+            request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
+        if spec.headroom_path:
+            _, sep, query = request.path.partition("?")
+            request.path = f"{spec.headroom_path}{sep}{query}"
     request.scheme = "http"
     request.host = LOOPBACK
     request.port = port
     request.host_header = f"{LOOPBACK}:{port}"
 
 
-def endpoint_label(request: http.Request) -> str:
-    host = request.host.lower().rstrip(".")
-    path = request.path.split("?", 1)[0]
-    if host == "generativelanguage.googleapis.com":
-        prefix, _, resource = path.partition("/models/")
-        _, _, operation = resource.partition(":")
-        path = f"{prefix}/models/{{model}}:{operation}"
-    return f"{host}{path}"
+def endpoint_label(request: http.Request, spec: RouteSpec | None = None, routes: RouteRegistry | None = None) -> str:
+    registry = routes if routes is not None else DEFAULT_ROUTES
+    return registry.format_label(request.host, request.path, spec)
 
 
 class DLP:
@@ -277,6 +265,7 @@ class DLP:
     def running(self) -> None:
         self.scanner = None
         config = child_runtime_config()
+        self.routes = self._injected_routes if self._injected_routes is not None else config.routes
         self.forward = prepare_origin if config.mode == Mode.DLP_ONLY else prepare_forwarding
         if config.mode.dlp_enabled:
             self.stats = DLPStats(self.stats_file if self.stats_file is not None else config.stats_file)
@@ -289,28 +278,29 @@ class DLP:
 
     async def request(self, flow: http.HTTPFlow) -> None:
         request = flow.request
-        outcome, port = classify_request(request, self.config)
+        outcome, port = classify_request(request, self.config, self.routes)
         if port is None:
             return
         if outcome is RequestOutcome.REJECTED:
             component = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
             self._reject(flow, outcome, 415, component + b" requires HTTPS POST with uncompressed JSON and no trailers")
             return
+        spec = self.routes.match(request.host, request.path)
         if outcome is RequestOutcome.COMPRESSION_ONLY:
-            await self._compress(flow, port)
+            await self._compress(flow, port, spec)
             return
         if self.scanner is None:
             self._reject(flow, RequestOutcome.FAILED, 503, b"DLP scanner unavailable")
             return
-        await self._protect(flow, port, self.scanner)
+        await self._protect(flow, port, self.scanner, spec)
 
-    async def _compress(self, flow: http.HTTPFlow, port: int) -> None:
+    async def _compress(self, flow: http.HTTPFlow, port: int, spec: RouteSpec | None) -> None:
         request = flow.request
         flow.response = http.Response.make(422, b"Compression router could not process the request")
         try:
             body = _checked_body(request.raw_content)
             await asyncio.to_thread(_json_body, body)
-            self.forward(request, port, body)
+            self.forward(request, port, body, spec)
         except RequestTooLarge:
             flow.response = http.Response.make(413, b"Proxy request body exceeds the size limit")
         except Exception:
@@ -319,15 +309,15 @@ class DLP:
             flow.metadata[COMPRESSION_FLOW] = True
             flow.response = None
 
-    async def _protect(self, flow: http.HTTPFlow, port: int, scanner: Scanner) -> None:
+    async def _protect(self, flow: http.HTTPFlow, port: int, scanner: Scanner, spec: RouteSpec | None) -> None:
         request = flow.request
         # mitmproxy forwards when the request hook returns without a response.
         flow.response = http.Response.make(422, b"DLP could not sanitize the request")
         mapping: dict[str, str] = {}
         try:
             content, mapping = await _scan_request(scanner, request.raw_content)
-            endpoint = endpoint_label(request)
-            self.forward(request, port, content)
+            endpoint = endpoint_label(request, spec, self.routes)
+            self.forward(request, port, content, spec)
             self.mappings[flow.id] = mapping
             flow.response = None
         except RequestTooLarge:
@@ -346,11 +336,13 @@ class DLP:
         if self.config.mode.dlp_enabled:
             self.stats.record_outcome(outcome)
 
-    def __init__(self, stats_file: Path | None = None) -> None:
+    def __init__(self, stats_file: Path | None = None, routes: RouteRegistry | None = None) -> None:
         self.scanner: Scanner | None = None
         self.mappings: dict[str, dict[str, str]] = {}
         self.config: RuntimeConfig = DEFAULT_CONFIG
-        self.forward: Callable[[http.Request, int, bytes], None] = prepare_forwarding
+        self._injected_routes: RouteRegistry | None = routes
+        self.routes: RouteRegistry = routes if routes is not None else DEFAULT_ROUTES
+        self.forward: Callable[[http.Request, int, bytes, RouteSpec | None], None] = prepare_forwarding
         self.stats_file: Path | None = stats_file
         self.stats: DLPStats = DLPStats(stats_file if stats_file is not None else STATS_FILE)
 

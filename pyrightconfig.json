@@ -5,6 +5,7 @@
     "dlp",
     "agent_dlp.py",
     "diagnostics.py",
+    "route_registry.py",
     "runtime_config.py",
     "service_runner.py",
     "stack_state.py",

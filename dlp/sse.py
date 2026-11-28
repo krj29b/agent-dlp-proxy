@@ -207,7 +207,7 @@ def _extract_openai_chat(payload: dict[str, Any]) -> list[DeltaSlot]:
             continue
         c_idx = choice.get("index", pos)
         finish = choice.get("finish_reason") is not None
-        for field in ("content", "refusal"):
+        for field in ("content", "refusal", "reasoning_content", "reasoning"):
             value = delta.get(field)
             if isinstance(value, str):
                 channel = ("openai_chat", str(c_idx), field)

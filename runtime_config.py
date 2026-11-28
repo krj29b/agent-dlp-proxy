@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import tomllib
 
+from route_registry import DEFAULT_ROUTES, RouteError, RouteRegistry, load_route_registry
+
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_FILE = ROOT / "agent-dlp.toml"
@@ -19,7 +21,7 @@ SECTIONS = {
     "proxy": {"port": "proxy_port"},
     "headroom": {"anthropic_port": "anthropic_port", "openai_port": "openai_port", "google_port": "google_port"},
     "lifecycle": {"startup_timeout_seconds": "startup_timeout_seconds", "shutdown_timeout_seconds": "shutdown_timeout_seconds"},
-    "paths": {"state_dir": "state_dir", "ca_dir": "ca_dir"},
+    "paths": {"state_dir": "state_dir", "ca_dir": "ca_dir", "routes_files": "routes_files"},
 }
 
 
@@ -69,6 +71,8 @@ class RuntimeConfig:
     shutdown_timeout_seconds: float = 11.0
     state_dir: Path = ROOT / "logs"
     ca_dir: Path = _default_ca_dir()
+    routes_files: tuple[Path, ...] = ()
+    routes: RouteRegistry = DEFAULT_ROUTES
 
     @property
     def headroom(self) -> dict[str, int]:
@@ -93,11 +97,13 @@ class RuntimeConfig:
 
     def settings(self) -> dict[str, object]:
         fields = asdict(self)
+        fields.pop("routes", None)
         fields["state_dir"], fields["ca_dir"] = str(self.state_dir), str(self.ca_dir)
+        fields["routes_files"] = [str(path) for path in self.routes_files]
         return fields
 
     def snapshot(self) -> str:
-        return json.dumps(self.settings(), sort_keys=True)
+        return json.dumps({**self.settings(), "routes": self.routes.to_dict()}, sort_keys=True)
 
     def fingerprint(self) -> str:
         return hashlib.sha256(self.snapshot().encode("utf-8")).hexdigest()
@@ -126,6 +132,12 @@ def _directory(value: object, field: str) -> Path:
     return path
 
 
+def _route_files(value: object, field: str) -> tuple[Path, ...]:
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError(f"{field} must be a list of file paths.")
+    return tuple(_path(item, field) for item in value)
+
+
 def _port(value: object, field: str) -> int:
     if type(value) is not int or not 1 <= value <= 65535:
         raise ConfigError(f"{field} must be an integer from 1 to 65535.")
@@ -141,11 +153,16 @@ def _timeout(value: object, field: str) -> float:
     raise ConfigError(f"{field} must be a positive finite number.")
 
 
-def _resolve(values: Mapping[str, object]) -> RuntimeConfig:
+def _resolve(values: Mapping[str, object], *, preloaded_routes: RouteRegistry | None = None) -> RuntimeConfig:
     try:
         mode = Mode(values["mode"])
     except ValueError:
         raise ConfigError("mode must be 'combined', 'dlp-only', or 'compression-only'.") from None
+    routes_files = _route_files(values["routes_files"], "paths.routes_files")
+    try:
+        routes = preloaded_routes if preloaded_routes is not None else load_route_registry(routes_files)
+    except RouteError as exc:
+        raise ConfigError(str(exc)) from None
     config = RuntimeConfig(
         mode=mode,
         proxy_port=_port(values["proxy_port"], "proxy.port"),
@@ -156,6 +173,8 @@ def _resolve(values: Mapping[str, object]) -> RuntimeConfig:
         shutdown_timeout_seconds=_timeout(values["shutdown_timeout_seconds"], "lifecycle.shutdown_timeout_seconds"),
         state_dir=_directory(values["state_dir"], "paths.state_dir"),
         ca_dir=_directory(values["ca_dir"], "paths.ca_dir"),
+        routes_files=routes_files,
+        routes=routes,
     )
     if len(set(config.ports)) != len(config.ports):
         raise ConfigError("The proxy and Headroom ports must be distinct.")
@@ -197,6 +216,8 @@ def _parse_overrides(values: Mapping[str, str]) -> dict[str, object]:
                 result[key] = int(value)
             elif key.endswith("_timeout_seconds"):
                 result[key] = float(value)
+            elif key == "routes_files":
+                result[key] = [part for part in value.split(os.pathsep) if part.strip()] if value.strip() else []
             else:
                 result[key] = value
         except ValueError:
@@ -225,8 +246,9 @@ def child_runtime_config() -> RuntimeConfig:
         return load_runtime_config()
     try:
         values = json.loads(snapshot)
-        if not isinstance(values, dict) or values.keys() != ENV_KEYS.keys():
+        if not isinstance(values, dict) or values.keys() != (ENV_KEYS.keys() | {"routes"}):
             raise ValueError
-    except ValueError:
+        routes = RouteRegistry.from_dict(values["routes"])
+    except (RouteError, TypeError, ValueError):
         raise ConfigError("The stack runtime snapshot is invalid.") from None
-    return _resolve(values)
+    return _resolve(values, preloaded_routes=routes)
