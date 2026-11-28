@@ -1,0 +1,216 @@
+# System Architecture
+
+`agent-dlp-proxy` is a local, loopback-only DLP and token-compression proxy for CLI coding agents (`codex`, `claude`). Its core invariant is **DLP-before-compression**: sensitive values in supported HTTPS JSON requests are replaced with per-request placeholders inside `mitmdump` before the request ever reaches Headroom or an upstream model provider, and restored locally on the way back.
+
+For security assumptions and verified invariant evidence, see [THREAT_MODEL.md](THREAT_MODEL.md) and [p0-requirements.md](qualification/p0-requirements.md).
+
+---
+
+## 1. System Topology and Trust Boundaries
+
+All proxy and compression services bind to `127.0.0.1`. The agent trusts a locally generated CA bundle (`ca-bundle.pem` = `certifi` roots + local mitmproxy CA) so `mitmdump` can inspect mapped HTTPS endpoints while leaving unmapped hosts untouched via `--allow-hosts`.
+
+```mermaid
+flowchart LR
+    subgraph Local["Local Trust Boundary (127.0.0.1)"]
+        Agent["Coding Agent CLI (codex / claude)"]
+        CA["Local CA Bundle (ca-bundle.pem)"]
+        subgraph Mitm["mitmdump :8080 (.venv, Python 3.12)"]
+            Addon["DLP Addon (dlp_headroom_addon.py)"]
+            Routes["RouteRegistry (route_registry.py)"]
+            Scanner["Scanner Layers 1-3 (dlp/)"]
+            SSE["JSON / SSE Restorer (dlp/sse.py)"]
+            Stats["DLPStats (logs/dlp-stats.json)"]
+        end
+        subgraph Headroom["Headroom Backends (.headroom-venv, Python 3.11)"]
+            HAnth["Anthropic :8781"]
+            HOpen["OpenAI :8782"]
+            HGoog["Google :8783"]
+        end
+    end
+
+    subgraph Upstream["External Provider APIs (HTTPS :443)"]
+        Anth["api.anthropic.com"]
+        Open["api.openai.com"]
+        Goog["generativelanguage.googleapis.com"]
+    end
+
+    Agent -->|"HTTPS POST via HTTP_PROXY"| Addon
+    CA -.->|"TLS trust"| Agent
+    Addon --> Routes
+    Addon -->|"Sanitize request"| Scanner
+    Addon -.->|"Counts & metadata only"| Stats
+    Addon -->|"combined / compression-only"| HAnth
+    Addon -->|"combined / compression-only"| HOpen
+    Addon -->|"combined / compression-only"| HGoog
+    Addon -->|"dlp-only (verified HTTPS)"| Anth
+    Addon -->|"dlp-only (verified HTTPS)"| Open
+    Addon -->|"dlp-only (verified HTTPS)"| Goog
+    HAnth -->|"Compressed HTTPS"| Anth
+    HOpen -->|"Compressed HTTPS"| Open
+    HGoog -->|"Compressed HTTPS"| Goog
+    Addon -->|"Restore placeholders"| SSE
+    SSE -->|"Restored JSON / SSE"| Agent
+```
+
+### Runtime isolation
+
+| Environment | Python | Purpose |
+| --- | --- | --- |
+| `.venv` | 3.12+ | `agent-dlp` CLI, `stack.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
+| `.headroom-venv` | 3.11 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
+| `.quality-venv` | 3.12+ | Development and pre-commit checks (`quality_gate.py`, Ruff, Pyright, Radon, unref, coverage). |
+
+---
+
+## 2. Operating Modes and Route Scope
+
+Runtime modes are defined in [runtime_config.py](../runtime_config.py) (`Mode`):
+
+| Mode | DLP Scanning & Restoration | Headroom Compression | Upstream Transport |
+| --- | --- | --- | --- |
+| `combined` *(default)* | Enabled | Enabled (`:8781`–`:8783`) | `mitmdump` -> loopback Headroom -> HTTPS provider |
+| `dlp-only` | Enabled | Disabled (not started) | `mitmdump` -> verified HTTPS provider directly |
+| `compression-only` | **Disabled (unprotected)** | Enabled (`:8781`–`:8783`) | `mitmdump` -> loopback Headroom -> HTTPS provider |
+
+### Built-in routes and external route packs
+
+[route_registry.py](../route_registry.py) (`DEFAULT_ROUTES`) is the single source of truth for default intercepted hosts, path patterns, and allowlisted agents (`codex`, `claude`):
+
+| Host | Path Pattern | Backend | Label Mode |
+| --- | --- | --- | --- |
+| `api.anthropic.com` | `/v1/messages(?:/count_tokens)?` | `anthropic` (`:8781`) | `exact` |
+| `api.openai.com` | `/v1/(?:chat/completions\|responses(?:/compact)?)` | `openai` (`:8782`) | `exact` |
+| `generativelanguage.googleapis.com` | `/v1(?:beta)?/models/[A-Za-z0-9_.-]+:(?:streamGenerateContent\|generateContent\|countTokens)` | `google` (`:8783`) | `gemini_model` |
+
+Operators can extend routes and agent names via declarative TOML route packs (`paths.routes_files` / `DLP_ROUTES_FILES`). Route packs are validated at startup (DNS hostnames only, no IPs or `localhost`, HTTPS port 443 origins, regex safety checks, max 64 routes / 32 agents). Invalid packs prevent stack readiness.
+
+---
+
+## 3. DLP Scanning Engine (`dlp/`)
+
+Default scanning runs strictly on the Python 3.12+ standard library for instant startup and zero ML dependencies.
+
+1. **JSON walker (`dlp/engine.py`)**: Recursively traverses request JSON string values. Protocol/metadata keys (`SKIP`, e.g., `role`, `model`, `tools`, `tool_call_id`, `usage`) are skipped to avoid corrupting API envelopes. Explicit secret keys (`SECRET_KEYS`: `password`, `passwd`, `hasło`, `haslo`, `api_key`, `apikey`, `client_secret`) are masked unconditionally.
+2. **Detection layers (single-pass span resolution)**:
+   - **Literal guard**: Existing `[REDACTED_...]` tokens in user text are tagged `LITERAL` (`PRIO_LITERAL`) so they are never confused with synthetic placeholders.
+   - **Layer 1 (`dlp/secrets.py`)**: Deterministic secret patterns (API keys, tokens, PEM blocks, credentials).
+   - **Layer 2 (`dlp/pii.py`)**: Structured PII detectors (emails, IPs, IBAN/PESEL/cards, phone numbers, etc.).
+   - **Layer 3 (`dlp/policy.py`)**: User policy (`dlp-policy.toml`) deny patterns, deny domains, and allowlisted terms.
+   - **Layer 4 (`dlp/prose.py`)**: Optional prose NER, excluded from the initial qualified release (`STAB-04`).
+3. **Offset-only cache**: `Scanner.sanitize_cache` is an LRU (`MAX_CACHE = 1024`) keyed by SHA-256 digest of input text, storing only `(start, end, kind)` tuples — never raw secret values.
+4. **Per-request placeholder isolation**: Each request generates a fresh 96-bit random prefix (`secrets.randbits(96)`), producing `[REDACTED_<KIND>_<PREFIX><INDEX>]` placeholders up to `MAX_MAPPINGS = 8192` per request. Mappings live only in memory under `flow.id`.
+
+---
+
+## 4. Request, Forwarding, and Restoration Flow
+
+```mermaid
+sequenceDiagram
+    participant Agent as Agent CLI
+    participant Addon as mitmdump DLP Addon
+    participant Scan as dlp.Scanner (worker thread)
+    participant HR as Headroom (combined mode)
+    participant API as Upstream Provider
+
+    Agent->>Addon: HTTPS POST (JSON)
+    Addon->>Addon: classify_request()
+    alt Unmapped host/path
+        Addon-->>API: Pass through unmodified
+    else Unsupported format / trailers / non-POST
+        Addon-->>Agent: 415 Unsupported Media Type
+    else Scanner not ready (protected mode)
+        Addon-->>Agent: 503 Service Unavailable
+    else Protected request
+        Addon->>Scan: _scan_request() in asyncio.to_thread()
+        Note over Addon,Scan: Cancelled hook attaches _discard_scan() callback
+        alt Body > 8 MiB (raw or sanitized)
+            Addon-->>Agent: 413 Payload Too Large
+        else JSON / scan / mapping error
+            Addon-->>Agent: 422 Unprocessable Entity
+        else Sanitized OK
+            Scan-->>Addon: (sanitized_bytes, flow_mapping)
+            Addon->>Addon: Store mappings[flow.id], record stats (counts only)
+            alt combined mode
+                Addon->>HR: Forward sanitized JSON to 127.0.0.1:<backend_port>
+                HR->>API: Compressed HTTPS request
+                API-->>HR: JSON or SSE response
+                HR-->>Addon: Response
+            else dlp-only mode
+                Addon->>API: Forward sanitized JSON over verified HTTPS
+                API-->>Addon: JSON or SSE response
+            end
+            alt SSE stream (text/event-stream, identity)
+                Addon->>Addon: responseheaders() attaches SSE(mapping) filter
+                loop Each TCP/SSE chunk
+                    Addon-->>Agent: Incrementally restored SSE chunk
+                end
+            else Buffered JSON / non-streamed SSE
+                Addon->>Addon: response() restores payload via restore_json() / SSE()
+                Addon-->>Agent: Restored response
+            end
+            Addon->>Addon: Pop & clear mappings[flow.id] (response / error hook)
+        end
+    end
+```
+
+### Fail-closed error handling
+
+`DLP._protect()` initializes `flow.response` to `422` before scanning and only clears it to allow forwarding once sanitization and `prepare_forwarding` / `prepare_origin` succeed. Any exception or cancellation clears the per-flow mapping in `finally`.
+
+| Status | Trigger |
+| --- | --- |
+| `413` | Original or sanitized JSON body exceeds `MAX_BODY` (8 MiB). |
+| `415` | Mapped route uses non-POST, non-HTTPS, non-JSON, non-`identity` encoding, or HTTP trailers. |
+| `422` | Invalid JSON, non-object root, > 8,192 mappings, or unexpected sanitization/forwarding error. |
+| `503` | Mapped protected request arrives before `Scanner` finishes startup warmup. |
+
+### Cross-event SSE restoration (`dlp/sse.py`)
+
+Streaming responses can split a single `[REDACTED_...]` placeholder across arbitrary TCP chunks or JSON `delta` events (including escaped JSON strings inside tool-call arguments). `SSE` buffers only the bounded pending suffix needed to complete a potential placeholder match, flushes non-matching text immediately, and flushes all remaining buffered text on `finish_reason` / stream EOF.
+
+---
+
+## 5. Configuration Propagation and Stack Lifecycle
+
+Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [runtime_config.py](../runtime_config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records its SHA-256 fingerprint in the stack state file so config drift is detected.
+
+### Lifecycle state machine (`stack.py` & `stack_state.py`)
+
+Managed services (`mitmdump`, plus `anthropic`, `openai`, `google` Headroom instances when `mode.uses_headroom` is true) are tracked in `<state_dir>/stack-state.json` with `(pid, created)` process identities so reused PIDs or unrelated listeners are never signaled.
+
+```mermaid
+stateDiagram-v2
+    [*] --> STOPPED
+    STOPPED --> STARTING : start / ensure
+    STARTING --> READY : all required ports listening & proxy ready
+    STARTING --> FAILED : port in use / policy invalid / startup timeout
+    READY --> DEGRADED : managed process exits or unowned listener detected
+    READY --> STOPPING : stop / restart
+    DEGRADED --> STOPPING : stop / restart
+    FAILED --> STOPPING : stop (explicit recovery)
+    STOPPING --> STOPPED : all owned PIDs terminated
+    STOPPING --> FAILED : shutdown timeout (STOP_FAILED)
+```
+
+### Bounded service logs and telemetry
+
+- **Service logs (`service_runner.py`)**: Each managed service runs its console script entry point in-process behind `RollingLog`, capping Python stdout/stderr to two 1 MiB segments (`<service>.log` and `<service>.log.1`) opened afresh at launch.
+- **DLP statistics (`DLPStats`)**: Written atomically to `<state_dir>/dlp-stats.json`. Records only request counts, category totals, fixed endpoint labels, and up to 15 recent events (max 8 placeholder IDs each) — never raw values. Statistics write failures log one warning per process and never block or weaken request protection.
+- **Diagnostics (`diagnostics.py`)**: `agent-dlp doctor` validates runtime configuration, environments, ports, and (optionally) runs an isolated loopback protocol probe without retaining sensitive artifacts.
+
+---
+
+## 6. Module Map
+
+| Path | Responsibility |
+| --- | --- |
+| [agent_dlp.py](../agent_dlp.py) | Unified CLI (`start`, `ensure`, `stop`, `restart`, `status`, `stats`, `doctor`, `run`). |
+| [runtime_config.py](../runtime_config.py) | Operational config resolution, mode definitions, and child snapshot serialization. |
+| [route_registry.py](../route_registry.py) | Built-in provider routes, external TOML route pack loader, and SSRF/regex validation. |
+| [stack.py](../stack.py) | Process launch, readiness polling, CA bundle assembly, ownership checks, and shutdown. |
+| [stack_state.py](../stack_state.py) | Atomic persistent lifecycle state (`Phase`, PID identity validation, failure codes). |
+| [service_runner.py](../service_runner.py) | In-process service wrapper providing bounded 2 x 1 MiB rolling logs. |
+| [diagnostics.py](../diagnostics.py) | Environment, config, port, and isolated synthetic protocol probe checks. |
+| [dlp_headroom_addon.py](../dlp_headroom_addon.py) | mitmproxy addon: request classification, fail-closed scanning, forwarding, restoration, stats. |
+| [dlp/](../dlp/) | Core DLP engine (`engine.py`, `secrets.py`, `pii.py`, `policy.py`, `sse.py`, `types.py`). |

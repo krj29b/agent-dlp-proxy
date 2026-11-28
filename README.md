@@ -14,6 +14,8 @@ CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
 | `8782` | Headroom for OpenAI | `api.openai.com` for Chat Completions and Responses |
 | `8783` | Headroom for Google | `generativelanguage.googleapis.com` for Gemini API generation and token counting |
 
+See [docs/architecture.md](docs/architecture.md) for the component topology, request/SSE restoration flow, and stack lifecycle diagrams.
+
 ## Protection Layers
 
 The scanner in `dlp/` uses Python 3.12+'s standard library for its default layers (instant startup, no ML dependencies required):
