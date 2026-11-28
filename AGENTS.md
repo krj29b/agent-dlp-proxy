@@ -71,5 +71,6 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S101,S105,S106` | `test_dlp.py`, `RUFF_PER_FILE_IGNORES` | Unit tests contain synthetic canary secret literals and assertions. |
 | ruff | `S603` | `test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
 | unref | `unused-method` | `test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
+| unref | `unused-method` | `test_integration.py`, `IntegrationDLP.server_connect` | mitmproxy dispatches the fixture hook by name to connect to the loopback TLS provider. |
 
 Radon and Pyright currently have no exceptions.

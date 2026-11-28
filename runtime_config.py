@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parent
+DEFAULT_CONFIG_FILE = ROOT / "agent-dlp.toml"
 LOOPBACK = "127.0.0.1"
 SNAPSHOT_ENV = "_AGENT_DLP_RUNTIME_SNAPSHOT"
 SECTIONS = {
@@ -25,6 +27,29 @@ class ConfigError(RuntimeError):
     """Operational settings could not be resolved safely."""
 
 
+class Mode(StrEnum):
+    COMBINED = "combined"
+    DLP_ONLY = "dlp-only"
+    COMPRESSION_ONLY = "compression-only"
+
+    @property
+    def dlp_enabled(self) -> bool:
+        return self != Mode.COMPRESSION_ONLY
+
+    @property
+    def uses_headroom(self) -> bool:
+        return self != Mode.DLP_ONLY
+
+    @property
+    def proxy_ready_message(self) -> str:
+        return "DLP scanners ready" if self.dlp_enabled else "Compression routing ready"
+
+    @property
+    def summary(self) -> str:
+        protection = "DLP enabled on supported routes" if self.dlp_enabled else "DLP disabled (unprotected)"
+        return f"{self.value} mode. {protection}."
+
+
 def _default_ca_dir() -> Path:
     try:
         return Path.home() / ".mitmproxy"
@@ -35,7 +60,7 @@ def _default_ca_dir() -> Path:
 
 @dataclass(frozen=True)
 class RuntimeConfig:
-    mode: str = "combined"
+    mode: Mode = Mode.COMBINED
     proxy_port: int = 8080
     anthropic_port: int = 8781
     openai_port: int = 8782
@@ -51,7 +76,8 @@ class RuntimeConfig:
 
     @property
     def ports(self) -> tuple[int, ...]:
-        return (*self.headroom.values(), self.proxy_port)
+        headroom_ports = tuple(self.headroom.values()) if self.mode.uses_headroom else ()
+        return (*headroom_ports, self.proxy_port)
 
     @property
     def proxy_url(self) -> str:
@@ -116,9 +142,12 @@ def _timeout(value: object, field: str) -> float:
 
 
 def _resolve(values: Mapping[str, object]) -> RuntimeConfig:
-    if values["mode"] != "combined":
-        raise ConfigError("mode must be 'combined'. Independent modes require a later release.")
+    try:
+        mode = Mode(values["mode"])
+    except ValueError:
+        raise ConfigError("mode must be 'combined', 'dlp-only', or 'compression-only'.") from None
     config = RuntimeConfig(
+        mode=mode,
         proxy_port=_port(values["proxy_port"], "proxy.port"),
         anthropic_port=_port(values["anthropic_port"], "headroom.anthropic_port"),
         openai_port=_port(values["openai_port"], "headroom.openai_port"),
@@ -181,7 +210,7 @@ def load_runtime_config(
 ) -> RuntimeConfig:
     env = os.environ if environ is None else environ
     selected = config_file if config_file is not None else env.get("DLP_CONFIG_FILE")
-    path = ROOT / "agent-dlp.toml" if selected is None else _path(selected, "The config file")
+    path = DEFAULT_CONFIG_FILE if selected is None else _path(selected, "The config file")
     file_values = _flatten(_read_toml(path, selected is not None))
     env_values = {key: env[name] for key, name in ENV_KEYS.items() if name in env}
     supplied = env_values | dict(overrides or {})

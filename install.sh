@@ -127,15 +127,16 @@ if [[ "$recreate" -eq 1 ]] && dlp_existing="$(venv_python "$stack_dir/.venv" 2>/
     "$dlp_existing" "$stack_dir/stack.py" stop >/dev/null 2>&1 || true
 fi
 
-printf '[2/6] Ensuring Python 3.12 & 3.11 virtual environments...\n'
+printf '[2/6] Ensuring runtime virtual environments...\n'
 ensure_venv "$stack_dir/.venv" 3.12 --seed
-ensure_venv "$stack_dir/.headroom-venv" 3.11
+dlp_python="$(venv_python "$stack_dir/.venv")"
+mode="$("$dlp_python" -c 'from runtime_config import load_runtime_config; print(load_runtime_config().mode)')"
+if [[ "$mode" != dlp-only ]]; then
+    ensure_venv "$stack_dir/.headroom-venv" 3.11
+fi
 if [[ "$with_quality" -eq 1 ]]; then
     ensure_venv "$stack_dir/.quality-venv" 3.12
 fi
-
-dlp_python="$(venv_python "$stack_dir/.venv")"
-headroom_python="$(venv_python "$stack_dir/.headroom-venv")"
 
 printf '[3/6] Installing dependencies...\n'
 if [[ "$with_prose" -eq 1 ]]; then
@@ -143,7 +144,10 @@ if [[ "$with_prose" -eq 1 ]]; then
 else
     uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" -c "$stack_dir/constraints/dlp.txt"
 fi
-uv pip install --python "$headroom_python" --group headroom -c "$stack_dir/constraints/headroom.txt"
+if [[ "$mode" != dlp-only ]]; then
+    headroom_python="$(venv_python "$stack_dir/.headroom-venv")"
+    uv pip install --python "$headroom_python" --group headroom -c "$stack_dir/constraints/headroom.txt"
+fi
 
 if [[ "$with_quality" -eq 1 ]]; then
     quality_python="$(venv_python "$stack_dir/.quality-venv")"

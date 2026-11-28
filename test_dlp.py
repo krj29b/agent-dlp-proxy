@@ -48,7 +48,8 @@ from dlp_headroom_addon import (
 )
 import stack
 from stack import format_dlp_stats, format_headroom_stats
-from runtime_config import DEFAULT_CONFIG, SNAPSHOT_ENV, ConfigError, child_runtime_config, load_runtime_config
+import runtime_config
+from runtime_config import DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, child_runtime_config, load_runtime_config
 
 
 ROOT = Path(__file__).resolve().parent
@@ -60,7 +61,7 @@ class AgentCliTests(unittest.TestCase):
         with redirect_stdout(output), self.assertRaises(SystemExit) as exit_info:
             agent_dlp.main(["--help"])
         self.assertEqual(exit_info.exception.code, 0)
-        self.assertIn("Start the protected stack", output.getvalue())
+        self.assertIn("Start the selected mode", output.getvalue())
         with redirect_stdout(output := StringIO()):
             self.assertEqual(agent_dlp.main(["--version"]), 0)
         self.assertRegex(output.getvalue(), r"^agent-dlp \d+\.\d+\.\d+\n$")
@@ -137,6 +138,24 @@ class AgentCliTests(unittest.TestCase):
             self.assertEqual(agent_dlp.main([*args, "--verbose"]), 130)
             self.assertEqual(launch.call_args.args[0], ["codex", "--verbose"])
 
+    def test_compression_only_warns_before_launch_and_legacy_wrapper_rejects_it(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "ca-bundle.pem").touch()
+            output = StringIO()
+            args = ["--mode", "compression-only", "--state-dir", folder, "run", "codex"]
+            with (redirect_stderr(output), patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
+                  patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+                  patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
+                self.assertEqual(agent_dlp.main(args), 0)
+                launch.assert_called_once()
+            self.assertIn("DLP disabled (unprotected)", output.getvalue())
+        config = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY)
+        for action in ("ensure", "agent-env"):
+            with self.subTest(action=action), patch.object(stack, "stack_lock") as lock:
+                with self.assertRaisesRegex(ConfigError, "Legacy safe-.* require DLP"):
+                    stack._legacy_action(argparse.Namespace(action=action, agent_env="text"), config)
+                lock.assert_not_called()
+
     def test_windows_child_status_preserves_all_bits(self) -> None:
         with (tempfile.TemporaryDirectory() as folder, patch.object(agent_dlp.sys, "platform", "win32"),
               patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
@@ -201,6 +220,17 @@ class AgentCliTests(unittest.TestCase):
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    def test_mode_selects_only_required_services(self) -> None:
+        for mode in Mode:
+            with self.subTest(mode=mode):
+                config = load_runtime_config(environ={"DLP_MODE": mode.value})
+                commands = stack.service_commands(config)
+                expected = ("anthropic", "openai", "google", "mitmdump") if mode.uses_headroom else ("mitmdump",)
+                self.assertEqual(tuple(name for name, _, _ in commands), expected)
+                self.assertEqual(tuple(port for _, port, _ in commands), config.ports)
+                if not mode.uses_headroom:
+                    self.assertFalse(any(".headroom-venv" in argument for _, _, args in commands for argument in args))
+
     def test_file_environment_and_cli_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             config_file = Path(folder) / "settings.toml"
@@ -222,7 +252,7 @@ class RuntimeConfigTests(unittest.TestCase):
 
     def test_invalid_explicit_settings(self) -> None:
         for values in (
-            {"proxy_port": "65536"}, {"mode": "dlp-only"}, {"proxy_port": "8781"},
+            {"proxy_port": "65536"}, {"mode": "unknown"}, {"proxy_port": "8781"},
             {"startup_timeout_seconds": "infinity"}, {"shutdown_timeout_seconds": "0"},
             {"state_dir": "\n"}, {"ca_dir": ""},
         ):
@@ -258,6 +288,17 @@ class RuntimeConfigTests(unittest.TestCase):
 
     def test_active_config_change_requires_restart(self) -> None:
         config = replace(DEFAULT_CONFIG, proxy_port=18000)
+        with (patch.object(stack, "_read_state", return_value=([], DEFAULT_CONFIG.fingerprint())),
+              patch.object(stack, "_owned_processes", return_value=[object()] * 4),
+              patch.object(stack, "ready") as ready, patch.object(stack, "start") as start):
+            with self.assertRaisesRegex(RuntimeError, "configuration changed"):
+                stack.ensure(config)
+            ready.assert_not_called()
+            start.assert_not_called()
+
+    def test_mode_switch_requires_stopping_even_when_services_match(self) -> None:
+        config = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY)
+        self.assertEqual(config.ports, DEFAULT_CONFIG.ports)
         with (patch.object(stack, "_read_state", return_value=([], DEFAULT_CONFIG.fingerprint())),
               patch.object(stack, "_owned_processes", return_value=[object()] * 4),
               patch.object(stack, "ready") as ready, patch.object(stack, "start") as start):
@@ -602,7 +643,7 @@ class DlpHookTests(unittest.TestCase):
             mapping = {"[REDACTED_SECRET_1]": "synthetic-secret"}
             with (
                 patch.object(addon.scanner, "sanitize", return_value=({}, mapping)),
-                patch("dlp_headroom_addon.prepare_forwarding", side_effect=ValueError("synthetic-secret")),
+                patch.object(addon, "forward", side_effect=ValueError("synthetic-secret")),
             ):
                 flow, destinations, downstream = self._run_http_request(addon, b'{"input":"synthetic-secret"}')
             self.assertEqual((destinations, downstream), ([], []))
@@ -804,7 +845,7 @@ class DlpHookTests(unittest.TestCase):
             addon.mappings["f-sse"] = mapping
             sse_resp = FakeMessage(headers={"content-type": "text/event-stream", "content-length": "99"})
             flow = FakeFlow(flow_id="f-sse", response=sse_resp)
-            addon.responseheaders(flow)
+            addon.responseheaders(cast(HTTPFlow, flow))
             self.assertIsInstance(sse_resp.stream, SSE)
             self.assertNotIn("content-length", sse_resp.headers)
             addon.error(SimpleNamespace(id="f-sse"))
@@ -1312,4 +1353,8 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
     if args.with_prose_ner:
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
-    raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
+    operational_keys = {*ENV_KEYS.values(), "DLP_CONFIG_FILE", SNAPSHOT_ENV}
+    env = {key: value for key, value in os.environ.items() if key not in operational_keys}
+    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, env, clear=True):
+        with patch.object(runtime_config, "DEFAULT_CONFIG_FILE", Path(folder) / "agent-dlp.toml"):
+            raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())

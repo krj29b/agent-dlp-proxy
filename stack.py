@@ -16,7 +16,7 @@ from typing import Any
 from urllib.request import ProxyHandler, build_opener
 
 from dlp.policy import load_policy
-from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, RuntimeConfig, load_runtime_config
+from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, ConfigError, RuntimeConfig, load_runtime_config
 
 
 ROOT = Path(__file__).resolve().parent
@@ -41,7 +41,7 @@ def ready(port: int, config: RuntimeConfig = DEFAULT_CONFIG, *, timeout: float =
     try:
         if port == config.proxy_port:
             log = config.state_dir / "mitmdump.log"
-            return listening(port, min(0.25, timeout)) and "DLP scanners ready" in log.read_text(
+            return listening(port, min(0.25, timeout)) and config.mode.proxy_ready_message in log.read_text(
                 encoding="utf-8", errors="replace",
             )
         with build_opener(ProxyHandler({})).open(f"http://{LOOPBACK}:{port}/health", timeout=timeout) as response:
@@ -209,11 +209,8 @@ def service_environment(config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, str
     return env
 
 
-def service_commands(config: RuntimeConfig = DEFAULT_CONFIG) -> list[tuple[str, int, list[str]]]:
-    from dlp_headroom_addon import ENDPOINTS
-
+def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]]:
     headroom = executable(".headroom-venv", "headroom")
-    hosts = "(?i)^(?:" + "|".join(map(re.escape, ENDPOINTS)) + r")\.?:443$"
     common = [headroom, "proxy", "--host", LOOPBACK, "--no-telemetry",
               "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
     return [
@@ -221,16 +218,26 @@ def service_commands(config: RuntimeConfig = DEFAULT_CONFIG) -> list[tuple[str, 
         ("openai", config.openai_port, common + ["--openai-api-url", "https://api.openai.com"]),
         ("google", config.google_port, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com",
                                    "--cloudcode-api-url", "https://cloudcode-pa.googleapis.com"]),
-        ("mitmdump", config.proxy_port, [executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
-                            "--listen-host", LOOPBACK, "--set", f"confdir={config.ca_dir}",
-                            "--allow-hosts", hosts,
-                            "--set", "connection_strategy=lazy", "--set", "flow_detail=0",
-                            "--set", "termlog_verbosity=warn", "-p", str(config.proxy_port)]),
     ]
 
 
+def service_commands(config: RuntimeConfig = DEFAULT_CONFIG) -> list[tuple[str, int, list[str]]]:
+    from dlp_headroom_addon import ENDPOINTS
+
+    services = _headroom_commands(config) if config.mode.uses_headroom else []
+    hosts = "(?i)^(?:" + "|".join(map(re.escape, ENDPOINTS)) + r")\.?:443$"
+    services.append(("mitmdump", config.proxy_port, [
+        executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
+        "--listen-host", LOOPBACK, "--set", f"confdir={config.ca_dir}", "--allow-hosts", hosts,
+        "--set", "connection_strategy=lazy", "--set", "ssl_insecure=false", "--set", "flow_detail=0",
+        "--set", "termlog_verbosity=warn", "-p", str(config.proxy_port),
+    ]))
+    return services
+
+
 def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
-    load_policy()
+    if config.mode.dlp_enabled:
+        load_policy()
     import certifi
 
     if _owned_processes(_read_state()[0]):
@@ -244,6 +251,7 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
         ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()
         config.ca_bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
         print(f"Listening on {LOOPBACK} ports", *config.ports)
+        print(config.mode.summary)
     except BaseException:
         stop(config)
         raise
@@ -267,10 +275,10 @@ def is_ready(config: RuntimeConfig) -> bool:
 
 
 def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
-    if is_ready(config):
-        load_policy()
-    else:
+    if not is_ready(config):
         start(config)
+    elif config.mode.dlp_enabled:
+        load_policy()
 
 
 def headroom_live_stats(port):
@@ -414,11 +422,16 @@ def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: in
 
 
 def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
-    entries = [
-        (name, port, headroom_live_stats(port) or headroom_log_stats(name, config))
-        for name, port in config.headroom.items()
-    ]
-    return "\n".join(format_headroom_stats(entries) + [""] + format_dlp_stats(config.stats_file, recent_limit=recent_limit))
+    lines = [config.mode.summary]
+    if config.mode.uses_headroom:
+        entries = [
+            (name, port, headroom_live_stats(port) or headroom_log_stats(name, config))
+            for name, port in config.headroom.items()
+        ]
+        lines.extend(["", *format_headroom_stats(entries)])
+    if config.mode.dlp_enabled:
+        lines.extend(["", *format_dlp_stats(config.stats_file, recent_limit=recent_limit)])
+    return "\n".join(lines)
 
 
 def stats(watch: float | None = None, *, recent: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> None:
@@ -439,10 +452,20 @@ def stats(watch: float | None = None, *, recent: int = 8, config: RuntimeConfig 
         return
 
 
+def _print_agent_env(config: RuntimeConfig, output_format: str) -> None:
+    if output_format == "json":
+        print(json.dumps({"proxy": config.proxy_url, "bundle": str(config.ca_bundle)}))
+    else:
+        sys.stdout.buffer.write(f"{config.proxy_url}\n{config.ca_bundle}\n".encode())
+
+
 def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
     if args.action == "stats":
         stats(watch=args.watch, recent=args.recent, config=config)
         return
+    launch_output = args.agent_env or ("text" if args.action == "agent-env" else None)
+    if launch_output and not config.mode.dlp_enabled:
+        raise ConfigError("Legacy safe-* launchers require DLP. Use agent-dlp run for compression-only mode.")
     with stack_lock():
         if args.action == "agent-env":
             load_policy()
@@ -453,10 +476,8 @@ def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
                 ensure(config)
         else:
             {"start": start, "stop": stop, "ensure": ensure}[args.action](config)
-    if args.agent_env == "json":
-        print(json.dumps({"proxy": config.proxy_url, "bundle": str(config.ca_bundle)}))
-    elif args.action == "agent-env" or args.agent_env:
-        sys.stdout.buffer.write(f"{config.proxy_url}\n{config.ca_bundle}\n".encode())
+    if launch_output:
+        _print_agent_env(config, launch_output)
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ def _parser() -> argparse.ArgumentParser:
     for key, variable in ENV_KEYS.items():
         parser.add_argument("--" + key.replace("_", "-"), help=f"Override {variable} and the configuration file")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
-    run = commands.add_parser("run", help="Start the protected stack and run a coding agent")
+    run = commands.add_parser("run", help="Start the selected mode and run a coding agent")
     run.add_argument("agent", choices=AGENTS)
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
@@ -105,6 +105,8 @@ def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig) -> int:
         stack.ensure(config)
     if not config.ca_bundle.is_file():
         raise RuntimeError("Missing CA bundle. Run agent-dlp start to prepare the stack.")
+    if not config.mode.dlp_enabled:
+        print(config.mode.summary, file=sys.stderr)
     forwarded = arguments[1:] if arguments[:1] == ["--"] else arguments
     try:
         child = subprocess.run([*command, *forwarded], env=_agent_environment(config), check=False)  # noqa: S603
@@ -132,7 +134,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "run":
         return _run_agent(args.agent, args.agent_args, config)
     if args.command == "config":
-        data = config.settings()
+        data = {**config.settings(), "dlp_enabled": config.mode.dlp_enabled}
         if args.json:
             print(json.dumps({"schema_version": 1, **data}, sort_keys=True))
         else:

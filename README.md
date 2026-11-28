@@ -27,7 +27,7 @@ Headroom disables telemetry and the Kompress model while keeping its other optim
 
 ## Protection boundary
 
-The proxy reduces accidental disclosure on mapped HTTPS JSON requests. DLP scans eligible JSON string values before forwarding to Headroom and restores matching placeholders only in supported response fields for the corresponding request. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Detection depends on the enabled rules and can miss sensitive data or redact benign text.
+Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON requests. DLP scans eligible JSON string values before forwarding and restores matching placeholders in supported response fields for the corresponding request. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Detection depends on the enabled rules and can miss sensitive data or redact benign text.
 
 Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
 
@@ -50,6 +50,25 @@ agent-dlp stop
 ```
 
 Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex`, `claude`, and `agy`. It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, invoke `agent_dlp.py` directly with the runtime Python as shown below.
+
+### Operating modes
+
+| Mode | Services | Protection on mapped routes |
+| --- | --- | --- |
+| `combined` (default) | mitmproxy and Headroom | DLP masks detected values before compression and restores matching placeholders locally. |
+| `dlp-only` | mitmproxy | DLP masks detected values before forwarding over verified HTTPS to the original provider and restores matching placeholders locally. |
+| `compression-only` | mitmproxy router and Headroom | **DLP disabled.** Headroom and the provider can receive sensitive content from the original request. |
+
+Select a mode with `--mode` before the command, with `DLP_MODE`, or with `mode` in `agent-dlp.toml`. Legacy `safe-*` agent launchers accept the two protected modes. To start using another mode, finish your active agent sessions, stop the stack, then start or launch with the new setting. An active stack rejects launches that request a different mode. Required service failures stop the operation in the selected mode.
+
+```bash
+agent-dlp --mode dlp-only run codex
+agent-dlp --mode compression-only config show
+```
+
+All three modes use the same mapped HTTPS JSON routes for the agents listed above. The local mock-provider suite verifies representative JSON routes for OpenAI, Codex, Anthropic, Gemini, and Cloud Code, plus OpenAI Responses SSE in each mode. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the platform and fixture limits.
+
+### Command behavior and legacy wrappers
 
 Management commands return `0` on success, `1` for a stack or local I/O failure, `2` for invalid usage or policy, and `3` for a missing stack runtime. Before launching a child, `run` returns `127` for an unavailable agent. Once launched, the child supplies the exit status. An interrupted CLI returns `130`. Use `agent-dlp stats --help` for the refresh and recent-event options.
 
@@ -125,19 +144,21 @@ state_dir = "logs"
 ca_dir = "~/.mitmproxy"
 ```
 
-Ports must be distinct, and listeners bind to `127.0.0.1`. The currently supported mode is `combined`. Timeout values are in seconds and must be positive and finite. Relative paths resolve from the checkout root. Keep custom state directories outside tracked files. The state directory holds service logs and DLP statistics and, when customized, the generated client CA bundle. The process registry and lock stay under the checkout's `logs/` directory so changing the state directory still leaves the running stack discoverable.
+Ports in use for the selected mode must be distinct, and listeners bind to `127.0.0.1`. Timeout values are in seconds and must be positive and finite. Relative paths resolve from the checkout root. Keep custom state directories outside tracked files. The state directory holds service logs and DLP statistics and, when customized, the generated client CA bundle. The process registry and lock stay under the checkout's `logs/` directory so changing the state directory still leaves the running stack discoverable.
 
 Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effective settings. This output contains operational settings only. Use the same settings when starting the stack and launching an agent. For settings you share with the `safe-*` wrappers, use a TOML file or environment variables. To change settings for a running stack, run `agent-dlp stop` and then start or launch with the new configuration.
 
 ## Installation from scratch
 
-Run the one-shot installer from the repository root (works in Windows Git Bash, macOS, and Linux — installs `uv` if missing, downloads managed Python 3.12 & 3.11, creates `.venv` and `.headroom-venv`, installs dependencies, runs `test_dlp.py`, installs `agent-dlp` and the `safe-*` wrappers into `PATH`, and starts the stack):
+Run the one-shot installer from the repository root in Windows Git Bash, macOS, or Linux. It installs the Python environments required by the selected mode, runs `test_dlp.py`, adds `agent-dlp` and the `safe-*` wrappers to `PATH`, and starts the stack.
 
 ```bash
 ./install.sh
 ```
 
 Useful flags: `./install.sh --with-prose` (optional Layer 4 prose NER), `./install.sh --with-quality` (`.quality-venv` lint/test tools), `./install.sh --bin-dir DIR`, `./install.sh --recreate`, `./install.sh --no-start`.
+
+For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also use the Python 3.11 Headroom environment.
 
 If you prefer to install manually (requires `uv`, available ports `8080` and `8781–8783`, and network access):
 

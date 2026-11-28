@@ -1,7 +1,7 @@
 """Local HTTP JSON and SSE DLP for explicitly mapped model endpoints."""
 
 import asyncio
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from enum import StrEnum
 import json
@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
 
 from dlp.engine import Scanner  # noqa: E402
 from dlp.sse import MAX_BODY, SSE, dump, restore_json  # noqa: E402
-from runtime_config import DEFAULT_CONFIG, LOOPBACK, RuntimeConfig, child_runtime_config  # noqa: E402
+from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, child_runtime_config  # noqa: E402
 
 
 LOG = logging.getLogger("ai-dlp")
@@ -47,6 +47,7 @@ ENDPOINTS = {
 STATS_FILE = DEFAULT_CONFIG.stats_file
 MAX_RECENT_EVENTS = 15
 MAX_EVENT_TOKENS = 8
+COMPRESSION_FLOW = "agent_dlp_compression_only"
 
 
 class RequestOutcome(StrEnum):
@@ -54,6 +55,7 @@ class RequestOutcome(StrEnum):
     REJECTED = "rejected"
     FAILED = "blocked"
     PROTECTED = "protected"
+    COMPRESSION_ONLY = "compression-only"
 
 
 class RequestTooLarge(ValueError):
@@ -191,18 +193,27 @@ def classify_request(request: http.Request, config: RuntimeConfig = DEFAULT_CONF
         return RequestOutcome.UNSUPPORTED, None
     if not is_supported_request(request) or request.trailers:
         return RequestOutcome.REJECTED, port
-    return RequestOutcome.PROTECTED, port
+    outcome = RequestOutcome.PROTECTED if config.mode.dlp_enabled else RequestOutcome.COMPRESSION_ONLY
+    return outcome, port
 
 
-def sanitize_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, dict[str, str]]:
+def _checked_body(body: bytes | None) -> bytes:
     if body is None:
         raise ValueError("Missing DLP request body")
     if len(body) > MAX_BODY:
         raise RequestTooLarge
+    return body
+
+
+def _json_body(body: bytes) -> dict[str, Any]:
     payload = json.loads(body)
     if not isinstance(payload, dict):
         raise ValueError("DLP request body must be a JSON object")
-    clean, mapping = scanner.sanitize(payload)
+    return payload
+
+
+def sanitize_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, dict[str, str]]:
+    clean, mapping = scanner.sanitize(_json_body(_checked_body(body)))
     try:
         content = dump(clean)
         if len(content) > MAX_BODY:
@@ -229,14 +240,18 @@ async def _scan_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, di
         raise
 
 
-def prepare_forwarding(request: http.Request, port: int, content: bytes) -> None:
+def prepare_origin(request: http.Request, _port: int, content: bytes) -> None:
     request.content = content
     request.headers.pop("x-headroom-base-url", None)
     request.headers.pop("x-headroom-original-path", None)
+    request.headers["accept-encoding"] = "identity"
+
+
+def prepare_forwarding(request: http.Request, port: int, content: bytes) -> None:
+    prepare_origin(request, port, content)
     if request.host.lower().rstrip(".") == "chatgpt.com":
         request.headers["x-headroom-base-url"] = "https://chatgpt.com"
         request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
-    request.headers["accept-encoding"] = "identity"
     request.scheme = "http"
     request.host = LOOPBACK
     request.port = port
@@ -261,13 +276,16 @@ class DLP:
 
     def running(self) -> None:
         self.scanner = None
-        self.config = child_runtime_config()
-        self.stats = DLPStats(self.stats_file if self.stats_file is not None else self.config.stats_file)
-        scanner = Scanner()
-        scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."})
-        self.stats.reset()
-        self.scanner = scanner
-        print("DLP scanners ready", flush=True)
+        config = child_runtime_config()
+        self.forward = prepare_origin if config.mode == Mode.DLP_ONLY else prepare_forwarding
+        if config.mode.dlp_enabled:
+            self.stats = DLPStats(self.stats_file if self.stats_file is not None else config.stats_file)
+            scanner = Scanner()
+            scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."})
+            self.stats.reset()
+            self.scanner = scanner
+        self.config = config
+        print(config.mode.proxy_ready_message, flush=True)
 
     async def request(self, flow: http.HTTPFlow) -> None:
         request = flow.request
@@ -275,12 +293,31 @@ class DLP:
         if port is None:
             return
         if outcome is RequestOutcome.REJECTED:
-            self._reject(flow, outcome, 415, b"DLP requires HTTPS POST with uncompressed JSON and no trailers")
+            component = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
+            self._reject(flow, outcome, 415, component + b" requires HTTPS POST with uncompressed JSON and no trailers")
+            return
+        if outcome is RequestOutcome.COMPRESSION_ONLY:
+            await self._compress(flow, port)
             return
         if self.scanner is None:
             self._reject(flow, RequestOutcome.FAILED, 503, b"DLP scanner unavailable")
             return
         await self._protect(flow, port, self.scanner)
+
+    async def _compress(self, flow: http.HTTPFlow, port: int) -> None:
+        request = flow.request
+        flow.response = http.Response.make(422, b"Compression router could not process the request")
+        try:
+            body = _checked_body(request.raw_content)
+            await asyncio.to_thread(_json_body, body)
+            self.forward(request, port, body)
+        except RequestTooLarge:
+            flow.response = http.Response.make(413, b"Proxy request body exceeds the size limit")
+        except Exception:
+            return
+        else:
+            flow.metadata[COMPRESSION_FLOW] = True
+            flow.response = None
 
     async def _protect(self, flow: http.HTTPFlow, port: int, scanner: Scanner) -> None:
         request = flow.request
@@ -290,7 +327,7 @@ class DLP:
         try:
             content, mapping = await _scan_request(scanner, request.raw_content)
             endpoint = endpoint_label(request)
-            prepare_forwarding(request, port, content)
+            self.forward(request, port, content)
             self.mappings[flow.id] = mapping
             flow.response = None
         except RequestTooLarge:
@@ -306,20 +343,25 @@ class DLP:
 
     def _reject(self, flow: http.HTTPFlow, outcome: RequestOutcome, status: int, message: bytes) -> None:
         flow.response = http.Response.make(status, message)
-        self.stats.record_outcome(outcome)
+        if self.config.mode.dlp_enabled:
+            self.stats.record_outcome(outcome)
 
     def __init__(self, stats_file: Path | None = None) -> None:
         self.scanner: Scanner | None = None
         self.mappings: dict[str, dict[str, str]] = {}
         self.config: RuntimeConfig = DEFAULT_CONFIG
+        self.forward: Callable[[http.Request, int, bytes], None] = prepare_forwarding
         self.stats_file: Path | None = stats_file
         self.stats: DLPStats = DLPStats(stats_file if stats_file is not None else STATS_FILE)
 
-    def responseheaders(self, flow):
-        if flow.id not in self.mappings or content_type(flow.response) != "text/event-stream":
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        if flow.response is None or content_type(flow.response) != "text/event-stream":
+            return
+        if not self.config.mode.dlp_enabled and flow.metadata.get(COMPRESSION_FLOW):
+            flow.response.stream = True
             return
         encoding = flow.response.headers.get("content-encoding", "identity").lower()
-        if encoding == "identity":
+        if flow.id in self.mappings and encoding == "identity":
             flow.response.headers.pop("content-length", None)
             flow.response.stream = SSE(self.mappings[flow.id])
 

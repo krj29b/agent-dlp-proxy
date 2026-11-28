@@ -22,10 +22,14 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from mitmproxy import certs
 from mitmproxy import http as mitm_http
+from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
-from dlp_headroom_addon import DLP
-from runtime_config import DEFAULT_CONFIG, SNAPSHOT_ENV, RuntimeConfig
+from dlp_headroom_addon import DLP, ENDPOINTS
+from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
 import stack
 
 
@@ -86,6 +90,13 @@ class IntegrationDLP(DLP):
         super().__init__(unavailable / "dlp-stats.json" if unavailable.is_file() else None)
         self.events_path = folder / "addon-events.jsonl"
 
+    def server_connect(self, data: ServerConnectionHookData) -> None:  # unref: ignore[unused-method]
+        target = data.server.address
+        if self.config.mode == Mode.DLP_ONLY and target and target[0] in ENDPOINTS and target[1] == 443:
+            # Keep the original TLS server name and Host while routing the test socket locally.
+            data.server.sni = target[0]
+            data.server.address = (LOOPBACK, int(os.environ["DLP_TEST_PROVIDER_PORT"]))
+
     def _observe(self, phase: str, flow: mitm_http.HTTPFlow, **fields: object) -> None:
         with self.events_path.open("a", encoding="utf-8") as events:
             events.write(json.dumps({"phase": phase, "flow": flow.id, "active": flow.id in self.mappings, **fields}) + "\n")
@@ -140,10 +151,13 @@ class MockProvider(ThreadingHTTPServer):
         self.observed: list[tuple[str, dict[str, Any]]] = []
         self.release_stream = Event()
         self.release_stalled_request = Event()
+        self.stream_finished = Event()
+        self.auth_at_origin: list[tuple[str, bool]] = []
 
-    def observe(self, path: str, body: dict[str, Any]) -> None:
+    def observe(self, path: str, body: dict[str, Any], host: str, authenticated: bool) -> None:
         with self.lock:
             self.observed.append((path, body))
+            self.auth_at_origin.append((host, authenticated))
 
     def requests(self) -> list[tuple[str, dict[str, Any]]]:
         with self.lock:
@@ -182,10 +196,14 @@ class ProviderHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # unref: ignore[unused-method]
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         path = self.path.partition("?")[0]
-        self.server.observe(path, body)
+        self.server.observe(
+            path, body, self.headers.get("Host", ""), self.headers.get("Authorization") == "Bearer integration-fixture",
+        )
         payload = json.dumps(body)
         token = PLACEHOLDER.search(payload)
-        value = token.group() if token else "Clean synthetic fixture"
+        value = token.group() if token else next(
+            (canary for canary in (CANARY, OTHER_CANARY) if canary in payload), "Clean synthetic fixture",
+        )
         scenario = body.get("metadata", {}).get("scenario")
         if scenario == "stall":
             self.server.release_stalled_request.wait(timeout=30)
@@ -219,6 +237,23 @@ class ProviderHandler(BaseHTTPRequestHandler):
             self.wfile.write(rest)
         except ConnectionError:
             return
+        finally:
+            self.server.stream_finished.set()
+
+
+def enable_provider_tls(provider: MockProvider, folder: Path) -> Path:
+    key, ca = certs.create_ca("DLP integration fixture", "DLP integration fixture", key_size=2048)
+    leaf = certs.dummy_cert(key, ca, "DLP integration provider", [x509.DNSName(host) for host in ENDPOINTS])
+    root_cert = folder / "provider-ca.pem"
+    root_cert.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    chain = folder / "provider-chain.pem"
+    chain.write_bytes(leaf.to_pem() + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(chain)
+    provider.socket = context.wrap_socket(provider.socket, server_side=True)
+    return root_cert
 
 
 def free_ports(count: int) -> list[int]:
@@ -254,11 +289,13 @@ def child_environment(
     return env
 
 
-def local_services(config: RuntimeConfig, provider_port: int) -> list[tuple[str, int, list[str]]]:
+def local_services(config: RuntimeConfig, provider_port: int, upstream_ca: Path | None) -> list[tuple[str, int, list[str]]]:
     services = []
     for name, port, command in stack.service_commands(config):
         if name == "mitmdump":
             command[2] = str(SOURCE)
+            if upstream_ca is not None:
+                command.extend(["--set", f"ssl_verify_upstream_trusted_ca={upstream_ca}"])
         else:
             command = [stack.executable(".headroom-venv", "python"), "-c", HEADROOM_ENTRY, *command[1:]]
             command = [f"http://127.0.0.1:{provider_port}" if arg.startswith("https://") else arg for arg in command]
@@ -307,34 +344,45 @@ class RunningStack:
         raise AssertionError("Flow did not produce a terminal cleanup event")
 
 
+def fixture_config(folder: Path, mode: Mode, stats_unavailable: bool) -> RuntimeConfig:
+    if stats_unavailable:
+        (folder / "statistics").touch()
+    anthropic, openai, google, proxy = free_ports(4)
+    return replace(
+        DEFAULT_CONFIG, mode=mode, anthropic_port=anthropic, openai_port=openai, google_port=google,
+        proxy_port=proxy, ca_dir=folder / "ca", state_dir=folder / "logs",
+    )
+
+
+def wait_for_fixture(processes: list[tuple[str, int, Popen[bytes]]], config: RuntimeConfig) -> None:
+    try:
+        stack.wait_until_ready(processes, config)
+    except RuntimeError as exc:
+        failed = [config.state_dir / f"{name}.log" for name, _, process in processes if process.poll() is not None]
+        diagnostics = "\n".join(path.read_text(encoding="utf-8", errors="replace")[-2000:] for path in failed)
+        raise RuntimeError(f"{exc}\n{diagnostics}") from exc
+
+
 @contextmanager
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
+    mode: Mode = Mode.COMBINED, trusted_upstream: bool = True,
 ) -> Iterator[RunningStack]:
     with tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp, MockProvider() as provider:
         folder = Path(temp)
-        logs = folder / "logs"
-        logs.mkdir()
-        if stats_unavailable:
-            (folder / "statistics").touch()
-        anthropic, openai, google, proxy = free_ports(4)
-        config = replace(DEFAULT_CONFIG, anthropic_port=anthropic, openai_port=openai, google_port=google,
-                         proxy_port=proxy, ca_dir=folder / "ca", state_dir=logs)
+        config = fixture_config(folder, mode, stats_unavailable)
+        upstream_ca = enable_provider_tls(provider, folder) if mode == Mode.DLP_ONLY else None
+        commands = local_services(config, provider.server_port, upstream_ca if trusted_upstream else None)
         thread = Thread(target=provider.serve_forever, daemon=True)
         thread.start()
-        with patch.object(stack, "STATE", logs / "processes.json"):
+        with patch.object(stack, "STATE", config.state_dir / "processes.json"):
             processes: list[tuple[str, int, Popen[bytes]]] = []
             try:
                 env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds)
                 if invalid_policy:
                     Path(env["DLP_POLICY_FILE"]).write_text("unknown_key = true\n", encoding="utf-8")
-                processes = stack.launch_services(local_services(config, provider.server_port), env, config)
-                try:
-                    stack.wait_until_ready(processes, config)
-                except RuntimeError as exc:
-                    failed = [logs / f"{name}.log" for name, _port, process in processes if process.poll() is not None]
-                    diagnostics = "\n".join(path.read_text(encoding="utf-8", errors="replace")[-2000:] for path in failed)
-                    raise RuntimeError(f"{exc}\n{diagnostics}") from exc
+                processes = stack.launch_services(commands, env, config)
+                wait_for_fixture(processes, config)
                 yield RunningStack(folder, config.proxy_port, provider, {name: process for name, _port, process in processes})
             finally:
                 try:
@@ -351,6 +399,63 @@ def running_stack(
 
 
 class FullStackTests(unittest.TestCase):
+    def test_dlp_only_restores_json_and_streams_without_headroom(self) -> None:
+        with running_stack(mode=Mode.DLP_ONLY) as services:
+            self.assertEqual(set(services.processes), {"mitmdump"})
+            self._assert_json_round_trips(services)
+            cases = provider_cases(CANARY)
+            self.assertEqual(services.provider.auth_at_origin, [(case.host, True) for case in cases])
+            case = cases[0]
+            case.body["stream"] = True
+            status, body = services.request(case)
+            self.assertEqual(status, 200)
+            self._assert_stream(body, CANARY)
+            status, _ = services.request(case, b"{" + CANARY.encode())
+            self.assertEqual(status, 422)
+            received = json.dumps(services.provider.requests())
+            self.assertNotIn(CANARY, received)
+            self.assertEqual(len(PLACEHOLDER.findall(received)), len(cases) + 1)
+
+    def test_dlp_only_rejects_untrusted_upstream_certificate(self) -> None:
+        with running_stack(mode=Mode.DLP_ONLY, trusted_upstream=False) as services:
+            status, response = services.request(provider_cases(CANARY)[0])
+            self.assertEqual(status, 502)
+            self.assertNotIn(CANARY.encode(), response)
+            self.assertEqual(services.provider.requests(), [])
+
+    def test_compression_only_routes_json_and_streams_without_dlp(self) -> None:
+        with running_stack(mode=Mode.COMPRESSION_ONLY, invalid_policy=True) as services:
+            self._assert_json_round_trips(services)
+            case = provider_cases(CANARY)[0]
+            case.body["stream"] = True
+            status, body = services.request(case)
+            self.assertEqual(status, 200)
+            self._assert_stream(body, CANARY)
+            self.assertIn(CANARY, json.dumps(services.provider.requests()))
+            self.assertNotIn("[REDACTED_SECRET_", json.dumps(services.provider.requests()))
+            self.assertFalse((services.folder / "logs" / "dlp-stats.json").exists())
+            self.assertFalse(any(event["active"] for event in services.events()))
+            self._assert_progressive_passthrough(services, case)
+            self._assert_backend_unavailable(services, Mode.COMPRESSION_ONLY)
+
+    def _assert_json_round_trips(self, services: RunningStack) -> None:
+        for case in provider_cases(CANARY):
+            with self.subTest(host=case.host, path=case.path):
+                status, response = services.request(case)
+                self.assertEqual(status, 200, response)
+                self.assertIn(CANARY.encode(), response)
+                self.assertNotIn(b"[REDACTED_SECRET_", response)
+
+    def _assert_progressive_passthrough(self, services: RunningStack, case: ProviderCase) -> None:
+        case.body["metadata"] = {"scenario": "disconnect"}
+        try:
+            with services.response(case) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.readline(), b": fixture connected\n")
+                self.assertFalse(services.provider.stream_finished.is_set())
+        finally:
+            services.provider.release_stream.set()
+
     def test_stalled_provider_request_times_out_and_clears_mapping(self) -> None:
         with running_stack(upstream_timeout_seconds=2) as services:
             case = provider_cases(CANARY)[0]
@@ -373,12 +478,7 @@ class FullStackTests(unittest.TestCase):
 
     def test_provider_json_round_trips(self) -> None:
         with running_stack() as services:
-            for case in provider_cases(CANARY):
-                with self.subTest(host=case.host, path=case.path):
-                    status, response = services.request(case)
-                    self.assertEqual(status, 200, response)
-                    self.assertIn(CANARY.encode(), response)
-                    self.assertNotIn(b"[REDACTED_SECRET_", response)
+            self._assert_json_round_trips(services)
             observed = services.provider.requests()
             self.assertEqual(len(observed), len(provider_cases(CANARY)))
             forwarded = json.dumps(observed)
@@ -391,7 +491,7 @@ class FullStackTests(unittest.TestCase):
             self.assertNotIn(CANARY, (services.folder / "logs" / "dlp-stats.json").read_text(encoding="utf-8"))
             self._assert_backend_unavailable(services)
 
-    def _assert_backend_unavailable(self, services: RunningStack) -> None:
+    def _assert_backend_unavailable(self, services: RunningStack, mode: Mode = Mode.COMBINED) -> None:
         backend = services.processes["openai"]
         backend.terminate()
         backend.wait(timeout=8)
@@ -399,8 +499,9 @@ class FullStackTests(unittest.TestCase):
         status, _response = services.request(provider_cases(CANARY)[0])
         self.assertEqual(status, 502)
         self.assertEqual(services.provider.requests(), observed)
-        flow = [event["flow"] for event in services.events() if event["phase"] == "sanitized"][-1]
-        self.assertFalse(services.wait_for_cleanup(flow)["active"])
+        if mode.dlp_enabled:
+            flow = [event["flow"] for event in services.events() if event["phase"] == "sanitized"][-1]
+            self.assertFalse(services.wait_for_cleanup(flow)["active"])
 
     def test_streaming_parallel_and_telemetry_failure(self) -> None:
         with running_stack(stats_unavailable=True) as services:
