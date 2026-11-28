@@ -5,3 +5,5 @@ approach is abandoned, with enough detail that the next agent won't try it again
 
 | Date | Approach Tried | Why It Failed | Files Touched |
 |------|----------------|---------------|---------------|
+| 2026-11-28 | Resolve the prose profile with Transformers 5.10 or newer while retaining `optimum[onnxruntime]`. | PyPI resolution failed. Published Optimum and Optimum ONNX combinations require Transformers below 4.58. | `pyproject.toml` (resolver input only) |
+| 2026-11-28 | Assert that Headroom's ordinary service log records the stalled OpenAI Responses request as `ReadTimeout`. | The request returned HTTP 502 without that log entry. Observe the timeout in the existing test-only HTTP client wrapper. | `test_integration.py` |

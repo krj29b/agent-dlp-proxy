@@ -46,7 +46,7 @@ jobs:
             quality_python=.quality-venv/Scripts/python.exe
           fi
 
-          uv pip install --python "$dlp_python" -r pyproject.toml
+          uv pip install --python "$dlp_python" -r pyproject.toml -c constraints/dlp.txt
           if [[ "$(uname -s)-$(uname -m)" == "Linux-aarch64" ]]; then
             command -v shellcheck >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y shellcheck)
           fi
@@ -75,10 +75,48 @@ jobs:
           }
           Write-Output "PASS: *.ps1 clean"
 
-  dependency-audit:
-    name: Dependency CVE audit (advisory)
+  full-stack-integration:
+    name: Full-stack integration
     runs-on: ubuntu-latest
-    continue-on-error: true
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install deployed runtimes
+        run: |
+          uv venv --python 3.12 .venv
+          uv venv --python 3.11 .headroom-venv
+          uv pip install --python .venv/bin/python -r pyproject.toml -c constraints/dlp.txt
+          uv pip install --python .headroom-venv/bin/python --group headroom -c constraints/headroom.txt
+
+      - name: Verify the loopback pipeline
+        run: .venv/bin/python test_integration.py
+
+  dependency-audit:
+    name: Dependency audit (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: dlp
+            environment: .venv
+            python: '3.12'
+          - profile: prose
+            environment: .venv
+            python: '3.12'
+          - profile: headroom
+            environment: .headroom-venv
+            python: '3.11'
+    env:
+      AUDIT_PROFILE: ${{ matrix.profile }}
+      AUDIT_RUNTIME: ${{ matrix.environment }}
+      AUDIT_PYTHON: ${{ matrix.python }}
 
     steps:
       - name: Checkout repository
@@ -89,23 +127,27 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install runtime venv and pip-audit
+      - name: Install runtime and record resolved inventory
         shell: bash
         run: |
-          uv venv --python 3.12 .venv
+          uv venv --python "$AUDIT_PYTHON" "$AUDIT_RUNTIME"
           uv venv --python 3.12 .quality-venv
-          uv pip install --python .venv/bin/python -r pyproject.toml
           uv pip install --python .quality-venv/bin/python --group audit
+          runtime_python="$AUDIT_RUNTIME/bin/python"
+          case "$AUDIT_PROFILE" in
+            dlp) uv pip install --python "$runtime_python" -r pyproject.toml -c constraints/dlp.txt ;;
+            prose) uv pip install --python "$runtime_python" -r pyproject.toml --extra prose -c constraints/prose.txt ;;
+            headroom) uv pip install --python "$runtime_python" --group headroom -c constraints/headroom.txt ;;
+          esac
+          uv pip freeze --python "$runtime_python" > runtime-packages.txt
 
-      - name: Audit .venv dependencies
+      - name: Audit installed dependencies
         shell: bash
-        # mitmproxy==12.3.1 hard-pins tornado<=6.5.10; tornado is only used by mitmweb,
-        # whereas agent-dlp-proxy runs mitmdump only. Remove once mitmproxy allows tornado>=6.6.1.
-        run: |
-          .quality-venv/bin/pip-audit \
-            --progress-spinner off \
-            --path .venv/lib/python3.12/site-packages \
-            --ignore-vuln CVE-2026-116577 \
-            --ignore-vuln CVE-2026-115927 \
-            --ignore-vuln CVE-2026-116578 \
-            --ignore-vuln CVE-2026-126347
+        run: .quality-venv/bin/python quality_gate.py --audit-runtime "$AUDIT_RUNTIME"
+
+      - name: Retain resolved inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-packages-${{ matrix.profile }}
+          path: runtime-packages.txt

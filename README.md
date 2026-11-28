@@ -23,7 +23,13 @@ The scanner in `dlp/` uses Python 3.12+'s standard library for its default layer
 3. **Layer 3 — Local policy (`dlp/policy.py`, `dlp-policy.toml`)**: Optional gitignored TOML policy file (see `dlp-policy.example.toml`) for custom `deny_terms`, `internal_domains`, multi-word-safe `allow_terms`, and toggles for private IPs / local usernames.
 4. **Layer 4 — Optional prose-only NER (`dlp/prose.py`, OFF by default)**: Enable with `DLP_PROSE_NER=1` or `[prose_ner] enabled = true` in `dlp-policy.toml`. Calls `transformers` / ONNX models directly (no Presidio, `llm-guard`, or spaCy), strictly gated to non-code natural-language prose (skipping fenced/inline code, JSON/XML, diffs, stack traces, and line-numbered file reads) and restricted to `PERSON`, `ORGANIZATION`, and `LOCATION`.
 
-The addon restores values from the per-request mapping only in the response to the corresponding request. It forwards authorization headers and session cookies as received and tunnels traffic to separate OAuth sign-in domains. Headroom disables telemetry and the Kompress model while keeping its other optimizations active.
+Headroom disables telemetry and the Kompress model while keeping its other optimizations active.
+
+## Protection boundary
+
+The proxy reduces accidental disclosure on mapped HTTPS JSON requests. DLP scans eligible JSON string values before forwarding to Headroom and restores matching placeholders only in supported response fields for the corresponding request. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Detection depends on the enabled rules and can miss sensitive data or redact benign text.
+
+Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
 
 ## Running the stack
 
@@ -64,7 +70,11 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\safe-ai.ps1 code
 
 ### Customizing local policy
 
-Copy `dlp-policy.example.toml` to `dlp-policy.toml` (gitignored) or point `DLP_POLICY_FILE` to a custom path. To enable optional prose NER:
+Copy `dlp-policy.example.toml` to `dlp-policy.toml` (gitignored) or set `DLP_POLICY_FILE` to a custom path. Relative environment paths resolve from the repository root. The Python API can select a file explicitly with `load_policy(path)`, which takes precedence over the environment.
+
+When `DLP_POLICY_FILE` is unset or blank, the proxy reads the repository's optional `dlp-policy.toml` and uses built-in defaults if that file is absent. A missing explicit file, unreadable file, or invalid policy prevents startup. Policies must be UTF-8 TOML of at most 256 KiB and use the keys in the example. Deny terms are literal strings, internal domains are literal ASCII DNS suffixes, and the prose NER threshold must be between 0 and 1.
+
+The prose NER environment variables override their corresponding TOML settings after validation. Boolean overrides accept `1`, `true`, `yes`, `on`, `0`, `false`, `no`, and `off` (case-insensitive). Blank boolean overrides use the TOML setting. To enable optional prose NER:
 
 ```bash
 DLP_PROSE_NER=1 ./start-stack.sh
@@ -96,11 +106,11 @@ if [[ -x .venv/Scripts/python.exe ]]; then
 fi
 
 # Default code-first stack (fast, zero ML dependencies; versions pinned in pyproject.toml):
-uv pip install --python "$dlp_python" -r pyproject.toml
-uv pip install --python "$headroom_python" --group headroom
+uv pip install --python "$dlp_python" -r pyproject.toml -c constraints/dlp.txt
+uv pip install --python "$headroom_python" --group headroom -c constraints/headroom.txt
 
 # Optional: only needed if you enable Layer 4 prose NER (DLP_PROSE_NER=1):
-# uv pip install --python "$dlp_python" -r pyproject.toml --extra prose
+# uv pip install --python "$dlp_python" -r pyproject.toml --extra prose -c constraints/prose.txt
 
 "$dlp_python" test_dlp.py
 bash ./install-wrappers.sh
@@ -130,7 +140,8 @@ sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keyc
 - `python test_dlp.py` runs transport, mock mitmproxy hook, canary/round-trip, clean-code false-positive corpus, custom policy, and ReDoS latency tests without loading ML models.
 - `python test_dlp.py --transport-only` runs only transport and hook tests.
 - `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.
-- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyrightconfig.json`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally run `pip-audit` and optional `PSScriptAnalyzer`.
+- Run `.venv/bin/python test_integration.py` (or `.venv/Scripts/python.exe test_integration.py` on Windows) with both runtime environments installed to test the local TLS proxy and Headroom using synthetic requests. The integration suite uses temporary state, loopback ports, and a mock provider.
+- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyrightconfig.json`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/DEPENDENCY_AUDIT.md) for CI profiles and open findings.
 - Run `./stats.sh` (or `python stack.py stats`) to inspect saved tokens, compression ratio, DLP redaction counts, and recent redacted placeholder tokens from `logs/dlp-stats.json` (timestamps, endpoints, categories, and placeholder tokens only, never secret values).
 
 ## Scope of protection

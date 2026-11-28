@@ -1,6 +1,7 @@
 """Start and stop loopback services from Windows, Linux, or macOS."""
 
 import argparse
+from collections.abc import Sequence
 from contextlib import contextmanager
 import errno
 import json
@@ -14,12 +15,14 @@ import time
 from typing import Any
 from urllib.request import ProxyHandler, build_opener
 
+from dlp.policy import load_policy
+
 
 ROOT = Path(__file__).resolve().parent
 LOGS = ROOT / "logs"
 STATE = LOGS / "processes.json"
 DLP_STATS = LOGS / "dlp-stats.json"
-CA_DIR = Path(os.environ.get("DLP_CA_DIR", str(Path.home() / ".mitmproxy")))
+CA_DIR = Path(os.environ["DLP_CA_DIR"]) if "DLP_CA_DIR" in os.environ else Path.home() / ".mitmproxy"
 HEADROOM_SERVICES = (("anthropic", 8781), ("openai", 8782), ("google", 8783))
 PORTS = (8781, 8782, 8783, 8080)
 PERF_RE = re.compile(r"\bPERF\b.*\btok_before=(\d+)\b.*\btotal_saved=(\d+)\b")
@@ -143,22 +146,58 @@ def launch_services(services, env):
     return children
 
 
-def wait_until_ready(pending):
+def wait_until_ready(children: Sequence[tuple[str, int, subprocess.Popen[bytes]]]) -> None:
+    pending = list(children)
     deadline = time.monotonic() + 120
     while pending and time.monotonic() < deadline:
-        for name, _port, process in pending:
+        for name, _port, process in children:
             if process.poll() is not None:
                 raise RuntimeError(f"{name} exited. See logs/{name}.log")
-        pending = [(name, port, process) for name, port, process in pending if not ready(port)]
+        pending = [(name, port, process) for name, port, process in children if not ready(port)]
         if pending:
             time.sleep(0.5)
     if pending:
         raise RuntimeError(f"Startup timed out. Check {', '.join(name for name, _, _ in pending)} logs")
 
 
-def start():
-    import certifi
+def service_environment() -> dict[str, str]:
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().endswith("_PROXY")
+        and key.upper() not in {"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
+    }
+    env.update(
+        HEADROOM_OFFLINE="1", HEADROOM_TELEMETRY="off", HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1", HF_HOME=str(ROOT / "model-cache"),
+        HF_HUB_DISABLE_TELEMETRY="1", PYTHONUTF8="1", OMP_NUM_THREADS="2",
+        HEADROOM_DISABLE_KOMPRESS="1", HEADROOM_KOMPRESS_WARMUP="0",
+    )
+    return env
+
+
+def service_commands() -> list[tuple[str, int, list[str]]]:
     from dlp_headroom_addon import ENDPOINTS
+
+    headroom = executable(".headroom-venv", "headroom")
+    hosts = "(?i)^(?:" + "|".join(map(re.escape, ENDPOINTS)) + r")\.?:443$"
+    common = [headroom, "proxy", "--host", "127.0.0.1", "--no-telemetry",
+              "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
+    return [
+        ("anthropic", 8781, common + ["--anthropic-api-url", "https://api.anthropic.com"]),
+        ("openai", 8782, common + ["--openai-api-url", "https://api.openai.com"]),
+        ("google", 8783, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com",
+                                   "--cloudcode-api-url", "https://cloudcode-pa.googleapis.com"]),
+        ("mitmdump", 8080, [executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
+                            "--listen-host", "127.0.0.1", "--set", f"confdir={CA_DIR}",
+                            "--allow-hosts", hosts,
+                            "--set", "connection_strategy=lazy", "--set", "flow_detail=0",
+                            "--set", "termlog_verbosity=warn", "-p", "8080"]),
+    ]
+
+
+def start() -> None:
+    load_policy()
+    import certifi
 
     if recorded_processes():
         raise RuntimeError("Stack processes are already running. Run stack.py stop first")
@@ -166,33 +205,7 @@ def start():
         raise RuntimeError("At least one stack port is already in use")
     STATE.unlink(missing_ok=True)
     try:
-        env = {
-            key: value for key, value in os.environ.items()
-            if not key.upper().endswith("_PROXY")
-            and key.upper() not in {"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
-        }
-        env.update(
-            HEADROOM_OFFLINE="1", HEADROOM_TELEMETRY="off", HF_HUB_OFFLINE="1",
-            TRANSFORMERS_OFFLINE="1", HF_HOME=str(ROOT / "model-cache"),
-            HF_HUB_DISABLE_TELEMETRY="1", PYTHONUTF8="1", OMP_NUM_THREADS="2",
-            HEADROOM_DISABLE_KOMPRESS="1", HEADROOM_KOMPRESS_WARMUP="0",
-        )
-        headroom = executable(".headroom-venv", "headroom")
-        hosts = "(?i)^(?:" + "|".join(map(re.escape, ENDPOINTS)) + r")\.?:443$"
-        common = [headroom, "proxy", "--host", "127.0.0.1", "--no-telemetry",
-                  "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
-        services = [
-            ("anthropic", 8781, common + ["--anthropic-api-url", "https://api.anthropic.com"]),
-            ("openai", 8782, common + ["--openai-api-url", "https://api.openai.com"]),
-            ("google", 8783, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com",
-                                       "--cloudcode-api-url", "https://cloudcode-pa.googleapis.com"]),
-            ("mitmdump", 8080, [executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
-                                "--listen-host", "127.0.0.1", "--set", f"confdir={CA_DIR}",
-                                "--allow-hosts", hosts,
-                                "--set", "connection_strategy=lazy", "--set", "flow_detail=0",
-                                "--set", "termlog_verbosity=warn", "-p", "8080"]),
-        ]
-        wait_until_ready(launch_services(services, env))
+        wait_until_ready(launch_services(service_commands(), service_environment()))
         ca = (CA_DIR / "mitmproxy-ca-cert.pem").read_bytes()
         (ROOT / "ca-bundle.pem").write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
         print("Listening on 127.0.0.1 ports", *PORTS)
@@ -201,8 +214,9 @@ def start():
         raise
 
 
-def ensure():
+def ensure() -> None:
     if (ROOT / "ca-bundle.pem").is_file() and all(map(ready, PORTS)):
+        load_policy()
         return
     start()
 

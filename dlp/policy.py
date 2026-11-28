@@ -19,6 +19,18 @@ DEFAULT_ALLOW_TERMS = frozenset(
     ).split()
 )
 TRUTHY = frozenset({"1", "true", "yes", "on"})
+FALSY = frozenset({"0", "false", "no", "off"})
+MAX_POLICY_BYTES = 256 * 1024
+POLICY_KEYS = frozenset({
+    "mask_local_usernames", "mask_private_ips", "allow_terms", "internal_domains",
+    "deny_terms", "prose_ner",
+})
+PROSE_KEYS = frozenset({"enabled", "threshold", "use_onnx", "english_model", "polish_model"})
+DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+
+
+class PolicyError(RuntimeError):
+    """Policy configuration error safe to display to the operator."""
 
 
 @dataclass(frozen=True)
@@ -44,78 +56,132 @@ def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
-    return raw.strip().lower() in TRUTHY
+    value = raw.strip().lower()
+    if value in TRUTHY:
+        return True
+    if value in FALSY:
+        return False
+    raise PolicyError(f"{name} must be a boolean")
 
 
-def _parse_deny_terms(section: dict) -> tuple[tuple[str, str], ...]:
+def _boolean(value: object, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise PolicyError(f"{field} must be a boolean")
+    return value
+
+
+def _string(value: object, field: str) -> str:
+    if not isinstance(value, str):
+        raise PolicyError(f"{field} must be a string")
+    return value.strip()
+
+
+def _table(value: object, field: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise PolicyError(f"{field} must be a table")
+    return value
+
+
+def _terms(values: object, field: str) -> tuple[str, ...]:
+    if not isinstance(values, list):
+        raise PolicyError(f"{field} must be an array of non-empty strings")
+    terms = tuple(_string(value, field) for value in values)
+    if "" in terms:
+        raise PolicyError(f"{field} entries must be non-empty")
+    return terms
+
+
+def _parse_domains(value: object) -> tuple[str, ...]:
+    domains = tuple(term.lstrip(".").lower() for term in _terms(value, "internal_domains"))
+    for domain in domains:
+        if len(domain) > 253 or not all(DOMAIN_LABEL.fullmatch(label) for label in domain.split(".")):
+            raise PolicyError("internal_domains entries must be literal DNS suffixes")
+    return domains
+
+
+def _parse_deny_terms(section: dict[str, object]) -> tuple[tuple[str, str], ...]:
     pairs: list[tuple[str, str]] = []
     for kind, values in section.items():
-        if not isinstance(values, list):
-            continue
-        clean_kind = re.sub(r"[^A-Z0-9_]", "_", str(kind).upper()).strip("_") or "CUSTOM"
-        for value in values:
-            term = str(value).strip()
-            if term:
-                pairs.append((clean_kind, term))
+        clean_kind = re.sub(r"[^A-Z0-9_]", "_", kind.upper()).strip("_") or "CUSTOM"
+        pairs.extend((clean_kind, term) for term in _terms(values, "deny_terms category"))
     return tuple(pairs)
 
 
-def _parse_prose_config(data: dict) -> ProseNerConfig:
-    section = data.get("prose_ner", {})
-    if not isinstance(section, dict):
-        section = {}
-    enabled = _env_bool("DLP_PROSE_NER", bool(section.get("enabled", False)))
-    use_onnx = _env_bool("DLP_ONNX", bool(section.get("use_onnx", True)))
-    threshold = float(section.get("threshold", 0.80))
-    english = os.getenv("DLP_PROSE_EN_MODEL", str(section.get("english_model", ""))).strip()
-    polish = os.getenv("DLP_PROSE_PL_MODEL", str(section.get("polish_model", ""))).strip()
+def _threshold(value: object) -> float:
+    if not isinstance(value, int | float) or isinstance(value, bool) or not 0 <= value <= 1:
+        raise PolicyError("prose_ner.threshold must be a number between 0 and 1")
+    return float(value)
+
+
+def _parse_prose_config(section: dict[str, object]) -> ProseNerConfig:
+    if section.keys() - PROSE_KEYS:
+        raise PolicyError("prose_ner contains an unknown key. See dlp-policy.example.toml")
+    threshold = _threshold(section.get("threshold", 0.80))
+    enabled = _boolean(section.get("enabled", False), "prose_ner.enabled")
+    use_onnx = _boolean(section.get("use_onnx", True), "prose_ner.use_onnx")
+    english = _string(section.get("english_model", ""), "prose_ner.english_model")
+    polish = _string(section.get("polish_model", ""), "prose_ner.polish_model")
     return ProseNerConfig(
-        enabled=enabled,
+        enabled=_env_bool("DLP_PROSE_NER", enabled),
         threshold=threshold,
-        use_onnx=use_onnx,
-        english_model=english,
-        polish_model=polish,
+        use_onnx=_env_bool("DLP_ONNX", use_onnx),
+        english_model=os.getenv("DLP_PROSE_EN_MODEL", english).strip(),
+        polish_model=os.getenv("DLP_PROSE_PL_MODEL", polish).strip(),
     )
 
 
-def _read_toml(path: Path | None) -> dict:
-    if path is None:
-        env_path = os.getenv("DLP_POLICY_FILE", "").strip()
-        candidate = Path(env_path) if env_path else ROOT / "dlp-policy.toml"
-        if not candidate.is_file():
+def _read_toml(path: Path, source: str, *, optional: bool) -> dict[str, object]:
+    try:
+        with path.open("rb") as handle:
+            content = handle.read(MAX_POLICY_BYTES + 1)
+    except FileNotFoundError:
+        if optional and not path.is_symlink():
             return {}
-        path = candidate
-    with path.open("rb") as handle:
-        return tomllib.load(handle)
+        raise PolicyError(f"{source}: policy file is missing") from None
+    except (OSError, ValueError):
+        raise PolicyError(f"{source}: cannot read policy file") from None
+    if len(content) > MAX_POLICY_BYTES:
+        raise PolicyError(f"{source}: policy file exceeds {MAX_POLICY_BYTES} bytes")
+    try:
+        return tomllib.loads(content.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise PolicyError(f"{source}: invalid UTF-8 TOML policy") from None
+
+
+def _parse_policy(data: dict[str, object]) -> Policy:
+    if data.keys() - POLICY_KEYS:
+        raise PolicyError("Unknown policy key. See dlp-policy.example.toml")
+    allow_terms = DEFAULT_ALLOW_TERMS
+    if "allow_terms" in data:
+        allow_terms = frozenset(term.lower() for term in _terms(data["allow_terms"], "allow_terms"))
+    return Policy(
+        mask_local_usernames=_boolean(data.get("mask_local_usernames", True), "mask_local_usernames"),
+        mask_private_ips=_boolean(data.get("mask_private_ips", True), "mask_private_ips"),
+        allow_terms=allow_terms,
+        internal_domains=_parse_domains(data.get("internal_domains", [])),
+        deny_terms=_parse_deny_terms(_table(data.get("deny_terms", {}), "deny_terms")),
+        prose_ner=_parse_prose_config(_table(data.get("prose_ner", {}), "prose_ner")),
+    )
 
 
 def load_policy(path: Path | None = None) -> Policy:
-    """Load DLP policy from TOML (if present) merged with environment overrides."""
-    data = _read_toml(path)
-    raw_allow = data.get("allow_terms")
-    if isinstance(raw_allow, list):
-        allow_terms = frozenset(str(item).strip().lower() for item in raw_allow if str(item).strip())
+    """Load and validate the selected policy before returning it."""
+    if path is not None:
+        source = "Explicit policy path"
+    elif env_path := os.getenv("DLP_POLICY_FILE", "").strip():
+        path = ROOT / env_path
+        source = "DLP_POLICY_FILE"
     else:
-        allow_terms = DEFAULT_ALLOW_TERMS
-    raw_domains = data.get("internal_domains", [])
-    domains = tuple(
-        str(item).strip().lstrip(".").lower()
-        for item in (raw_domains if isinstance(raw_domains, list) else [])
-        if str(item).strip().lstrip(".")
-    )
-    raw_deny = data.get("deny_terms", {})
-    deny_terms = _parse_deny_terms(raw_deny if isinstance(raw_deny, dict) else {})
-    return Policy(
-        mask_local_usernames=bool(data.get("mask_local_usernames", True)),
-        mask_private_ips=bool(data.get("mask_private_ips", True)),
-        allow_terms=allow_terms,
-        internal_domains=domains,
-        deny_terms=deny_terms,
-        prose_ner=_parse_prose_config(data),
-    )
+        path = ROOT / "dlp-policy.toml"
+        source = "dlp-policy.toml"
+    data = _read_toml(path, source, optional=source == "dlp-policy.toml")
+    try:
+        return _parse_policy(data)
+    except PolicyError as exc:
+        raise PolicyError(f"{source}: {exc}") from None
 
 
-def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern]], re.Pattern | None]:
+def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern[str]]], re.Pattern[str] | None]:
     """Precompile deny-term and internal-domain regular expressions for fast scanning."""
     by_kind: dict[str, list[str]] = {}
     for kind, term in policy.deny_terms:
@@ -137,8 +203,8 @@ def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern]
 
 def scan_policy(
     text: str,
-    deny_patterns: list[tuple[str, re.Pattern]],
-    domain_pattern: re.Pattern | None,
+    deny_patterns: list[tuple[str, re.Pattern[str]]],
+    domain_pattern: re.Pattern[str] | None,
 ) -> list[Span]:
     """Emit spans for custom policy deny_terms and internal_domains."""
     spans: list[Span] = []

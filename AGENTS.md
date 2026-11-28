@@ -46,7 +46,7 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
 - **Repo hygiene**: required sensitive patterns in `.gitignore` and zero tracked secret/CA/log artifacts
 
-Run `.quality-venv/bin/python quality_gate.py --audit` periodically (or in CI) to also run `pip-audit` against `.venv` and `PSScriptAnalyzer` on `*.ps1` (if installed on Windows).
+Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit` and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the default, prose-enabled, and Headroom runtime profiles in separate jobs.
 
 Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].quality`).
 
@@ -65,8 +65,9 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | Tool | Rule or threshold | Scope | Rationale |
 | --- | --- | --- | --- |
 | ruff | `E402` | `dlp_headroom_addon.py`, module imports | Ensures repository root is on `sys.path` before importing `dlp.*` when launched via `mitmdump -s` from another cwd. |
-| ruff | `S603` | `quality_gate.py`, `run` | Invokes fixed local quality-tool binaries (`unref`, `ruff`, `pyright`, `shellcheck`, `coverage`, `pip-audit`, `git`) without a shell. |
+| ruff | `S603` | `quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
 | ruff | `S603` | `stack.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
 | ruff | `S101,S105,S106` | `test_dlp.py`, `RUFF_PER_FILE_IGNORES` | Unit tests contain synthetic canary secret literals and assertions. |
+| unref | `unused-method` | `test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
 
-unref, Radon, and Pyright currently have no exceptions.
+Radon and Pyright currently have no exceptions.

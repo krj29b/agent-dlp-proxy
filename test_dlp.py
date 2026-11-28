@@ -1,17 +1,30 @@
 import argparse
 import asyncio
+from collections import deque
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
+from subprocess import Popen
 import tempfile
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from mitmproxy import connection, ctx, exceptions, options
+from mitmproxy.http import HTTPFlow, Request
+from mitmproxy.proxy import commands, events
+from mitmproxy.proxy.context import Context
+from mitmproxy.proxy.layers import http as proxy_http
+from mitmproxy.proxy.layers.http._events import RequestData, RequestEndOfMessage, RequestHeaders
+from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 
 from dlp.engine import walk
-from dlp.policy import Policy, ProseNerConfig, load_policy
+from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
+import dlp.policy as policy_module
 from dlp.prose import extract_prose_segments
 from dlp_headroom_addon import (
     DLP,
@@ -19,8 +32,10 @@ from dlp_headroom_addon import (
     MAX_BODY,
     MAX_EVENT_TOKENS,
     MAX_RECENT_EVENTS,
+    RequestOutcome,
     SSE,
     Scanner,
+    classify_request,
     count_redactions,
     restore_json,
     route,
@@ -52,6 +67,11 @@ class FakeRequest(FakeMessage):
         self.port = port
         self.path = path
         self.host_header = f"{host}:{port}"
+        self.trailers: dict[str, str] | None = None
+
+    @property
+    def raw_content(self) -> bytes | None:
+        return self.content
 
 
 class FakeFlow:
@@ -174,6 +194,14 @@ class TransportTests(unittest.TestCase):
                 stack.ensure()
                 start_mock.assert_not_called()
 
+    def test_stack_detects_exit_of_previously_ready_service(self) -> None:
+        ready_child = cast(Popen[bytes], Mock(poll=Mock(side_effect=[None, 1])))
+        pending_child = cast(Popen[bytes], Mock(poll=Mock(return_value=None)))
+        children = [("openai", 8782, ready_child), ("mitmdump", 8080, pending_child)]
+        with patch.object(stack, "ready", side_effect=lambda port: port == 8782), patch.object(stack.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "openai exited"):
+                stack.wait_until_ready(children)
+
     def test_recent_redactions_feed_caps_events_tokens_and_hides_values(self):
         with tempfile.TemporaryDirectory() as folder:
             stats_path = Path(folder) / "dlp-stats.json"
@@ -219,29 +247,270 @@ class DlpHookTests(unittest.TestCase):
         addon.scanner = Scanner(Policy())
         return addon
 
-    def test_request_rejects_non_https_non_post_non_json_with_415(self):
+    def _run_http_request(
+        self, addon: DLP, body: bytes, *, connection_error: str | None = None,
+    ) -> tuple[HTTPFlow, list[tuple[str, int]], list[bytes]]:
+        """Run mitmproxy's HTTP state machine with an in-memory downstream."""
+        config = options.Options()
+        config.add_option("stream_large_bodies", str | None, None, "")
+        config.add_option("body_size_limit", str | None, None, "")
+        config.add_option("validate_inbound_headers", bool, True, "")
+        context = Context(connection.Client(peername=("127.0.0.1", 1), sockname=("127.0.0.1", 8080)), config)
+        proxy_http.HttpLayer(context, proxy_http.HTTPMode.regular)
+        stream = proxy_http.HttpStream(context, 1)
+        request = Request.make("POST", "https://api.openai.com/v1/responses", body, {
+            "content-type": "application/json",
+        })
+        pending: deque[events.Event] = deque([
+            events.Start(), RequestHeaders(1, request, end_stream=False),
+            RequestData(1, body), RequestEndOfMessage(1),
+        ])
+        destinations: list[tuple[str, int]] = []
+        downstream: list[bytes] = []
+        while pending:
+            for command in stream.handle_event(pending.popleft()):
+                match command:
+                    case HttpRequestHook(flow=flow):
+                        asyncio.run(addon.request(flow))
+                        pending.appendleft(events.HookCompleted(command))
+                    case HttpErrorHook(flow=flow):
+                        addon.error(flow)
+                        pending.appendleft(events.HookCompleted(command))
+                    case commands.StartHook():
+                        pending.appendleft(events.HookCompleted(command))
+                    case proxy_http.GetHttpConnection(address=address):
+                        destinations.append(address)
+                        reply = (None, connection_error) if connection_error else (context.server, None)
+                        pending.appendleft(proxy_http.GetHttpConnectionCompleted(command, reply))
+                    case proxy_http.SendHttp(event=RequestData(data=data)):
+                        downstream.append(data)
+        return stream.flow, destinations, downstream
+
+    def test_configure_requires_buffered_requests(self) -> None:
+        addon = DLP()
+        options = SimpleNamespace(stream_large_bodies=None)
+        with patch.object(ctx, "options", options, create=True):
+            addon.configure({"stream_large_bodies"})
+            options.stream_large_bodies = 1024
+            addon.configure({"unrelated"})
+            with self.assertRaises(exceptions.OptionsError):
+                addon.configure({"stream_large_bodies"})
+
+    def test_classify_request_distinguishes_unmapped_and_rejected(self) -> None:
+        request = Request.make("POST", "https://api.openai.com/v1/responses", b"{}", {
+            "content-type": "application/json",
+        })
+        self.assertEqual(classify_request(request), (RequestOutcome.PROTECTED, 8782))
+        request.method = "GET"
+        self.assertEqual(classify_request(request), (RequestOutcome.REJECTED, 8782))
+        request.path = "/v1/models"
+        self.assertEqual(classify_request(request), (RequestOutcome.UNSUPPORTED, None))
+
+    def test_mapped_request_is_blocked_without_ready_scanner(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = DLP(Path(folder) / "dlp-stats.json")
+            request = FakeRequest(content=b'{"input":"sample"}')
+            flow = FakeFlow(request=request)
+            asyncio.run(addon.request(cast(HTTPFlow, flow)))
+            self.assertEqual(flow.response.status_code, 503)
+            self.assertEqual(request.host, "api.openai.com")
+            self.assertEqual(request.content, b'{"input":"sample"}')
+            self.assertFalse(addon.mappings)
+
+    def test_request_rejects_unsupported_formats_with_415(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             addon = self._make_addon(folder)
+            with_trailers = FakeRequest()
+            with_trailers.trailers = {"x-extra": "sample"}
             bad_cases = [
                 FakeRequest(method="GET"),
                 FakeRequest(scheme="http"),
                 FakeRequest(port=8443),
                 FakeRequest(headers={"content-type": "text/plain"}),
+                FakeRequest(headers={"content-type": "application/json", "content-encoding": "gzip"}),
+                with_trailers,
             ]
             for req in bad_cases:
                 flow = FakeFlow(request=req)
-                asyncio.run(addon.request(flow))
+                asyncio.run(addon.request(cast(HTTPFlow, flow)))
                 self.assertEqual(flow.response.status_code, 415)
-            self.assertEqual(addon.stats.data["rejected"], 4)
+            self.assertEqual(addon.stats.data["rejected"], len(bad_cases))
 
-    def test_request_blocks_oversized_and_invalid_json_with_422(self):
+    def test_request_blocks_oversized_and_invalid_json(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             addon = self._make_addon(folder)
-            for content in (b"{not-json", b"x" * (MAX_BODY + 1), None):
-                flow = FakeFlow(request=FakeRequest(content=content))
-                asyncio.run(addon.request(flow))
-                self.assertEqual(flow.response.status_code, 422)
-            self.assertEqual(addon.stats.data["blocked"], 3)
+            for content, status in ((b"{not-json", 422), (b"x" * (MAX_BODY + 1), 413), (b"[]", 422)):
+                flow, destinations, downstream = self._run_http_request(addon, content)
+                self.assertEqual((destinations, downstream), ([], []))
+                self.assertEqual(flow.response and flow.response.status_code, status)
+                self.assertFalse(addon.mappings)
+
+            missing_body = FakeFlow(request=FakeRequest(content=None))
+            asyncio.run(addon.request(cast(HTTPFlow, missing_body)))
+            self.assertEqual(missing_body.response.status_code, 422)
+            self.assertEqual(addon.stats.data["blocked"], 4)
+
+    def test_forwarding_failure_blocks_request_and_clears_mapping(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            mapping = {"[REDACTED_SECRET_1]": "synthetic-secret"}
+            with (
+                patch.object(addon.scanner, "sanitize", return_value=({}, mapping)),
+                patch("dlp_headroom_addon.prepare_forwarding", side_effect=ValueError("synthetic-secret")),
+            ):
+                flow, destinations, downstream = self._run_http_request(addon, b'{"input":"synthetic-secret"}')
+            self.assertEqual((destinations, downstream), ([], []))
+            self.assertEqual(flow.response and flow.response.status_code, 422)
+            self.assertFalse(addon.mappings)
+            self.assertFalse(mapping)
+            self.assertEqual(addon.stats.data["blocked"], 1)
+            self.assertNotIn("synthetic-secret", addon.stats.path.read_text(encoding="utf-8"))
+
+    def test_http_layer_sends_only_sanitized_request_data(self) -> None:
+        secret = "sk-test1234567890abcdefghij"
+        body = json.dumps({"input": secret}).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            flow, destinations, downstream = self._run_http_request(addon, body)
+            self.assertEqual(destinations, [("127.0.0.1", 8782)])
+            sanitized = b"".join(downstream)
+            self.assertNotIn(secret.encode(), sanitized)
+            placeholder = json.loads(sanitized)["input"]
+            self.assertRegex(placeholder, r"^\[REDACTED_SECRET_\d+\]$")
+            self.assertEqual(addon.mappings[flow.id], {placeholder: secret})
+            addon.error(flow)
+
+            with patch.object(addon.scanner, "sanitize", side_effect=RuntimeError("synthetic scanner failure")):
+                flow, destinations, downstream = self._run_http_request(addon, body)
+            self.assertEqual((destinations, downstream), ([], []))
+            self.assertEqual(flow.response and flow.response.status_code, 422)
+            self.assertFalse(addon.mappings)
+
+    def test_http_layer_blocks_serialization_failure_and_oversized_output(self) -> None:
+        body = b'{"input":"synthetic fixture"}'
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            for transformed, status in ((object(), 422), ("x" * 64, 413)):
+                with self.subTest(status=status):
+                    mapping = {"[REDACTED_SECRET_1]": "synthetic fixture"}
+                    with (
+                        patch.object(addon.scanner, "sanitize", return_value=({"input": transformed}, mapping)),
+                        patch("dlp_headroom_addon.MAX_BODY", 64),
+                    ):
+                        flow, destinations, downstream = self._run_http_request(addon, body)
+                    self.assertEqual((destinations, downstream), ([], []))
+                    self.assertEqual(flow.response and flow.response.status_code, status)
+                    self.assertFalse(addon.mappings)
+                    self.assertFalse(mapping)
+
+    def test_http_layer_does_not_fall_back_on_downstream_connect_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            flow, destinations, downstream = self._run_http_request(
+                addon, b'{"input":"sk-test1234567890abcdefghij"}', connection_error="Connection refused",
+            )
+            self.assertEqual(destinations, [("127.0.0.1", 8782)])
+            self.assertEqual(downstream, [])
+            self.assertIsNotNone(flow.error)
+            self.assertFalse(addon.mappings)
+
+    def test_cancelled_request_discards_late_restoration_mapping(self) -> None:
+        async def cancel_request(addon: DLP) -> None:
+            flow = FakeFlow()
+            mapping = {"[REDACTED_SECRET_1]": "synthetic fixture"}
+            started: asyncio.Future[asyncio.Task[Any]] = asyncio.get_running_loop().create_future()
+            release = asyncio.Event()
+
+            async def finish_scan(*_args: object) -> tuple[bytes, dict[str, str]]:
+                worker = asyncio.current_task()
+                assert worker is not None
+                started.set_result(worker)
+                await release.wait()
+                return b"{}", mapping
+
+            with patch("dlp_headroom_addon.asyncio.to_thread", new=finish_scan):
+                request = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
+                worker = await asyncio.wait_for(started, timeout=2)
+                request.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+                release.set()
+                await worker
+            self.assertFalse(mapping)
+            self.assertFalse(addon.mappings)
+            self.assertEqual(flow.response.status_code, 422)
+            self.assertEqual(flow.request.host, "api.openai.com")
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(cancel_request(self._make_addon(folder)))
+
+    def test_stats_omit_gemini_model_identifier(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            request = FakeRequest(
+                host="generativelanguage.googleapis.com",
+                path="/v1beta/models/private-model:generateContent?key=synthetic-key",
+                content=b'{"input":"sk-test1234567890abcdefghij"}',
+            )
+            flow = FakeFlow(request=request)
+            asyncio.run(addon.request(cast(HTTPFlow, flow)))
+            self.assertIsNone(flow.response)
+            self.assertEqual(request.path, "/v1beta/models/private-model:generateContent?key=synthetic-key")
+            stats = addon.stats.path.read_text(encoding="utf-8")
+            self.assertIn("generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", stats)
+            self.assertNotIn("private-model", stats)
+            self.assertNotIn("synthetic-key", stats)
+
+    def test_unwritable_stats_keep_scanner_ready_and_decisions_intact(self) -> None:
+        secret = "sk-test1234567890abcdefghij"
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder) / "not-a-directory"
+            parent.touch()
+            addon = DLP(parent / "stats.json")
+            with patch("dlp_headroom_addon.Scanner", return_value=Scanner(Policy())), self.assertLogs("ai-dlp") as logs:
+                addon.running()
+                flow, destinations, downstream = self._run_http_request(addon, json.dumps({"input": secret}).encode())
+                self.assertEqual(destinations, [("127.0.0.1", 8782)])
+                self.assertEqual(len(downstream), 1)
+                self.assertNotIn(secret.encode(), downstream[0])
+                addon.error(flow)
+                invalid, destinations, downstream = self._run_http_request(addon, secret.encode())
+            self.assertEqual((destinations, downstream), ([], []))
+            self.assertEqual(invalid.response and invalid.response.raw_content, b"DLP could not sanitize the request")
+            self.assertEqual(logs.output, ["WARNING:ai-dlp:DLP could not update local statistics"])
+
+    def test_stats_preserve_snapshot_on_failure_and_recover_from_corruption(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "stats.json"
+            path.write_text("corrupt", encoding="utf-8")
+            stats = DLPStats(path)
+            stats.reset()
+            previous = path.read_bytes()
+            with self.assertLogs("ai-dlp") as logs:
+                with patch.object(Path, "replace", side_effect=InterruptedError("synthetic private diagnostic")):
+                    stats.record_request({"[REDACTED_SECRET_1]": "synthetic fixture"})
+                with patch("dlp_headroom_addon.json.dumps", side_effect=TypeError("synthetic private diagnostic")):
+                    stats.record_outcome("blocked")
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertEqual(logs.output, ["WARNING:ai-dlp:DLP could not update local statistics"])
+            stats.record_outcome("rejected")
+            recovered = path.read_text(encoding="utf-8")
+            self.assertNotIn("synthetic fixture", recovered)
+            self.assertEqual(json.loads(recovered)["blocked"], 1)
+
+    def test_concurrent_stats_updates_keep_counts_and_recent_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            stats = DLPStats(Path(folder) / "stats.json")
+            mapping = {"[REDACTED_SECRET_1]": "synthetic fixture"}
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                list(workers.map(stats.record_request, [mapping] * 32))
+            snapshot = stats.path.read_text(encoding="utf-8")
+            self.assertNotIn("synthetic fixture", snapshot)
+            payload = json.loads(snapshot)
+            self.assertEqual(payload["requests"], 32)
+            self.assertEqual(payload["by_kind"], {"SECRET": 32})
+            self.assertEqual(len(payload["recent"]), MAX_RECENT_EVENTS)
 
     def test_request_routes_chatgpt_sanitizes_and_restores_json_response(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -257,7 +526,7 @@ class DlpHookTests(unittest.TestCase):
                 },
             )
             flow = FakeFlow(flow_id="f-codex", request=req)
-            asyncio.run(addon.request(flow))
+            asyncio.run(addon.request(cast(HTTPFlow, flow)))
             self.assertIsNone(flow.response)
             self.assertEqual((req.scheme, req.host, req.port), ("http", "127.0.0.1", 8782))
             self.assertEqual(req.host_header, "127.0.0.1:8782")
@@ -674,6 +943,92 @@ class CrossEventSseTests(unittest.TestCase):
         self.assertLess(elapsed, 0.5)
 
 
+class PolicyLoadingTests(unittest.TestCase):
+    def test_optional_default_and_explicit_path_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True):
+            root = Path(folder)
+            with patch.object(policy_module, "ROOT", root):
+                self.assertEqual(load_policy(), Policy())
+                default = root / "dlp-policy.toml"
+                default.write_text("mask_private_ips = false", encoding="utf-8")
+                self.assertFalse(load_policy().mask_private_ips)
+                with patch.dict(os.environ, {"DLP_POLICY_FILE": "missing.toml"}):
+                    with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
+                        load_policy()
+                    self.assertFalse(load_policy(default).mask_private_ips)
+                with self.assertRaisesRegex(PolicyError, "Explicit policy path.*missing"):
+                    load_policy(root / "missing.toml")
+
+    def test_unreadable_explicit_policy(self) -> None:
+        with patch.object(Path, "open", side_effect=PermissionError("private-path")):
+            with self.assertRaisesRegex(PolicyError, "^Explicit policy path: cannot read policy file$"):
+                load_policy(Path("private-path"))
+
+    def test_invalid_policy_reports_only_safe_configuration_details(self) -> None:
+        cases = (
+            (b'deny_terms = ["private-value"', "invalid UTF-8 TOML"),
+            (b"\xff", "invalid UTF-8 TOML"),
+            (b" " * (MAX_POLICY_BYTES + 1), "exceeds"),
+            (b'mask_private_ips = "false"', "mask_private_ips must be a boolean"),
+            (b"allow_terms = [42]", "allow_terms must be a string"),
+            (b'allow_terms = ["  "]', "allow_terms entries must be non-empty"),
+            (b'internal_domains = ["*.private-value"]', "literal DNS suffixes"),
+            (b"deny_terms = 42", "deny_terms must be a table"),
+            (b"[deny_terms]\nprivate-value = 42", "deny_terms category must be an array"),
+            (b"prose_ner = 42", "prose_ner must be a table"),
+            (b"[prose_ner]\nthreshold = true", "threshold must be a number"),
+            (b"[prose_ner]\nthreshold = nan", "threshold must be a number"),
+            (b"[prose_ner]\nthreshold = 1.1", "threshold must be a number"),
+            (b"private-value = true", "Unknown policy key"),
+            (b"[prose_ner]\nprivate-value = true", "prose_ner contains an unknown key"),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "policy.toml"
+            for content, message in cases:
+                with self.subTest(message=message):
+                    path.write_bytes(content)
+                    with self.assertRaisesRegex(PolicyError, message) as error:
+                        load_policy(path)
+                    self.assertNotIn("private-value", str(error.exception))
+
+    def test_valid_prose_overrides_and_invalid_boolean(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+            "DLP_PROSE_NER": " ON ", "DLP_ONNX": "no",
+            "DLP_PROSE_EN_MODEL": " custom-model ", "DLP_PROSE_PL_MODEL": " ",
+        }, clear=True):
+            path = Path(folder) / "policy.toml"
+            path.write_text(
+                '[prose_ner]\nenabled = false\nthreshold = 1\npolish_model = "original"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(load_policy(path).prose_ner, ProseNerConfig(True, 1.0, False, "custom-model"))
+            with patch.dict(os.environ, {"DLP_ONNX": "invalid"}):
+                with self.assertRaisesRegex(PolicyError, "DLP_ONNX must be a boolean"):
+                    load_policy(path)
+            path.write_text("[prose_ner]\nenabled = 1", encoding="utf-8")
+            with self.assertRaisesRegex(PolicyError, "prose_ner.enabled must be a boolean"):
+                load_policy(path)
+
+    def test_invalid_policy_prevents_stack_and_addon_readiness(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with patch.dict(os.environ, {"DLP_POLICY_FILE": str(root / "missing.toml")}):
+                with patch.object(stack, "launch_services") as launch:
+                    with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
+                        stack.start()
+                    launch.assert_not_called()
+                (root / "ca-bundle.pem").touch()
+                with patch.object(stack, "ROOT", root), patch.object(stack, "ready", return_value=True):
+                    with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
+                        stack.ensure()
+                addon = DLP(root / "dlp-stats.json")
+                with patch("builtins.print") as output:
+                    with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
+                        addon.running()
+                    output.assert_not_called()
+                self.assertIsNone(addon.scanner)
+
+
 class ProseNerTests(unittest.TestCase):
     def test_prose_ner_masks_names_in_prose_but_skips_code(self):
         policy = Policy(prose_ner=ProseNerConfig(enabled=True, threshold=0.80))
@@ -707,6 +1062,7 @@ if __name__ == "__main__":
     tests.addTests(loader.loadTestsFromTestCase(DlpHookTests))
     if not args.transport_only:
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
+        tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
     if args.with_prose_ner:
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
     raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())

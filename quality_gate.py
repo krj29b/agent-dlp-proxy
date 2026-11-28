@@ -19,14 +19,7 @@ RUFF_TARGET_VERSION = "py312"
 RUFF_PER_FILE_IGNORES = {
     "test_dlp.py": ("S101", "S105", "S106"),
 }
-# mitmproxy==12.3.1 hard-pins tornado<=6.5.10; tornado is only used by mitmweb,
-# whereas agent-dlp-proxy runs mitmdump only. Remove once mitmproxy allows tornado>=6.6.1.
-PIP_AUDIT_IGNORED_VULNS = (
-    "CVE-2026-116577",
-    "CVE-2026-115927",
-    "CVE-2026-116578",
-    "CVE-2026-126347",
-)
+AUDITED_RUNTIMES = (".venv", ".headroom-venv")
 REQUIRED_GITIGNORE = ("dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/")
 FORBIDDEN_TRACKED_RE = re.compile(r"(?i)(?:^|/)(?:dlp-policy\.toml|ca-bundle\.pem|mitmproxy-ca\.pem|logs/|\.mitmproxy/|.*\.key$)")
 UNREF_INLINE_RE = re.compile(r"#\s*unref:\s*ignore\[([^\]]+)\]")
@@ -267,26 +260,30 @@ def _check_git_tracked() -> list[str]:
     return bad
 
 
-def _venv_site_packages(env_name: str) -> Path | None:
-    if sys.platform == "win32":
-        candidate = ROOT / env_name / "Lib" / "site-packages"
-        return candidate if candidate.is_dir() else None
-    matches = sorted((ROOT / env_name / "lib").glob("python*/site-packages"))
-    return matches[0] if matches else None
+def _venv_site_packages(env_name: str) -> list[Path]:
+    python = venv_python(env_name)
+    if not python.is_file():
+        return []
+    query = "import sysconfig; print(sysconfig.get_path('purelib')); print(sysconfig.get_path('platlib'))"
+    result = run([str(python), "-I", "-c", query], capture=True)
+    if result is None or result.returncode:
+        return []
+    root = (ROOT / env_name).resolve()
+    paths = list(dict.fromkeys(Path(line).resolve() for line in result.stdout.splitlines()))
+    return paths if all(path.is_dir() and path.is_relative_to(root) for path in paths) else []
 
 
-def _run_audit() -> bool:
-    print("\n[Audit] pip-audit (.venv)", flush=True)
+def _audit_runtime(environment: str) -> bool:
+    print(f"\n[Audit] pip-audit ({environment})", flush=True)
     pip_audit = tool("pip-audit")
-    site_packages = _venv_site_packages(".venv")
-    if not pip_audit or site_packages is None:
-        print("pip-audit or .venv site-packages unavailable.", file=sys.stderr)
+    site_packages = _venv_site_packages(environment)
+    if not pip_audit or not site_packages:
+        print(f"pip-audit or {environment} site-packages unavailable.", file=sys.stderr)
         return False
-    cmd = [pip_audit, "--progress-spinner", "off", "--path", str(site_packages)]
-    for vuln_id in PIP_AUDIT_IGNORED_VULNS:
-        cmd.extend(["--ignore-vuln", vuln_id])
-    ok = _passed_proc(run(cmd))
-    return ok and _run_pssa()
+    command = [pip_audit, "--strict", "--progress-spinner", "off"]
+    for path in site_packages:
+        command.extend(("--path", str(path)))
+    return _passed_proc(run(command))
 
 
 def _run_pssa() -> bool:
@@ -334,7 +331,10 @@ def _resolve_tools():
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--audit", action="store_true", help="Also run network/host audit checks (pip-audit, PSScriptAnalyzer)")
+    parser.add_argument("--audit-runtime", choices=AUDITED_RUNTIMES, help="Audit one installed runtime and exit")
     args = parser.parse_args()
+    if args.audit_runtime:
+        return 0 if _audit_runtime(args.audit_runtime) else 1
 
     resolved = _resolve_tools()
     if resolved is None:
@@ -356,7 +356,8 @@ def main() -> int:
         check_repo_hygiene(),
     ]
     if args.audit:
-        checks.append(_run_audit())
+        checks.extend(_audit_runtime(env) for env in AUDITED_RUNTIMES)
+        checks.append(_run_pssa())
     passed = all(checks)
     print("\nQuality gate: " + ("PASS" if passed else "FAIL"))
     return 0 if passed else 1

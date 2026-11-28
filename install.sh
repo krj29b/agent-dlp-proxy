@@ -139,11 +139,11 @@ headroom_python="$(venv_python "$stack_dir/.headroom-venv")"
 
 printf '[3/6] Installing dependencies...\n'
 if [[ "$with_prose" -eq 1 ]]; then
-    uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" --extra prose
+    uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" --extra prose -c "$stack_dir/constraints/prose.txt"
 else
-    uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml"
+    uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" -c "$stack_dir/constraints/dlp.txt"
 fi
-uv pip install --python "$headroom_python" --group headroom
+uv pip install --python "$headroom_python" --group headroom -c "$stack_dir/constraints/headroom.txt"
 
 if [[ "$with_quality" -eq 1 ]]; then
     quality_python="$(venv_python "$stack_dir/.quality-venv")"

@@ -6,7 +6,8 @@
     "dlp_headroom_addon.py",
     "stack.py",
     "quality_gate.py",
-    "test_dlp.py"
+    "test_dlp.py",
+    "test_integration.py"
   ],
   "extraPaths": [
     ".quality-venv/Lib/site-packages",

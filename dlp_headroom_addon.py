@@ -1,15 +1,20 @@
 """Local HTTP JSON and SSE DLP for explicitly mapped model endpoints."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from enum import StrEnum
 import json
 import logging
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
 from typing import Any
+
+from mitmproxy import ctx, exceptions, http
 
 
 ROOT = Path(__file__).resolve().parent
@@ -43,6 +48,17 @@ MAX_RECENT_EVENTS = 15
 MAX_EVENT_TOKENS = 8
 
 
+class RequestOutcome(StrEnum):
+    UNSUPPORTED = "unsupported"
+    REJECTED = "rejected"
+    FAILED = "blocked"
+    PROTECTED = "protected"
+
+
+class RequestTooLarge(ValueError):
+    """A request body exceeds the DLP size limit."""
+
+
 def _placeholder_kind(placeholder: str) -> str:
     return placeholder.removeprefix("[REDACTED_").rsplit("_", 1)[0]
 
@@ -68,6 +84,7 @@ class DLPStats:
         self.path = Path(path)
         self.lock = Lock()
         self.data: dict[str, Any] = self._empty()
+        self._warned = False
 
     @staticmethod
     def _empty() -> dict[str, Any]:
@@ -83,15 +100,13 @@ class DLPStats:
         }
 
     def reset(self) -> None:
-        with self.lock:
+        with self._update():
             self.data = self._empty()
-            self._write()
 
     def record_request(self, mapping: Mapping[str, str], *, endpoint: str = "") -> None:
-        counts = count_redactions(mapping)
-        total = sum(counts.values())
-        tokens = recent_placeholders(mapping) if total else []
-        with self.lock:
+        with self._update():
+            counts = count_redactions(mapping)
+            total = sum(counts.values())
             self.data["requests"] += 1
             if total:
                 self.data["requests_with_redactions"] += 1
@@ -106,25 +121,44 @@ class DLPStats:
                     "endpoint": endpoint,
                     "total": total,
                     "by_kind": dict(sorted(counts.items())),
-                    "tokens": tokens,
+                    "tokens": recent_placeholders(mapping),
                 })
                 if len(recent) > MAX_RECENT_EVENTS:
                     del recent[:-MAX_RECENT_EVENTS]
-            self._write()
 
-    def record_outcome(self, field):
-        with self.lock:
+    def record_outcome(self, field: str) -> None:
+        with self._update():
             self.data[field] += 1
-            self._write()
 
-    def _write(self):
+    @contextmanager
+    def _update(self) -> Iterator[None]:
+        with self.lock:
+            try:
+                yield
+                self._write()
+            except Exception:
+                if not self._warned:
+                    self._warned = True
+                    LOG.warning("DLP could not update local statistics")
+
+    def _write(self) -> None:
+        snapshot = json.dumps(self.data, indent=2, sort_keys=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
-        temporary.replace(self.path)
+        temporary: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.path.parent,
+                prefix=f".{self.path.name}.", suffix=".tmp", delete=False,
+            ) as file:
+                temporary = Path(file.name)
+                file.write(snapshot)
+            temporary.replace(self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
-def route(host, path):
+def route(host: str, path: str) -> int | None:
     endpoint = ENDPOINTS.get(host.lower().rstrip("."))
     if endpoint and endpoint[0].fullmatch(path.split("?", 1)[0]):
         return endpoint[1]
@@ -140,57 +174,140 @@ def is_json(message):
     return mime == "application/json" or mime.endswith("+json")
 
 
+def is_supported_request(request: http.Request) -> bool:
+    return (
+        request.method == "POST"
+        and is_json(request)
+        and request.scheme == "https"
+        and request.port == 443
+        and request.headers.get("content-encoding", "identity").strip().lower() == "identity"
+    )
+
+
+def classify_request(request: http.Request) -> tuple[RequestOutcome, int | None]:
+    port = route(request.host, request.path)
+    if port is None:
+        return RequestOutcome.UNSUPPORTED, None
+    if not is_supported_request(request) or request.trailers:
+        return RequestOutcome.REJECTED, port
+    return RequestOutcome.PROTECTED, port
+
+
+def sanitize_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, dict[str, str]]:
+    if body is None:
+        raise ValueError("Missing DLP request body")
+    if len(body) > MAX_BODY:
+        raise RequestTooLarge
+    payload = json.loads(body)
+    if not isinstance(payload, dict):
+        raise ValueError("DLP request body must be a JSON object")
+    clean, mapping = scanner.sanitize(payload)
+    try:
+        content = dump(clean)
+        if len(content) > MAX_BODY:
+            raise RequestTooLarge
+    except Exception:
+        mapping.clear()
+        raise
+    return content, mapping
+
+
+def _discard_scan(task: asyncio.Task[tuple[bytes, dict[str, str]]]) -> None:
+    if not task.cancelled() and task.exception() is None:
+        _, mapping = task.result()
+        mapping.clear()
+
+
+async def _scan_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, dict[str, str]]:
+    task = asyncio.create_task(asyncio.to_thread(sanitize_request, scanner, body))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # The thread can finish after the request hook has already been cancelled.
+        task.add_done_callback(_discard_scan)
+        raise
+
+
+def prepare_forwarding(request: http.Request, port: int, content: bytes) -> None:
+    request.content = content
+    request.headers.pop("x-headroom-base-url", None)
+    request.headers.pop("x-headroom-original-path", None)
+    if request.host.lower().rstrip(".") == "chatgpt.com":
+        request.headers["x-headroom-base-url"] = "https://chatgpt.com"
+        request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
+    request.headers["accept-encoding"] = "identity"
+    request.scheme = "http"
+    request.host = "127.0.0.1"
+    request.port = port
+    request.host_header = f"127.0.0.1:{port}"
+
+
+def endpoint_label(request: http.Request) -> str:
+    host = request.host.lower().rstrip(".")
+    path = request.path.split("?", 1)[0]
+    if host == "generativelanguage.googleapis.com":
+        prefix, _, resource = path.partition("/models/")
+        _, _, operation = resource.partition(":")
+        path = f"{prefix}/models/{{model}}:{operation}"
+    return f"{host}{path}"
+
+
 class DLP:
-    def running(self):
+    # mitmproxy dispatches these hooks by name.
+    def configure(self, updated: set[str]) -> None:
+        if "stream_large_bodies" in updated and ctx.options.stream_large_bodies:
+            raise exceptions.OptionsError("DLP requires buffered request bodies")
+
+    def running(self) -> None:
+        self.scanner = None
+        scanner = Scanner()
+        scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."})
         self.stats.reset()
-        self.scanner = Scanner()
-        self.scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."})
+        self.scanner = scanner
         print("DLP scanners ready", flush=True)
 
-    # mitmproxy dispatches these hooks by name.
-    async def request(self, flow):
-        from mitmproxy import http
-
+    async def request(self, flow: http.HTTPFlow) -> None:
         request = flow.request
-        port = route(request.host, request.path)
+        outcome, port = classify_request(request)
         if port is None:
             return
-        if request.method != "POST" or not is_json(request) or request.scheme != "https" or request.port != 443:
-            self.stats.record_outcome("rejected")
-            LOG.warning("DLP rejected %s %s%s (%s)", request.method, request.host, request.path, content_type(request))
-            flow.response = http.Response.make(415, b"DLP requires HTTPS POST with JSON on this endpoint")
+        if outcome is RequestOutcome.REJECTED:
+            self._reject(flow, outcome, 415, b"DLP requires HTTPS POST with uncompressed JSON and no trailers")
             return
+        if self.scanner is None:
+            self._reject(flow, RequestOutcome.FAILED, 503, b"DLP scanner unavailable")
+            return
+        await self._protect(flow, port, self.scanner)
+
+    async def _protect(self, flow: http.HTTPFlow, port: int, scanner: Scanner) -> None:
+        request = flow.request
+        # mitmproxy forwards when the request hook returns without a response.
+        flow.response = http.Response.make(422, b"DLP could not sanitize the request")
+        mapping: dict[str, str] = {}
         try:
-            body = request.get_content()
-            if body is None or len(body) > MAX_BODY:
-                raise ValueError("Invalid DLP request size")
-            payload = json.loads(body)
-            clean, mapping = await asyncio.to_thread(self.scanner.sanitize, payload)
-            request.content = dump(clean)
-        except Exception as exc:
-            self.stats.record_outcome("blocked")
-            LOG.warning("DLP blocked request after %s", type(exc).__name__)
-            flow.response = http.Response.make(422, b"DLP could not sanitize the request")
-            return
+            content, mapping = await _scan_request(scanner, request.raw_content)
+            endpoint = endpoint_label(request)
+            prepare_forwarding(request, port, content)
+            self.mappings[flow.id] = mapping
+            flow.response = None
+        except RequestTooLarge:
+            self._reject(flow, RequestOutcome.FAILED, 413, b"DLP request body exceeds the size limit")
+        except Exception:
+            self.stats.record_outcome(RequestOutcome.FAILED)
+        else:
+            self.stats.record_request(mapping, endpoint=endpoint)
+        finally:
+            if flow.response is not None:
+                self.mappings.pop(flow.id, None)
+                mapping.clear()
 
-        endpoint = f"{request.host.lower().rstrip('.')}{request.path.split('?', 1)[0]}"
-        self.stats.record_request(mapping, endpoint=endpoint)
-        self.mappings[flow.id] = mapping
-        request.headers.pop("x-headroom-base-url", None)
-        request.headers.pop("x-headroom-original-path", None)
-        if request.host.lower().rstrip(".") == "chatgpt.com":
-            # Headroom otherwise falls back to api.openai.com if an OAuth routing
-            # hint is missing. Keep this fallback on the client's original origin.
-            request.headers["x-headroom-base-url"] = "https://chatgpt.com"
-            request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
-        request.headers["accept-encoding"] = "identity"
-        request.scheme = "http"
-        request.host = "127.0.0.1"
-        request.port = port
-        request.host_header = f"127.0.0.1:{port}"
+    def _reject(self, flow: http.HTTPFlow, outcome: RequestOutcome, status: int, message: bytes) -> None:
+        flow.response = http.Response.make(status, message)
+        self.stats.record_outcome(outcome)
 
-    def __init__(self, stats_file=STATS_FILE):
-        self.mappings = {}
+    def __init__(self, stats_file: Path = STATS_FILE) -> None:
+        self.scanner: Scanner | None = None
+        self.mappings: dict[str, dict[str, str]] = {}
         self.stats = DLPStats(stats_file)
 
     def responseheaders(self, flow):
