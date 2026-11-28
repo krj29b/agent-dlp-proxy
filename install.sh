@@ -4,7 +4,6 @@ set -euo pipefail
 stack_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$stack_dir"
 
-with_prose=0
 with_quality=0
 run_tests=1
 install_wrappers=1
@@ -19,7 +18,6 @@ Usage: ./install.sh [options]
 One-shot installer for agent-dlp-proxy (Windows Git Bash, macOS, Linux).
 
 Options:
-  --with-prose     Also install optional Layer 4 prose NER dependencies
   --with-quality   Also install .quality-venv development/lint tools
   --bin-dir DIR    Install PATH wrappers into DIR (default: ~/bin)
   --recreate       Recreate virtual environments from scratch
@@ -32,7 +30,10 @@ EOF
 
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
-        --with-prose) with_prose=1 ;;
+        --with-prose)
+            printf '%s\n' '--with-prose is excluded from this release due to unresolved upstream Transformers/Optimum ONNX advisories. See docs/DEPENDENCY_AUDIT.md.' >&2
+            exit 2
+            ;;
         --with-quality) with_quality=1 ;;
         --recreate) recreate=1 ;;
         --skip-tests) run_tests=0 ;;
@@ -139,11 +140,7 @@ if [[ "$with_quality" -eq 1 ]]; then
 fi
 
 printf '[3/6] Installing dependencies...\n'
-if [[ "$with_prose" -eq 1 ]]; then
-    uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" --extra prose -c "$stack_dir/constraints/prose.txt"
-else
-    uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" -c "$stack_dir/constraints/dlp.txt"
-fi
+uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" -c "$stack_dir/constraints/dlp.txt"
 if [[ "$mode" != dlp-only ]]; then
     headroom_python="$(venv_python "$stack_dir/.headroom-venv")"
     uv pip install --python "$headroom_python" --group headroom -c "$stack_dir/constraints/headroom.txt"
@@ -151,7 +148,7 @@ fi
 
 if [[ "$with_quality" -eq 1 ]]; then
     quality_python="$(venv_python "$stack_dir/.quality-venv")"
-    uv pip install --python "$quality_python" --group quality
+    uv pip install --python "$quality_python" --group dev
 fi
 
 if [[ "$run_tests" -eq 1 ]]; then
@@ -182,7 +179,7 @@ fi
 cat <<'EOF'
 
 Done! Open a new terminal (or run `source ~/.bashrc`), then use:
-  agent-dlp run codex      # or claude / agy
+  agent-dlp run codex      # or claude
   agent-dlp stats --watch
   agent-dlp stop
 EOF

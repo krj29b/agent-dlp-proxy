@@ -2,7 +2,7 @@
 
 ## Project overview
 
-`agent-dlp-proxy` is a local code-first DLP and token-compression proxy stack for CLI coding agents (`codex`, `claude`, `agy`):
+`agent-dlp-proxy` is a local code-first DLP and token-compression proxy stack for CLI coding agents (`codex`, `claude`):
 
 - `dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`) plus optional Layer 4 prose NER (`prose.py`).
 - `dlp_headroom_addon.py` — mitmproxy addon routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders.
@@ -13,7 +13,7 @@
 
 Environments:
 - `.venv` (Python 3.12+): runtime environment (`mitmproxy`, `psutil`, `certifi`, optional `--extra prose`).
-- `.quality-venv` (Python 3.12+): isolated quality tools (`--group quality`).
+- `.quality-venv` (Python 3.12+): isolated quality tools (`--group dev`).
 - `.headroom-venv` (Python 3.11): isolated Headroom proxy service (`--group headroom`).
 
 ## Code conventions
@@ -40,7 +40,7 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 - **unref**: zero dead code
 - **Ruff** (`E4,E7,E9,F,B,S,UP`, `--target-version py312`): zero violations
 - **Radon**: cyclomatic complexity `CC <= 10` for every block
-- **Pyright**: zero static type errors (`pyrightconfig.json`, Python 3.12)
+- **Pyright**: zero static type errors (`pyproject.toml` `[tool.pyright]`, Python 3.12)
 - **ShellCheck**: zero warnings/errors across `*.sh`
 - **Coverage**: `>= 85%` branch coverage on `dlp/` (excluding optional ML `dlp/prose.py`) and `dlp_headroom_addon.py`
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
@@ -48,11 +48,11 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 
 Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit` and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the default, prose-enabled, and Headroom runtime profiles in separate jobs.
 
-Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].quality`).
+Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].dev`).
 
 ```bash
 uv venv --python 3.12 .quality-venv
-uv pip install --python .quality-venv/bin/python --group quality
+uv pip install --python .quality-venv/bin/python --group dev
 .quality-venv/bin/python quality_gate.py
 ```
 
@@ -68,7 +68,7 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S603` | `quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
 | ruff | `S603` | `stack.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
 | ruff | `S603` | `agent_dlp.py`, `_run_agent` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |
-| ruff | `S101,S105,S106` | `test_dlp.py`, `RUFF_PER_FILE_IGNORES` | Unit tests contain synthetic canary secret literals and assertions. |
+| ruff | `S101,S105,S106` | `test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
 | ruff | `S603` | `test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
 | unref | `unused-method` | `test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
 | unref | `unused-method` | `test_integration.py`, `IntegrationDLP.server_connect` | mitmproxy dispatches the fixture hook by name to connect to the loopback TLS provider. |

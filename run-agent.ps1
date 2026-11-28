@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('codex', 'claude', 'agy')]
+    [ValidateSet('codex', 'claude')]
     [string]$Agent,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$AgentArgs

@@ -37,7 +37,7 @@ def _parser() -> argparse.ArgumentParser:
         parser.add_argument("--" + key.replace("_", "-"), help=f"Override {variable} and the configuration file")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     run = commands.add_parser("run", help="Start the selected mode and run a coding agent")
-    run.add_argument("agent", help="Agent CLI name (default: codex, claude, agy)")
+    run.add_argument("agent", help="Agent CLI name (default: codex, claude)")
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
     commands.add_parser("stop", help="Stop the stack")

@@ -2,9 +2,16 @@
 # Source this file from .zshrc or .bashrc.
 safe-ai() (
     if [ "$#" -eq 0 ]; then
-        printf '%s\n' 'Usage: safe-ai <claude|codex|agy> [args...]' >&2
+        printf '%s\n' 'Usage: safe-ai <claude|codex> [args...]' >&2
         return 2
     fi
+    case "$1" in
+        codex|claude) ;;
+        *)
+            printf 'Unsupported agent: %s (expected: codex, claude)\n' "$1" >&2
+            return 2
+            ;;
+    esac
     stack_dir="${DLP_STACK_DIR:-$HOME/agent-dlp-proxy}"
     python="$stack_dir/.venv/bin/python"
     if [[ -x "$stack_dir/.venv/Scripts/python.exe" ]]; then

@@ -9,18 +9,24 @@ import subprocess
 import sys
 import sysconfig
 import tokenize
+import tomllib
+from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent
-MAX_CC = 10
-MIN_BRANCH_COVERAGE = 85
-RUFF_RULES = "E4,E7,E9,F,B,S,UP"
-RUFF_TARGET_VERSION = "py312"
-RUFF_PER_FILE_IGNORES = {
-    "test_dlp.py": ("S101", "S105", "S106"),
+PYPROJECT = ROOT / "pyproject.toml"
+TOOL_CONFIG: dict[str, Any] = tomllib.loads(PYPROJECT.read_text(encoding="utf-8")).get("tool", {})
+GATE_CONFIG: dict[str, Any] = TOOL_CONFIG.get("quality-gate", {})
+MAX_CC = int(GATE_CONFIG["max_cc"])
+SHELLCHECK_SEVERITY = str(GATE_CONFIG["shellcheck_severity"])
+REQUIRED_GITIGNORE = tuple(str(item) for item in GATE_CONFIG["required_gitignore"])
+AUDITED_RUNTIMES = tuple(str(item) for item in GATE_CONFIG["audited_runtimes"])
+RUFF_CONFIG: dict[str, Any] = TOOL_CONFIG.get("ruff", {})
+RUFF_LINT: dict[str, Any] = RUFF_CONFIG.get("lint", {})
+RUFF_PER_FILE_IGNORES: dict[str, tuple[str, ...]] = {
+    file: tuple(codes) for file, codes in RUFF_LINT.get("per-file-ignores", {}).items()
 }
-AUDITED_RUNTIMES = (".venv", ".headroom-venv")
-REQUIRED_GITIGNORE = ("dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/")
+MIN_BRANCH_COVERAGE = int(TOOL_CONFIG.get("coverage", {}).get("report", {}).get("fail_under", 85))
 FORBIDDEN_TRACKED_RE = re.compile(r"(?i)(?:^|/)(?:dlp-policy\.toml|ca-bundle\.pem|mitmproxy-ca\.pem|logs/|\.mitmproxy/|.*\.key$)")
 UNREF_INLINE_RE = re.compile(r"#\s*unref:\s*ignore\[([^\]]+)\]")
 NOQA_INLINE_RE = re.compile(r"#[ \t]*noqa:[ \t]*([A-Z0-9, \t]+)")
@@ -158,28 +164,16 @@ def check_exception_register(files: list[str]) -> bool:
 
 
 def _run_ruff(ruff: str, files: list[str]) -> bool:
-    print(f"\n[Ruff] {RUFF_RULES} ({RUFF_TARGET_VERSION})", flush=True)
-    cmd = [
-        ruff,
-        "check",
-        "--isolated",
-        "--no-fix",
-        "--no-cache",
-        "--target-version",
-        RUFF_TARGET_VERSION,
-        "--select",
-        RUFF_RULES,
-    ]
-    for file, codes in RUFF_PER_FILE_IGNORES.items():
-        for code in codes:
-            cmd.extend(["--per-file-ignores", f"{file}:{code}"])
-    cmd.extend(["--", *files])
+    rules = ",".join(RUFF_LINT.get("select", ()))
+    target = str(RUFF_CONFIG.get("target-version", "py312"))
+    print(f"\n[Ruff] {rules} ({target})", flush=True)
+    cmd = [ruff, "check", "--config", str(PYPROJECT), "--no-fix", "--no-cache", "--", *files]
     return _passed_proc(run(cmd))
 
 
 def _run_pyright(pyright: str) -> bool:
     print("\n[Pyright] Static type check", flush=True)
-    cmd = [pyright, "--project", str(ROOT / "pyrightconfig.json")]
+    cmd = [pyright, "--project", str(PYPROJECT)]
     runtime_py = venv_python(".venv")
     if runtime_py.is_file():
         cmd.extend(["--pythonpath", str(runtime_py)])
@@ -192,7 +186,7 @@ def _run_shellcheck(shellcheck: str) -> bool:
     if not scripts:
         print("PASS: no shell scripts found")
         return True
-    ok = _passed_proc(run([shellcheck, "-S", "warning", *scripts]))
+    ok = _passed_proc(run([shellcheck, "-S", SHELLCHECK_SEVERITY, *scripts]))
     if ok:
         print(f"PASS: {len(scripts)} shell script(s) clean")
     return ok
@@ -212,17 +206,13 @@ def _run_branch_coverage() -> bool:
     env["COVERAGE_FILE"] = str(cov_file)
     try:
         ran = _passed_proc(run(
-            [str(runtime_py), "-m", "coverage", "run", "--branch", "--source=dlp,dlp_headroom_addon", "test_dlp.py"],
+            [str(runtime_py), "-m", "coverage", "run", f"--rcfile={PYPROJECT}", "test_dlp.py"],
             capture=True, env=env,
         ))
         if not ran:
             print("FAIL: test_dlp.py failed under coverage", file=sys.stderr)
             return False
-        report = run(
-            [str(runtime_py), "-m", "coverage", "report", "-m", "--omit=dlp/prose.py",
-             f"--fail-under={MIN_BRANCH_COVERAGE}"],
-            env=env,
-        )
+        report = run([str(runtime_py), "-m", "coverage", "report", f"--rcfile={PYPROJECT}"], env=env)
         return _passed_proc(report)
     finally:
         cov_file.unlink(missing_ok=True)

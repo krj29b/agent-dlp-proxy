@@ -1,0 +1,34 @@
+# P0 Security and Correctness Qualification (`STAB-05`)
+
+**Tracking:** [NEXT_ACTIONS_PLAN.md](../NEXT_ACTIONS_PLAN.md#stab-05--qualify-p0-security-and-correctness) · [STABILIZATION_STATUS.md](../STABILIZATION_STATUS.md)  
+**Verified local revision:** `main` working tree on `98db820` (post-`STAB-04` `prose` exclusion & `STAB-06` `RouteRegistry` scope enforcement)  
+**Platform & runtimes:** `Windows-10-10.0.19045-SP0` (x86_64), `.venv` Python `3.12.15`, `.headroom-venv` Python `3.11.17`  
+**Status:** `In progress` (not release-qualified — `INV-01`–`INV-08` and `P0-01`–`P0-04`/`P0-06` pass local verification; final candidate qualification remains blocked on `P0-05`/`LEDGER-03` Tornado advisory, hosted cross-platform CI on the final candidate SHA, and maintainer review)
+
+---
+
+## 1. Invariant-to-Evidence Matrix
+
+| ID | Requirement | Implementation | Verification Tests | Modes / Scope | Local Result | Limitations |
+| --- | --- | --- | --- | --- | --- | --- |
+| `INV-01` | Protected requests are sanitized before forwarding or fail closed | [dlp_headroom_addon.py](../../dlp_headroom_addon.py), [engine.py](../../dlp/engine.py), [route_registry.py](../../route_registry.py) | [`test_http_layer_sends_only_sanitized_request_data`](../../test_dlp.py), [`test_http_layer_blocks_serialization_failure_and_oversized_output`](../../test_dlp.py), [`test_http_layer_does_not_fall_back_on_downstream_connect_failure`](../../test_dlp.py), [`test_provider_json_round_trips`](../../test_integration.py), [`test_dlp_only_restores_json_and_streams_without_headroom`](../../test_integration.py), [`test_dlp_only_rejects_untrusted_upstream_certificate`](../../test_integration.py), [`test_external_route_pack_dlp_only_round_trip`](../../test_integration.py) | `combined`, `dlp-only` | `pass` | Local Windows run with synthetic mock providers; no live provider or real agent traffic |
+| `INV-02` | Invalid explicit policy or route pack prevents protected readiness | [policy.py](../../dlp/policy.py), [route_registry.py](../../route_registry.py), [stack.py](../../stack.py), [dlp_headroom_addon.py](../../dlp_headroom_addon.py) | [`test_invalid_policy_prevents_stack_and_addon_readiness`](../../test_dlp.py), [`test_rejects_invalid_route_packs_and_ssrf_origins`](../../test_dlp.py), [`test_invalid_policy_prevents_partial_stack_readiness`](../../test_integration.py) | `combined`, `dlp-only` | `pass` | Synthetic policy/route fixtures; `prose` extra excluded from release |
+| `INV-03` | Compression stage receives sanitized content only | [dlp_headroom_addon.py](../../dlp_headroom_addon.py), [stack.py](../../stack.py) | [`test_streaming_parallel_and_telemetry_failure`](../../test_integration.py), [`test_provider_json_round_trips`](../../test_integration.py) | `combined` | `pass` | Verified on synthetic mock providers; streaming boundary tested on OpenAI Responses |
+| `INV-04` | Placeholder restoration is local and flow-isolated | [dlp_headroom_addon.py](../../dlp_headroom_addon.py), [sse.py](../../dlp/sse.py) | [`test_canary_secrets_pii_round_trip_and_stats_privacy`](../../test_dlp.py), [`test_streaming_parallel_and_telemetry_failure`](../../test_integration.py), [`test_dlp_only_restores_json_and_streams_without_headroom`](../../test_integration.py) | `combined`, `dlp-only` | `pass` | Live full-stack SSE covers OpenAI Responses; other provider SSE formats covered by unit parser fixtures |
+| `INV-05` | Telemetry failures preserve protection and forwarding decisions | [dlp_headroom_addon.py](../../dlp_headroom_addon.py) (`DLPStats`) | [`test_unwritable_stats_keep_scanner_ready_and_decisions_intact`](../../test_dlp.py), [`test_streaming_parallel_and_telemetry_failure`](../../test_integration.py) | `combined`, `dlp-only` | `pass` | Simulated permission/write failures on local filesystem |
+| `INV-06` | Proxy logs, statistics, and errors exclude sensitive values and mappings | [dlp_headroom_addon.py](../../dlp_headroom_addon.py), [diagnostics.py](../../diagnostics.py), [service_runner.py](../../service_runner.py) | [`test_dlp_stats_counts_categories_without_values`](../../test_dlp.py), [`test_canary_secrets_pii_round_trip_and_stats_privacy`](../../test_dlp.py), [`test_doctor_classifies_malformed_response_and_keeps_probe_artifacts_private`](../../test_integration.py), [`test_provider_json_round_trips`](../../test_integration.py) | `combined`, `dlp-only`, `compression-only` | `pass` | Checked against synthetic canary substrings; excludes upstream/provider-side logs |
+| `INV-07` | Unsupported and unprotected traffic is described accurately | [dlp_headroom_addon.py](../../dlp_headroom_addon.py) (`classify_request`, `ENDPOINTS`), [THREAT_MODEL.md](../THREAT_MODEL.md), [README.md](../../README.md) | [`test_classify_request_distinguishes_unmapped_and_rejected`](../../test_dlp.py), [`test_compression_only_routes_json_and_streams_without_dlp`](../../test_integration.py) | All modes | `pass` | Code/docs review plus mocked request-classification and mode fixtures |
+| `INV-08` | Processing and restoration state are bounded and cleaned up | [dlp_headroom_addon.py](../../dlp_headroom_addon.py), [engine.py](../../dlp/engine.py), [sse.py](../../dlp/sse.py), [service_runner.py](../../service_runner.py) | [`test_cancelled_request_discards_late_restoration_mapping`](../../test_dlp.py), [`test_redos_and_large_payload_latency_budget`](../../test_dlp.py), [`test_adversarial_brackets_keep_pending_bounded_and_fast`](../../test_dlp.py), [`test_managed_lifecycle_is_idempotent_and_restarts_only_owned_services`](../../test_integration.py), [`test_stalled_provider_request_times_out_and_clears_mapping`](../../test_integration.py) | All modes | `pass` | Bounded short-duration concurrency and timeout fixtures; long-running soak deferred to P2 |
+
+---
+
+## 2. Work-Item Status (`P0-01` through `P0-06`)
+
+| Item | Scope | State | Notes |
+| --- | --- | --- | --- |
+| `P0-01` | Strict policy loading and validation | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
+| `P0-02` | Fail-closed protected request processing | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
+| `P0-03` | Telemetry isolation and sanitized diagnostics | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
+| `P0-04` | Full-stack integration and streaming correctness | `Verified` | Ubuntu CI passed on `98db820` (`141078006555`); local Windows integration verified |
+| `P0-05` | Complete deployed dependency stack audit | `Blocked` | `.headroom-venv` passed (`0` findings); `prose` extra excluded (`Out of scope`); `.venv` blocked on 4 Tornado `6.5.10` CVEs (`LEDGER-03`) |
+| `P0-06` | Threat model and protection boundary | `Verified` | [THREAT_MODEL.md](../THREAT_MODEL.md), [SECURITY.md](../../SECURITY.md), and [README.md](../../README.md) aligned with tested guarantees and `STAB-06` scope |

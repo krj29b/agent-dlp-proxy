@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-    printf '%s\n' 'Usage: run-agent.sh <codex|claude|agy> [args...]' >&2
+    printf '%s\n' 'Usage: run-agent.sh <codex|claude> [args...]' >&2
     exit 2
 fi
 
@@ -10,9 +10,9 @@ agent="$1"
 shift
 
 case "$agent" in
-    codex|claude|agy) ;;
+    codex|claude) ;;
     *)
-        printf 'Unsupported agent: %s (expected: codex, claude, agy)\n' "$agent" >&2
+        printf 'Unsupported agent: %s (expected: codex, claude)\n' "$agent" >&2
         exit 2
         ;;
 esac

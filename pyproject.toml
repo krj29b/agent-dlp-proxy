@@ -11,26 +11,65 @@ dependencies = [
     "certifi==2026.11.20",
 ]
 
-[project.optional-dependencies]
-prose = [
-    "transformers>=4.51.3",
-    "optimum[onnxruntime]>=1.25.2",
-    "torch>=2.5.0",
-]
-
 [dependency-groups]
 headroom = [
     "headroom-ai[proxy]==0.45.0",
 ]
-quality = [
+audit = [
+    "pip-audit==2.10.1",
+]
+dev = [
+    {include-group = "audit"},
     "unref==0.3.2",
     "ruff==0.17.6",
     "radon==6.0.1",
     "pyright==1.1.414",
     "coverage==7.17.5",
     "shellcheck-py==0.11.0.1; sys_platform != 'linux' or platform_machine != 'aarch64'",
-    "pip-audit==2.10.1",
 ]
-audit = [
-    "pip-audit==2.10.1",
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "S", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"test_dlp.py" = ["S101", "S105", "S106"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+include = [
+    "dlp",
+    "agent_dlp.py",
+    "diagnostics.py",
+    "route_registry.py",
+    "runtime_config.py",
+    "service_runner.py",
+    "stack_state.py",
+    "dlp_headroom_addon.py",
+    "stack.py",
+    "quality_gate.py",
+    "test_dlp.py",
+    "test_integration.py",
 ]
+extraPaths = [
+    ".quality-venv/Lib/site-packages",
+    ".quality-venv/lib/python3.12/site-packages",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["dlp", "dlp_headroom_addon"]
+
+[tool.coverage.report]
+omit = ["dlp/prose.py"]
+show_missing = true
+fail_under = 85
+
+[tool.quality-gate]
+max_cc = 10
+shellcheck_severity = "warning"
+required_gitignore = ["dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/"]
+audited_runtimes = [".venv", ".headroom-venv"]

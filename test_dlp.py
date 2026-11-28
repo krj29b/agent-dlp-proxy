@@ -96,7 +96,7 @@ class AgentCliTests(unittest.TestCase):
         self.assertRegex(output.getvalue(), r"^agent-dlp \d+\.\d+\.\d+\n$")
 
     def test_rejects_invalid_invocations(self) -> None:
-        for args in ([], ["run", "unknown"], ["status", "--watch"], ["stop", "--watch"]):
+        for args in ([], ["run", "unknown"], ["run", "agy"], ["status", "--watch"], ["stop", "--watch"]):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_info:
                 agent_dlp.main(args)
             self.assertEqual(exit_info.exception.code, 2)
@@ -497,6 +497,19 @@ class RouteRegistryTests(unittest.TestCase):
                 agent_dlp.main(["--routes-files", str(pack), "run", "not-registered"])
             self.assertEqual(exit_info.exception.code, 2)
 
+            client_pack = root / "client-routes.toml"
+            client_pack.write_text(
+                'schema_version = 1\n'
+                '[[agents]]\nname = "agy"\n'
+                '[[routes]]\nhost = "chatgpt.com"\n'
+                'path_pattern = "/backend-api/(?:codex/)?responses(?:/compact)?"\n'
+                'backend = "openai"\nforward_base_url = "https://chatgpt.com"\nforward_original_path = true\n',
+                encoding="utf-8",
+            )
+            client_cfg = load_runtime_config(environ={}, overrides={"routes_files": str(client_pack)})
+            self.assertEqual(route("chatgpt.com", "/backend-api/codex/responses", client_cfg), client_cfg.openai_port)
+            self.assertIn("agy", client_cfg.routes.agent_names())
+
 
 class LifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -677,9 +690,14 @@ class TransportTests(unittest.TestCase):
 
     def test_exact_routes(self):
         self.assertEqual(route("api.anthropic.com", "/v1/messages"), 8781)
-        self.assertEqual(route("chatgpt.com", "/backend-api/codex/responses"), 8782)
-        self.assertEqual(route("cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent?alt=sse"), 8783)
-        self.assertIsNone(route("evil.chatgpt.com", "/backend-api/codex/responses"))
+        self.assertEqual(route("api.openai.com", "/v1/responses"), 8782)
+        self.assertEqual(
+            route("generativelanguage.googleapis.com", "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"),
+            8783,
+        )
+        self.assertIsNone(route("chatgpt.com", "/backend-api/codex/responses"))
+        self.assertIsNone(route("cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent?alt=sse"))
+        self.assertIsNone(route("evil.api.openai.com", "/v1/responses"))
         self.assertIsNone(route("auth.openai.com", "/oauth/token"))
 
     def test_walk_skips_tool_schemas(self):
@@ -1076,26 +1094,27 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(payload["by_kind"], {"SECRET": 32})
             self.assertEqual(len(payload["recent"]), MAX_RECENT_EVENTS)
 
-    def test_request_routes_chatgpt_sanitizes_and_restores_json_response(self):
+    def test_request_routes_openai_sanitizes_and_restores_json_response(self):
         with tempfile.TemporaryDirectory() as folder:
             addon = self._make_addon(folder)
             secret = "sk-test1234567890abcdefghij"
             req = FakeRequest(
-                host="chatgpt.com",
-                path="/backend-api/codex/responses?foo=1",
+                host="api.openai.com",
+                path="/v1/responses?foo=1",
                 content=json.dumps({"input": f"key={secret}"}).encode(),
                 headers={
                     "content-type": "application/json",
                     "x-headroom-base-url": "https://evil.example",
+                    "x-headroom-original-path": "/evil",
                 },
             )
-            flow = FakeFlow(flow_id="f-codex", request=req)
+            flow = FakeFlow(flow_id="f-openai", request=req)
             asyncio.run(addon.request(cast(HTTPFlow, flow)))
             self.assertIsNone(flow.response)
             self.assertEqual((req.scheme, req.host, req.port), ("http", "127.0.0.1", 8782))
             self.assertEqual(req.host_header, "127.0.0.1:8782")
-            self.assertEqual(req.headers["x-headroom-base-url"], "https://chatgpt.com")
-            self.assertEqual(req.headers["x-headroom-original-path"], "/backend-api/codex/responses")
+            self.assertNotIn("x-headroom-base-url", req.headers)
+            self.assertNotIn("x-headroom-original-path", req.headers)
             assert req.content is not None
             sanitized = json.loads(req.content)
             self.assertNotIn(secret, sanitized["input"])
@@ -1107,10 +1126,10 @@ class DlpHookTests(unittest.TestCase):
             )
             addon.response(flow)
             self.assertEqual(json.loads(flow.response.content), {"output": secret})
-            self.assertNotIn("f-codex", addon.mappings)
+            self.assertNotIn("f-openai", addon.mappings)
             recent = addon.stats.data["recent"]
             self.assertEqual(len(recent), 1)
-            self.assertEqual(recent[0]["endpoint"], "chatgpt.com/backend-api/codex/responses")
+            self.assertEqual(recent[0]["endpoint"], "api.openai.com/v1/responses")
             self.assertEqual(recent[0]["tokens"], [placeholder])
             self.assertNotIn("foo=1", json.dumps(recent))
             self.assertNotIn(secret, json.dumps(recent))

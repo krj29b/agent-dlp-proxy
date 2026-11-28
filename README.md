@@ -1,6 +1,6 @@
 # agent-dlp-proxy
 
-Local code-first DLP and token-compression proxy stack for CLI coding agents (Claude Code, Codex, and Antigravity `agy`). The mitmproxy addon applies a **code-first, deterministic DLP engine** to JSON payloads before forwarding them to Headroom for context optimization, and restores original values whenever the provider returns the corresponding placeholders.
+Local code-first DLP and token-compression proxy stack for CLI coding agents (`codex` and `claude` using documented API-key / commercial gateway endpoints). The mitmproxy addon applies a **code-first, deterministic DLP engine** to JSON payloads before forwarding them to Headroom for context optimization, and restores original values whenever the provider returns the corresponding placeholders.
 
 ```text
 CLI agent → mitmproxy (dlp/ code-first DLP) → Headroom → provider
@@ -11,8 +11,8 @@ CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
 | --- | --- | --- |
 | `8080` | mitmproxy | Entry point for CLI agents |
 | `8781` | Headroom for Anthropic | `api.anthropic.com` for Messages and token counting |
-| `8782` | Headroom for OpenAI | `api.openai.com` for Chat Completions and Responses. `chatgpt.com` for the Codex Responses backend |
-| `8783` | Headroom for Google | Gemini API and supported Cloud Code Assist routes |
+| `8782` | Headroom for OpenAI | `api.openai.com` for Chat Completions and Responses |
+| `8783` | Headroom for Google | `generativelanguage.googleapis.com` for Gemini API generation and token counting |
 
 ## Protection Layers
 
@@ -21,13 +21,13 @@ The scanner in `dlp/` uses Python 3.12+'s standard library for its default layer
 1. **Layer 1 — Code-aware secrets (`dlp/secrets.py`)**: PEM private keys, provider-prefixed API tokens (OpenAI, Anthropic, AWS, GitHub, GitLab, GCP, Slack, Stripe, HuggingFace, PyPI, npm, SendGrid, Age, Vault), header-validated JWTs, `Authorization` headers, URI credentials, JSON `SECRET_KEYS`, and context-gated assignment secrets (`password`, `hasło`, `api_key`, etc.) with filters for type hints, null/env/call expressions, and Git/SHA hashes.
 2. **Layer 2 — Validated structured PII (`dlp/pii.py`)**: IPv4/IPv6 (masking private + public IPs while allowing loopback `127.0.0.0/8`, `0.0.0.0`, `::1`, RFC 5737/3849 documentation ranges, version strings, and `::` code slices), emails, ISO 7064 mod-97 IBANs, Luhn-validated credit cards, checksum-validated Polish `PESEL` and `NIP`, formatted phone numbers, Polish legal suffixes (`Sp. z o.o.`, `Sp. k.`, `Sp. j.`), and local OS usernames in home-directory paths (`C:\Users\<user>`, `/home/<user>`, `/Users/<user>`).
 3. **Layer 3 — Local policy (`dlp/policy.py`, `dlp-policy.toml`)**: Optional gitignored TOML policy file (see `dlp-policy.example.toml`) for custom `deny_terms`, `internal_domains`, multi-word-safe `allow_terms`, and toggles for private IPs / local usernames.
-4. **Layer 4 — Optional prose-only NER (`dlp/prose.py`, OFF by default)**: Enable with `DLP_PROSE_NER=1` or `[prose_ner] enabled = true` in `dlp-policy.toml`. Calls `transformers` / ONNX models directly (no Presidio, `llm-guard`, or spaCy), strictly gated to non-code natural-language prose (skipping fenced/inline code, JSON/XML, diffs, stack traces, and line-numbered file reads) and restricted to `PERSON`, `ORGANIZATION`, and `LOCATION`.
+4. **Layer 4 — Prose-only NER (`dlp/prose.py`, excluded from first qualified release)**: Kept in source behind `DLP_PROSE_NER=1` / `[prose_ner]`, but the `prose` packaging extra and `./install.sh --with-prose` are excluded from the first qualified release due to unresolved upstream Transformers/Optimum ONNX dependency advisories (see [dependency audit](docs/DEPENDENCY_AUDIT.md)).
 
 Headroom disables telemetry and the Kompress model while keeping its other optimizations active.
 
 ## Protection boundary
 
-Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON requests. DLP scans eligible JSON string values before forwarding and restores matching placeholders in supported response fields for the corresponding request. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Detection depends on the enabled rules and can miss sensitive data or redact benign text.
+Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON API requests (`api.anthropic.com`, `api.openai.com`, and `generativelanguage.googleapis.com`). DLP scans eligible JSON string values before forwarding and restores matching placeholders in supported response fields for the corresponding request. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Consumer subscription OAuth routes (`chatgpt.com/backend-api/`) and Antigravity / Cloud Code Assist (`agy` / `v1internal`) are excluded from the built-in release; operators can attach custom gateways or external route packs explicitly via `paths.routes_files` (`DLP_ROUTES_FILES` / `--routes-files`). Detection depends on the enabled rules and can miss sensitive data or redact benign text.
 
 Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
 
@@ -49,7 +49,7 @@ agent-dlp stats --watch
 agent-dlp stop
 ```
 
-Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex`, `claude`, and `agy`. It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, invoke `agent_dlp.py` directly with the runtime Python as shown below.
+Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex` and `claude` by default (plus any agents registered in an external route pack). It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, invoke `agent_dlp.py` directly with the runtime Python as shown below.
 
 ### Operating modes
 
@@ -66,7 +66,7 @@ agent-dlp --mode dlp-only run codex
 agent-dlp --mode compression-only config show
 ```
 
-All three modes use the same mapped HTTPS JSON routes for the agents listed above. The local mock-provider suite verifies representative JSON routes for OpenAI, Codex, Anthropic, Gemini, and Cloud Code, plus OpenAI Responses SSE in each mode. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the platform and fixture limits.
+All three modes use the same mapped HTTPS JSON API routes for the agents listed above. The local mock-provider suite verifies representative JSON routes for OpenAI, Anthropic, and Gemini, plus OpenAI Responses SSE in each mode. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the platform and fixture limits.
 
 ### Command behavior and legacy wrappers
 
@@ -75,18 +75,18 @@ Management commands return `0` on success, `1` for a stack or local I/O failure,
 The installer also provides the legacy `safe-*` wrappers. The agent wrappers auto-start the stack, print session statistics to stderr on exit, and leave the stack running:
 
 ```bash
-safe-codex                # or safe-claude / safe-agy from any directory
+safe-codex                # or safe-claude from any directory
 safe-ai-stats             # session tokens, compression, saved $, DLP counts, and recent redacted tokens
 safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --watch 1)
 safe-ai-stop
 ```
 
-You can also run the project scripts directly (`codex.sh`, `claude.sh`, `agy.sh`, `stats.sh`, `stop-stack.sh`) or manage the stack explicitly with `start-stack.sh` and `safe-ai`:
+You can also run the project scripts directly (`codex.sh`, `claude.sh`, `stats.sh`, `stop-stack.sh`) or manage the stack explicitly with `start-stack.sh` and `safe-ai`:
 
 ```bash
 cd ~/agent-dlp-proxy
 ./start-stack.sh
-safe-ai codex             # or safe-ai claude or safe-ai agy
+safe-ai codex             # or safe-ai claude
 ./stats.sh
 ./stop-stack.sh
 ```
@@ -141,8 +141,8 @@ You can override the default prose NER models with any HuggingFace token-classif
 
 Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.
 
-1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start`.
-2. Environment variables `DLP_PROXY_PORT`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, and `DLP_MODE`.
+1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start` or `agent-dlp --routes-files PATH start`.
+2. Environment variables `DLP_PROXY_PORT`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
 3. The selected TOML file. `--config-file` takes precedence over `DLP_CONFIG_FILE`.
 4. Built-in defaults shown below. You can specify only the settings you want to change.
 
@@ -179,7 +179,7 @@ Run the one-shot installer from the repository root in Windows Git Bash, macOS, 
 ./install.sh
 ```
 
-Useful flags: `./install.sh --with-prose` (optional Layer 4 prose NER), `./install.sh --with-quality` (`.quality-venv` lint/test tools), `./install.sh --bin-dir DIR`, `./install.sh --recreate`, `./install.sh --no-start`.
+Useful flags: `./install.sh --with-quality` (`.quality-venv` lint/test tools), `./install.sh --bin-dir DIR`, `./install.sh --recreate`, `./install.sh --no-start`.
 
 For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also use the Python 3.11 Headroom environment.
 
@@ -199,9 +199,6 @@ fi
 # Default code-first stack (fast, zero ML dependencies; versions pinned in pyproject.toml):
 uv pip install --python "$dlp_python" -r pyproject.toml -c constraints/dlp.txt
 uv pip install --python "$headroom_python" --group headroom -c constraints/headroom.txt
-
-# Optional: only needed if you enable Layer 4 prose NER (DLP_PROSE_NER=1):
-# uv pip install --python "$dlp_python" -r pyproject.toml --extra prose -c constraints/prose.txt
 
 "$dlp_python" test_dlp.py
 bash ./install-wrappers.sh
@@ -259,7 +256,7 @@ Output includes the selected mode and DLP protection separately. Compression-onl
 - `python test_dlp.py --transport-only` runs only transport and hook tests.
 - `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.
 - Run `.venv/bin/python test_integration.py` (or `.venv/Scripts/python.exe test_integration.py` on Windows) with both runtime environments installed to test the local TLS proxy and Headroom using synthetic requests. The integration suite uses temporary state, loopback ports, and a mock provider.
-- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyrightconfig.json`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/DEPENDENCY_AUDIT.md) for CI profiles and open findings.
+- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyproject.toml`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/DEPENDENCY_AUDIT.md) for CI profiles and open findings.
 - Run `./stats.sh` (or `python stack.py stats`) to inspect saved tokens, compression ratio, DLP redaction counts, and recent redacted placeholder tokens from `logs/dlp-stats.json` (timestamps, endpoints, categories, and placeholder tokens only, never secret values).
 
 ## Scope of protection

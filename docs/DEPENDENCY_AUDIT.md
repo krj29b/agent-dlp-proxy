@@ -1,20 +1,19 @@
 # Runtime dependency audits
 
-CI installs and audits three profiles from PyPI on Linux. Each audit checks the installed direct and transitive Python packages, fails on findings or audit errors, and retains an inventory of the resolved package versions.
+CI installs and audits the supported runtime profiles from PyPI on Linux. Each audit checks the installed direct and transitive Python packages, fails on findings or audit errors, and retains an inventory of the resolved package versions.
 
-| Profile | Runtime | Constraint file |
-| --- | --- | --- |
-| Default DLP and mitmdump | `.venv`, Python 3.12 | `constraints/dlp.txt` |
-| DLP with prose NER | `.venv` with the `prose` extra, Python 3.12 | `constraints/prose.txt` |
-| Headroom proxy | `.headroom-venv`, Python 3.11 | `constraints/headroom.txt` |
+| Profile | Runtime | Constraint file | Status |
+| --- | --- | --- | --- |
+| Default DLP and mitmdump | `.venv`, Python 3.12 | `constraints/dlp.txt` | Supported (audit blocked on Tornado `6.5.10`) |
+| Headroom proxy | `.headroom-venv`, Python 3.11 | `constraints/headroom.txt` | Supported (`0` findings) |
+| DLP with prose NER (`prose` extra) | — | — | **Excluded** from the first qualified release |
 
-Run `quality_gate.py --audit` with the quality environment's Python to audit the two installed runtime environments on the current machine. An installed prose extra is included in the local `.venv` audit. Windows and macOS can resolve platform-specific packages that the Linux jobs do not install. OS packages, model weights, code vendored into wheels, and vulnerabilities absent from the PyPI advisory service are outside this check.
+Run `quality_gate.py --audit` with the quality environment's Python to audit the two installed runtime environments on the current machine. Windows and macOS can resolve platform-specific packages that the Linux jobs do not install. OS packages, model weights, code vendored into wheels, and vulnerabilities absent from the PyPI advisory service are outside this check.
 
 The installer and CI use the same version constraints. Regenerate the constraints after changing runtime dependencies, then review the diff and run integration and audit checks. Constraints pin versions with platform markers. Package availability and wheel hashes depend on the index, and package builds may differ across platforms.
 
 ```bash
 uv pip compile --universal --python-version 3.12 pyproject.toml --no-annotate --no-header -o constraints/dlp.txt
-uv pip compile --universal --python-version 3.12 --extra prose pyproject.toml --no-annotate --no-header -o constraints/prose.txt
 uv pip compile --universal --python-version 3.11 --group headroom --no-annotate --no-header -o constraints/headroom.txt
 ```
 
@@ -26,6 +25,5 @@ Any accepted high or critical finding requires explicit maintainer approval and 
 
 ## Open findings
 
-The default DLP and prose profiles resolve Tornado 6.5.10 through mitmproxy 12.3.1. The DLP audit reported CVE-2026-116577, CVE-2026-115927, CVE-2026-116578, and CVE-2026-126347. The newest fix recommended by the audit is Tornado 6.6.1. The launcher runs `mitmdump`. The previous advisory job skipped these findings based on `mitmweb` exposure. Keep release blocked until a compatible fixed dependency passes the audit or a maintainer approves a time-limited exception. [mitmproxy release metadata](https://pypi.org/project/mitmproxy/12.3.1/)
-
-The audit of the pinned prose requirements also flagged Transformers 4.57.6 under PYSEC-2025-217, PYSEC-2026-2288, PYSEC-2026-2289, PYSEC-2026-2290, PYSEC-2026-3929, and PYSEC-2026-4174. The audit returned nine records across these six IDs. The currently published Optimum ONNX dependency range rules out Transformers 5.10 or later. Resolve the ONNX compatibility constraint and rerun the installed prose audit before accepting this profile for release. [Optimum ONNX release](https://pypi.org/project/optimum-onnx/0.1.0/), [Transformers advisory](https://osv.dev/vulnerability/PYSEC-2026-4174)
+- **`dlp` profile (release blocker):** Resolves Tornado 6.5.10 through mitmproxy 12.3.1. The DLP audit reported CVE-2026-116577, CVE-2026-115927, CVE-2026-116578, and CVE-2026-126347. The newest fix recommended by the audit is Tornado 6.6.1. The launcher runs `mitmdump`. Keep release blocked until a compatible fixed dependency passes the audit or a maintainer approves a time-limited exception. [mitmproxy release metadata](https://pypi.org/project/mitmproxy/12.3.1/)
+- **`prose` profile (excluded from first qualified release):** The previously pinned `prose` extra resolved Transformers 4.57.6 (due to `optimum-onnx==0.1.0` requiring `transformers<4.58`), which triggered nine audit records across six IDs (PYSEC-2025-217, PYSEC-2026-2288, PYSEC-2026-2289, PYSEC-2026-2290, PYSEC-2026-3929, and PYSEC-2026-4174). Per `STAB-04`, the `prose` extra, `constraints/prose.txt`, `./install.sh --with-prose`, and the CI `prose` audit job are removed/disabled for the initial qualified release. [Optimum ONNX release](https://pypi.org/project/optimum-onnx/0.1.0/), [Transformers advisory](https://osv.dev/vulnerability/PYSEC-2026-4174)

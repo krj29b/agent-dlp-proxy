@@ -304,8 +304,7 @@ def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]
     return [
         ("anthropic", config.anthropic_port, common + ["--anthropic-api-url", "https://api.anthropic.com"]),
         ("openai", config.openai_port, common + ["--openai-api-url", "https://api.openai.com"]),
-        ("google", config.google_port, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com",
-                                   "--cloudcode-api-url", "https://cloudcode-pa.googleapis.com"]),
+        ("google", config.google_port, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com"]),
     ]
 
 

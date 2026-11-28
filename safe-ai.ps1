@@ -1,6 +1,9 @@
 ﻿$python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $stackPy = Join-Path $PSScriptRoot 'stack.py'
-if (-not $args.Count) { throw 'Usage: .\safe-ai.ps1 <codex|claude|agy> [args...]' }
+if (-not $args.Count) { throw 'Usage: .\safe-ai.ps1 <codex|claude> [args...]' }
+if ($args[0] -notin @('codex', 'claude')) {
+    throw "Unsupported agent: $($args[0]) (expected: codex, claude)"
+}
 $launchJson = & $python $stackPy agent-env --agent-env json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $launch = $launchJson | ConvertFrom-Json

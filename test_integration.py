@@ -55,26 +55,11 @@ def restrict_network(event: str, args: tuple[Any, ...]) -> None:
 
 HEADROOM_ENTRY = "from typing import Any\nimport sys\n" + getsource(restrict_network) + """
 sys.addaudithook(restrict_network)
-import os
-import socket
 import httpx
 from headroom.cli.main import main
 
-# The fixture owns the exact Codex origin in this isolated process.
-getaddrinfo = socket.getaddrinfo
-def resolve_fixture(host, *args, **kwargs):
-    if host in ('chatgpt.com', b'chatgpt.com'):
-        host = '127.0.0.1'
-    return getaddrinfo(host, *args, **kwargs)
-
-socket.getaddrinfo = resolve_fixture
 send = httpx.AsyncClient.send
 async def send_to_fixture(client, request, **kwargs):
-    # Codex selects its own upstream origin through the addon's routing hint.
-    if request.url.host == 'chatgpt.com':
-        port = int(os.environ['DLP_TEST_PROVIDER_PORT'])
-        request.url = request.url.copy_with(scheme='http', host='127.0.0.1', port=port)
-        request.headers['host'] = f'127.0.0.1:{port}'
     try:
         return await send(client, request, **kwargs)
     except httpx.ReadTimeout:
@@ -155,10 +140,8 @@ def provider_cases(text: str) -> tuple[ProviderCase, ...]:
     return (
         ProviderCase("api.openai.com", "/v1/responses", {"model": "gpt-4o", "input": text}),
         ProviderCase("api.openai.com", "/v1/chat/completions", {"model": "gpt-4o", "messages": messages}),
-        ProviderCase("chatgpt.com", "/backend-api/codex/responses", {"model": "gpt-5.2-codex", "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}], "store": False}),
         ProviderCase("api.anthropic.com", "/v1/messages", {"model": "claude-sonnet-4-5", "max_tokens": 32, "messages": messages}),
         ProviderCase("generativelanguage.googleapis.com", "/v1beta/models/gemini-2.5-flash:generateContent", {"contents": contents}),
-        ProviderCase("cloudcode-pa.googleapis.com", "/v1internal:generateContent", {"model": "gemini-2.5-flash", "project": "fixture", "request": {"contents": contents}}),
     )
 
 
@@ -193,8 +176,7 @@ def fixture_response(path: str, text: str) -> dict[str, Any]:
     if path.endswith("/chat/completions"):
         return {"id": "chatcmpl_fixture", "choices": [{"message": {"role": "assistant", "content": text}}]}
     if path.endswith(":generateContent"):
-        response = {"candidates": [{"content": {"parts": [{"text": text}], "role": "model"}}]}
-        return {"response": response} if "v1internal" in path else response
+        return {"candidates": [{"content": {"parts": [{"text": text}], "role": "model"}}]}
     return {"id": "resp_fixture", "object": "response", "status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}]}
 
 
@@ -305,7 +287,7 @@ def child_environment(
         PYTHONPATH=str(SOURCE.parent), DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
         DLP_TEST_PROVIDER_PORT=str(provider_port), DLP_POLICY_FILE=str(policy),
         HEADROOM_WORKSPACE_DIR=str(folder / "headroom"), HEADROOM_CONFIG_DIR=str(folder / "headroom-config"),
-        HF_HOME=str(folder / "models"), HEADROOM_ALLOWED_BASE_URLS="https://chatgpt.com",
+        HF_HOME=str(folder / "models"),
     )
     if upstream_timeout_seconds is not None:
         env["HEADROOM_REQUEST_TIMEOUT"] = str(upstream_timeout_seconds)

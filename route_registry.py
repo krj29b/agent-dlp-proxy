@@ -299,27 +299,15 @@ def load_route_pack(path: Path) -> tuple[tuple[RouteSpec, ...], tuple[AgentSpec,
 
 _ANTHROPIC_PATH = r"/v1/messages(?:/count_tokens)?"
 _OPENAI_PATH = r"/v1/(?:chat/completions|responses(?:/compact)?)"
-_CODEX_PATH = r"/backend-api/(?:codex/)?responses(?:/compact)?"
 _GEMINI_PATH = r"/v1(?:beta)?/models/[A-Za-z0-9_.-]+:(?:streamGenerateContent|generateContent|countTokens)"
-_CLOUDCODE_PATH = r"/v1internal:(?:streamGenerateContent|generateContent|countTokens)"
 
 DEFAULT_ROUTES = RouteRegistry(
     routes=(
         RouteSpec("api.anthropic.com", _ANTHROPIC_PATH, "anthropic"),
         RouteSpec("api.openai.com", _OPENAI_PATH, "openai"),
-        RouteSpec(
-            "chatgpt.com",
-            _CODEX_PATH,
-            "openai",
-            forward_base_url="https://chatgpt.com",
-            forward_original_path=True,
-        ),
         RouteSpec("generativelanguage.googleapis.com", _GEMINI_PATH, "google", label_mode="gemini_model"),
-        RouteSpec("cloudcode-pa.googleapis.com", _CLOUDCODE_PATH, "google"),
-        RouteSpec("daily-cloudcode-pa.googleapis.com", _CLOUDCODE_PATH, "google"),
-        RouteSpec("autopush-cloudcode-pa.googleapis.com", _CLOUDCODE_PATH, "google"),
     ),
-    agents=(AgentSpec("codex"), AgentSpec("claude"), AgentSpec("agy")),
+    agents=(AgentSpec("codex"), AgentSpec("claude")),
 )
 
 
