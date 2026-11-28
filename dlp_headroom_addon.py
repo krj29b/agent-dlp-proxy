@@ -7,15 +7,14 @@ from pathlib import Path
 import re
 import sys
 from threading import Lock
-from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dlp.engine import Scanner, walk  # noqa: E402
-from dlp.types import TOKEN  # noqa: E402
+from dlp.engine import Scanner  # noqa: E402
+from dlp.sse import MAX_BODY, SSE, dump, restore_json  # noqa: E402
 
 
 LOG = logging.getLogger("ai-dlp")
@@ -36,7 +35,6 @@ ENDPOINTS = {
     "generativelanguage.googleapis.com": (GEMINI_PATH, 8783),
     **{host: (CLOUDCODE_PATH, 8783) for host in GOOGLE_CLOUDCODE},
 }
-MAX_BODY = 8 * 1024 * 1024
 STATS_FILE = ROOT / "logs" / "dlp-stats.json"
 
 
@@ -105,92 +103,6 @@ def route(host, path):
     if endpoint and endpoint[0].fullmatch(path.split("?", 1)[0]):
         return endpoint[1]
     return None
-
-
-def restore(text, mapping):
-    return TOKEN.sub(lambda match: mapping.get(match[0], match[0]), text)
-
-
-def restore_json(payload: Any, mapping: dict[str, str]) -> Any:
-    if not mapping:
-        return payload
-
-    def transform(text, key):
-        if TOKEN.search(text) is None:
-            return text
-        if key in {"arguments", "input"} and text.lstrip().startswith(("{", "[")):
-            try:
-                decoded = json.loads(text)
-            except ValueError:
-                return restore(text, mapping)
-            restored = restore_json(decoded, mapping)
-            return text if restored == decoded else dump(restored).decode()
-        return restore(text, mapping)
-
-    return walk(payload, transform)
-
-
-def dump(payload):
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-
-
-class SSE:
-    """Keep incomplete events at the chunk edge until their JSON can be decoded."""
-
-    delimiter = re.compile(rb"(?:\r\n|\n)(?:\r\n|\n)")
-
-    def __init__(self, mapping):
-        self.mapping = mapping
-        self.buffer = bytearray()
-        self.search_from = 0
-        self.failed = False
-
-    def __call__(self, chunk):
-        if self.failed:
-            return b""
-        self.buffer.extend(chunk)
-        events = []
-        start = 0
-        while match := self.delimiter.search(self.buffer, self.search_from):
-            if match.start() - start > MAX_BODY:
-                return self.abort()
-            events.append(self.event(bytes(self.buffer[start:match.start()])))
-            events.append(match[0])
-            start = self.search_from = match.end()
-        del self.buffer[:start]
-        self.search_from = max(0, len(self.buffer) - 3)
-        if len(self.buffer) > MAX_BODY:
-            return self.abort()
-        if not chunk:
-            events.append(bytes(self.buffer))
-            self.buffer.clear()
-            self.mapping.clear()
-        return b"".join(events)
-
-    def abort(self):
-        self.failed = True
-        self.buffer.clear()
-        self.mapping.clear()
-        LOG.warning("DLP stopped processing an oversized SSE event")
-        return b""
-
-    def event(self, event):
-        lines = re.split(rb"(\r?\n)", event)
-        data = [(i, line[5:].removeprefix(b" ")) for i, line in enumerate(lines)
-                if i % 2 == 0 and line.startswith(b"data:")]
-        if not data:
-            return event
-        raw = b"\n".join(value for _, value in data)
-        if b"REDACTED" not in raw and b"\\u" not in raw:
-            return event
-        try:
-            transformed = dump(restore_json(json.loads(raw), self.mapping))
-        except (ValueError, RecursionError):
-            return event
-        lines[data[0][0]] = b"data: " + transformed
-        for index, _ in reversed(data[1:]):
-            del lines[index - 1:index + 1]
-        return b"".join(lines)
 
 
 def content_type(message):

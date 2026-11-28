@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+from collections.abc import Sequence
 import json
 from pathlib import Path
 import tempfile
@@ -9,6 +10,7 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
+from dlp.engine import walk
 from dlp.policy import Policy, ProseNerConfig, load_policy
 from dlp.prose import extract_prose_segments
 from dlp_headroom_addon import (
@@ -20,7 +22,6 @@ from dlp_headroom_addon import (
     count_redactions,
     restore_json,
     route,
-    walk,
 )
 import stack
 from stack import format_dlp_stats, format_headroom_stats
@@ -395,6 +396,221 @@ class CodeFirstScannerTests(unittest.TestCase):
         self.assertEqual(extract_prose_segments("diff --git a/x.py b/x.py\n@@ -1 +1 @@\n-old\n+new"), [])
 
 
+class CrossEventSseTests(unittest.TestCase):
+    @staticmethod
+    def _parse_sse_events(wire: bytes) -> list[Any]:
+        events: list[Any] = []
+        for block in wire.split(b"\n\n"):
+            if not block.strip():
+                continue
+            data_lines = [line[5:].lstrip(b" ") for line in block.splitlines() if line.startswith(b"data:")]
+            if not data_lines:
+                continue
+            raw = b"\n".join(data_lines)
+            events.append("[DONE]" if raw.strip() == b"[DONE]" else json.loads(raw))
+        return events
+
+    @staticmethod
+    def _encode_sse(payloads: Sequence[tuple[str | None, Any]]) -> bytes:
+        parts: list[bytes] = []
+        for event_name, payload in payloads:
+            head = f"event: {event_name}\n".encode() if event_name else b""
+            body = b"[DONE]" if payload == "[DONE]" else json.dumps(payload, ensure_ascii=False).encode()
+            parts.append(head + b"data: " + body + b"\n\n")
+        return b"".join(parts)
+
+    @staticmethod
+    def _join_chat_tool_args(events: list[Any], tool_index: int) -> str:
+        out: list[str] = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            for tc in ev["choices"][0]["delta"].get("tool_calls", []):
+                if tc["index"] == tool_index:
+                    out.append(tc["function"]["arguments"])
+        return "".join(out)
+
+    def test_anthropic_text_thinking_and_escaped_input_json_deltas(self):
+        tok_user = "[REDACTED_USERNAME_11100000]"
+        tok_sec = "[REDACTED_SECRET_11100001]"
+        secret_val = 'Tajne"Haslo\\123\nline2'
+        mapping = {tok_user: "alice_dev", tok_sec: secret_val}
+
+        text_full = rf"Path C:\Users\{tok_user}\app.py ready"
+        json_full = f'{{"secret":"{tok_sec}","ok":true}}'
+        for step in (1, 2, 5):
+            with self.subTest(step=step):
+                payloads: list[tuple[str | None, Any]] = []
+                for idx in range(0, len(text_full), step):
+                    payloads.append(("content_block_delta", {
+                        "type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": text_full[idx:idx + step]},
+                    }))
+                payloads.append(("content_block_stop", {"type": "content_block_stop", "index": 0}))
+                for idx in range(0, len(json_full), step):
+                    payloads.append(("content_block_delta", {
+                        "type": "content_block_delta", "index": 1,
+                        "delta": {"type": "input_json_delta", "partial_json": json_full[idx:idx + step]},
+                    }))
+                payloads.append(("content_block_stop", {"type": "content_block_stop", "index": 1}))
+                wire = self._encode_sse(payloads)
+                stream = SSE(mapping.copy())
+                out = stream(wire) + stream(b"")
+                events = self._parse_sse_events(out)
+                rebuilt_text = "".join(
+                    ev["delta"]["text"] for ev in events
+                    if isinstance(ev, dict) and ev.get("delta", {}).get("type") == "text_delta"
+                )
+                rebuilt_json = "".join(
+                    ev["delta"]["partial_json"] for ev in events
+                    if isinstance(ev, dict) and ev.get("delta", {}).get("type") == "input_json_delta"
+                )
+                self.assertEqual(rebuilt_text, r"Path C:\Users\alice_dev\app.py ready")
+                self.assertEqual(json.loads(rebuilt_json), {"secret": secret_val, "ok": True})
+
+    def test_openai_chat_interleaved_tool_calls_and_finish_flush(self):
+        tok_a = "[REDACTED_SECRET_22200000]"
+        tok_b = "[REDACTED_IP_ADDRESS_22200001]"
+        mapping = {tok_a: 'val"A\\1', tok_b: "192.168.1.55"}
+        arg_a = f'{{"k":"{tok_a}"}}'
+        arg_b = f'{{"ip":"{tok_b}"}}'
+        payloads: list[tuple[str | None, Any]] = [
+            (None, {"id": "c1", "choices": [{"index": 0, "delta": {"content": "Hi [RED"}, "finish_reason": None}]}),
+            (None, {"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": arg_a[:12]}}]}, "finish_reason": None}]}),
+            (None, {"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "function": {"arguments": arg_b[:14]}}]}, "finish_reason": None}]}),
+            (None, {"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": arg_a[12:]}}]}, "finish_reason": None}]}),
+            (None, {"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 1, "function": {"arguments": arg_b[14:]}}]}, "finish_reason": None}]}),
+            (None, {"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+            (None, "[DONE]"),
+        ]
+        stream = SSE(mapping.copy())
+        events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
+        content_out = "".join(
+            ev["choices"][0]["delta"].get("content", "") for ev in events if isinstance(ev, dict)
+        )
+        tool_0 = self._join_chat_tool_args(events, 0)
+        tool_1 = self._join_chat_tool_args(events, 1)
+        self.assertEqual(content_out, "Hi [RED")
+        self.assertEqual(json.loads(tool_0), {"k": 'val"A\\1'})
+        self.assertEqual(json.loads(tool_1), {"ip": "192.168.1.55"})
+
+    def test_anthropic_thinking_delta_done_flush_and_edge_cases(self):
+        tok = "[REDACTED_SECRET_77700000]"
+        mapping = {tok: "secret-thought"}
+        payloads: list[tuple[str | None, Any]] = [
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Check [RED"}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "ACTED_SECRET_77700000] tail [RED"}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        stream = SSE(mapping.copy())
+        events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
+        thought = "".join(ev["delta"]["thinking"] for ev in events if ev.get("delta", {}).get("type") == "thinking_delta")
+        self.assertEqual(thought, "Check secret-thought tail [RED")
+
+        # [DONE] flushes unflushed OpenAI delta buffer; empty mapping & invalid JSON pass through.
+        done_wire = self._encode_sse([
+            (None, {"id": "c2", "choices": [{"index": 0, "delta": {"content": "Hi [RED"}, "finish_reason": None}]}),
+            (None, "[DONE]"),
+        ])
+        done_stream = SSE(mapping.copy())
+        done_events = self._parse_sse_events(done_stream(done_wire) + done_stream(b""))
+        self.assertEqual("".join(ev["choices"][0]["delta"].get("content", "") for ev in done_events if isinstance(ev, dict)), "Hi [RED")
+        self.assertEqual(SSE({})(done_wire), done_wire)
+        bad_json = b"data: {not-json}\n\n"
+        self.assertEqual(SSE(mapping.copy())(bad_json), bad_json)
+        oversized = SSE(mapping.copy())
+        self.assertEqual(oversized(b"x" * (MAX_BODY + 1)), b"")
+        self.assertTrue(oversized.failed)
+        self.assertEqual(oversized(b"more"), b"")
+
+    def test_openai_responses_text_args_and_done_snapshot(self):
+        tok = "[REDACTED_SECRET_33300000]"
+        secret = 'pw="abc\\def"'
+        mapping = {tok: secret}
+        full_text = f"Use {tok} now"
+        full_args = f'{{"pw":"{tok}"}}'
+        payloads: list[tuple[str | None, Any]] = [
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": full_text[:10]}),
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": full_text[10:20]}),
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": full_text[20:]}),
+            ("response.output_text.done", {"type": "response.output_text.done", "item_id": "m1", "output_index": 0, "content_index": 0, "text": full_text}),
+            ("response.function_call_arguments.delta", {"type": "response.function_call_arguments.delta", "item_id": "f1", "output_index": 1, "delta": full_args[:14]}),
+            ("response.function_call_arguments.delta", {"type": "response.function_call_arguments.delta", "item_id": "f1", "output_index": 1, "delta": full_args[14:]}),
+            ("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": "f1", "output_index": 1, "arguments": full_args}),
+        ]
+        stream = SSE(mapping.copy())
+        events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
+        delta_text = "".join(ev["delta"] for ev in events if ev.get("type") == "response.output_text.delta")
+        done_text = [ev["text"] for ev in events if ev.get("type") == "response.output_text.done"][0]
+        delta_args = "".join(ev["delta"] for ev in events if ev.get("type") == "response.function_call_arguments.delta")
+        done_args = [ev["arguments"] for ev in events if ev.get("type") == "response.function_call_arguments.done"][0]
+        self.assertEqual(delta_text, f"Use {secret} now")
+        self.assertEqual(done_text, f"Use {secret} now")
+        self.assertEqual(json.loads(delta_args), {"pw": secret})
+        self.assertEqual(json.loads(done_args), {"pw": secret})
+
+    def test_gemini_and_cloudcode_envelope_with_finish_reason(self):
+        tok = "[REDACTED_EMAIL_ADDRESS_44400000]"
+        mapping = {tok: "dev@acme.pl"}
+        msg = f"Mail {tok} or [RED"
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                chunks_txt = [msg[:10], msg[10:25], msg[25:]]
+                payloads: list[tuple[str | None, Any]] = []
+                for idx, piece in enumerate(chunks_txt):
+                    cand: dict[str, Any] = {"index": 0, "content": {"role": "model", "parts": [{"text": piece}]}}
+                    if idx == len(chunks_txt) - 1:
+                        cand["finishReason"] = "STOP"
+                    body: dict[str, Any] = {"candidates": [cand]}
+                    payloads.append((None, {"response": body} if wrapped else body))
+                stream = SSE(mapping.copy())
+                events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
+                parts = [
+                    (ev["response"] if wrapped else ev)["candidates"][0]["content"]["parts"][0]["text"]
+                    for ev in events
+                ]
+                self.assertEqual("".join(parts), "Mail dev@acme.pl or [RED")
+
+    def test_false_alarm_literal_and_combined_tcp_chunk_fuzz(self):
+        tok_lit = "[REDACTED_LITERAL_55500000]"
+        tok_sec = "[REDACTED_SECRET_55500001]"
+        mapping = {tok_lit: "[REDACTED_FAKE_1]", tok_sec: "arr[0]"}
+        full = f"Literal {tok_lit} then [RED] and {tok_sec} end [RED"
+        payloads: list[tuple[str | None, Any]] = [
+            ("content_block_delta", {
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": full[idx:idx + 4]},
+            })
+            for idx in range(0, len(full), 4)
+        ]
+        wire = self._encode_sse(payloads)
+        for tcp_step in (1, 3, 17, len(wire)):
+            with self.subTest(tcp_step=tcp_step):
+                stream = SSE(mapping.copy())
+                out = b"".join(stream(wire[i:i + tcp_step]) for i in range(0, len(wire), tcp_step)) + stream(b"")
+                events = self._parse_sse_events(out)
+                rebuilt = "".join(ev["delta"]["text"] for ev in events)
+                self.assertEqual(rebuilt, "Literal [REDACTED_FAKE_1] then [RED] and arr[0] end [RED")
+                self.assertFalse(stream.pending)
+                self.assertFalse(stream.mapping)
+
+    def test_adversarial_brackets_keep_pending_bounded_and_fast(self):
+        tok = "[REDACTED_SECRET_66600000]"
+        mapping = {tok: "real-secret"}
+        payloads = [
+            (None, {"type": "response.output_text.delta", "item_id": "x", "output_index": 0, "content_index": 0, "delta": "[" * 10})
+            for _ in range(500)
+        ]
+        wire = self._encode_sse(payloads)
+        stream = SSE(mapping.copy())
+        start = time.perf_counter()
+        out = stream(wire) + stream(b"")
+        elapsed = time.perf_counter() - start
+        events = self._parse_sse_events(out)
+        self.assertEqual("".join(ev["delta"] for ev in events), "[" * 5000)
+        self.assertLess(elapsed, 0.5)
+
+
 class ProseNerTests(unittest.TestCase):
     def test_prose_ner_masks_names_in_prose_but_skips_code(self):
         policy = Policy(prose_ner=ProseNerConfig(enabled=True, threshold=0.80))
@@ -424,6 +640,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     loader = unittest.defaultTestLoader
     tests = loader.loadTestsFromTestCase(TransportTests)
+    tests.addTests(loader.loadTestsFromTestCase(CrossEventSseTests))
     tests.addTests(loader.loadTestsFromTestCase(DlpHookTests))
     if not args.transport_only:
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))

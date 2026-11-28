@@ -126,7 +126,7 @@ sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keyc
 ## Scope of protection
 
 - The filter covers HTTPS POST requests with JSON payloads only for the hosts and paths listed in [dlp_headroom_addon.py](dlp_headroom_addon.py). Unrecognized routes may pass through unfiltered. WebSocket traffic, traffic outside the proxy, and technical keys skipped during scanning fall outside the scope of protection.
-- The SSE buffer reconstructs a placeholder split across network chunks within the same event. A placeholder can remain masked if the model splits it across separate SSE events.
+- The SSE processor in `dlp/sse.py` reassembles chunked TCP frames **and** buffers partial `[REDACTED_...]` prefixes across consecutive SSE delta events for Anthropic (`text_delta`, `input_json_delta`, `thinking_delta`), OpenAI Chat Completions (`content`, `tool_calls`), OpenAI/Codex Responses (`output_text.delta`, `function_call_arguments.delta`), and Gemini / Cloud Code Assist (`candidates[].content.parts[].text`), including JSON-string escaping for streamed tool arguments.
 - Default mode relies on deterministic secret patterns, validated structured PII, and local policy rules. Share only the data the agent may need for the task.
 
 ## License
