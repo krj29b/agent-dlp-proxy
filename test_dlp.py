@@ -113,7 +113,7 @@ class AgentCliTests(unittest.TestCase):
 
     def test_run_preserves_arguments_environment_and_child_status(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             bundle = root / "ca-bundle.pem"
             bundle.touch()
             receipt = root / "agent.json"
