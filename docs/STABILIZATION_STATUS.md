@@ -52,5 +52,5 @@
 | `STAB-04` Dependency audit blockers | `Verified` | `prose` excluded (`84698dc`), `headroom` green (`0` findings, job `141122481374`), `dlp` green with time-bounded `LEDGER-03` exception (`expires 2026-12-31`, job `141122481660`) on CI run `46191312363` (`e66c896`). |
 | `STAB-05` Qualify P0 security & correctness | `Verified` | Matrix in [p0-requirements.md](qualification/p0-requirements.md); `P0-01`–`P0-06` and `INV-01`–`INV-08` verified on `e66c896` (CI run `46191312363`). Final release qualification remains gated on `STAB-08`. |
 | `STAB-06` Provider compliance & auth scope | `Verified` | Landed in `84698dc` and verified on CI run `46191312363` (`e66c896`). Core narrowed to documented API-key routes and `codex`/`claude`. |
-| `STAB-07` Qualify P1 installation & lifecycle | `In progress` | Lifecycle and `RouteRegistry` tests pass; clean-install qualification pending. |
+| `STAB-07` Qualify P1 installation & lifecycle | `In progress` | [Local evidence and clean-install matrix](qualification/p1-qualification.md). Release qualification awaits the matrix on the immutable candidate. |
 | `STAB-08` Qualified release baseline | `Not started` | Final gate after `STAB-02`–`STAB-07`. |

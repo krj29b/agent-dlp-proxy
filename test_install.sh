@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run from a disposable, clean checkout. The only listeners are on loopback.
+mode="${1:-}"
+case "$mode" in
+    dlp-only|combined) protection=enabled_on_mapped_routes ;;
+    compression-only) protection=disabled ;;
+    *) printf 'Usage: bash test_install.sh {dlp-only|combined|compression-only}\n' >&2; exit 2 ;;
+esac
+if [[ -e .venv || -e .headroom-venv || -e agent-dlp.toml || -e logs || -e .build/p1-install ]]; then
+    printf 'Run the installation smoke test in a clean checkout.\n' >&2
+    exit 2
+fi
+
+fixture=.build/p1-install
+wrapper_dir="$PWD/$fixture/wrapper bin"
+mkdir -p "$wrapper_dir"
+printf 'preserve user data\n' > "$fixture/user-data.txt"
+cat > agent-dlp.toml <<EOF
+mode = "$mode"
+
+[proxy]
+port = 28080
+
+[headroom]
+anthropic_port = 28781
+openai_port = 28782
+google_port = 28783
+
+[paths]
+ca_dir = "$fixture/ca"
+state_dir = "$fixture/state"
+EOF
+cp agent-dlp.toml "$fixture/expected-config.toml"
+
+export UV_NO_CACHE=1 UV_NO_CONFIG=1
+UV_PYTHON_INSTALL_DIR="$PWD/$fixture/python"
+python=.venv/bin/python
+headroom_python=.headroom-venv/bin/python
+if command -v cygpath >/dev/null 2>&1; then
+    UV_PYTHON_INSTALL_DIR="$(cygpath -am "$UV_PYTHON_INSTALL_DIR")"
+    python=.venv/Scripts/python.exe
+    headroom_python=.headroom-venv/Scripts/python.exe
+fi
+export UV_PYTHON_INSTALL_DIR
+
+trap 'if [[ -x "$python" ]]; then "$python" agent_dlp.py stop; fi' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+expect_exit() {
+    local expected="$1" result=0
+    shift
+    "$@" || result=$?
+    if [[ "$result" != "$expected" ]]; then
+        printf 'Expected exit %s, got %s from %s\n' "$expected" "$result" "$*" >&2
+        return 1
+    fi
+}
+
+check_status() {
+    agent-dlp status --json | "$python" -c '
+import json, sys
+report = json.load(sys.stdin)
+actual = (report["state"], report["configured_mode"], report["protection"])
+expected = tuple(sys.argv[1:])
+if actual != expected:
+    raise SystemExit(f"Expected {expected!r}, got {actual!r}")
+print(json.dumps(report))
+' "$1" "$mode" "$2"
+}
+
+uname -sm
+uv --version
+expect_exit 3 bash ./agent-dlp.sh status
+bash install.sh --bin-dir "$wrapper_dir" --no-path-update
+export PATH="$wrapper_dir:$PATH"
+"$python" --version
+if [[ "$mode" != dlp-only ]]; then
+    "$headroom_python" --version
+fi
+agent-dlp --version
+check_status READY "$protection"
+agent-dlp config show --json
+agent-dlp doctor --protocol-probe --json
+expect_exit 2 agent-dlp --mode invalid-p1-fixture doctor --json
+agent-dlp start
+safe-ai-stats --recent 0
+bash install.sh --bin-dir "$wrapper_dir" --no-path-update --skip-tests
+check_status READY "$protection"
+agent-dlp restart
+check_status READY "$protection"
+safe-ai-stop
+agent-dlp stop
+if [[ "$mode" == compression-only ]]; then
+    check_status STOPPED disabled
+else
+    check_status STOPPED unverified
+fi
+test ! -e logs/processes.json
+
+if [[ "$mode" == dlp-only ]]; then
+    test ! -e .headroom-venv
+    expect_exit 3 agent-dlp --mode combined doctor --json
+    agent-dlp start
+    expect_exit 1 env DLP_MODE=invalid-p1-fixture bash install.sh --recreate --no-start --no-wrappers --skip-tests
+    check_status READY "$protection"
+    bash install.sh --recreate --no-start --no-wrappers --skip-tests
+    agent-dlp doctor --json
+    check_status STOPPED unverified
+fi
+cmp agent-dlp.toml "$fixture/expected-config.toml"
+test "$(cat "$fixture/user-data.txt")" = 'preserve user data'
+printf 'Installation and lifecycle smoke passed for %s.\n' "$mode"

@@ -10,6 +10,7 @@ install_wrappers=1
 start_stack=1
 recreate=0
 bin_dir=""
+update_path=1
 
 usage() {
     cat <<'EOF'
@@ -20,6 +21,7 @@ One-shot installer for agent-dlp-proxy (Windows Git Bash, macOS, Linux).
 Options:
   --with-quality   Also install .quality-venv development/lint tools
   --bin-dir DIR    Install PATH wrappers into DIR (default: ~/bin)
+  --no-path-update Install wrappers without modifying shell profiles or Windows User PATH
   --recreate       Recreate virtual environments from scratch
   --skip-tests     Skip running test_dlp.py after install
   --no-wrappers    Skip installing safe-* PATH wrappers
@@ -38,6 +40,7 @@ while [[ "$#" -gt 0 ]]; do
         --recreate) recreate=1 ;;
         --skip-tests) run_tests=0 ;;
         --no-wrappers) install_wrappers=0 ;;
+        --no-path-update) update_path=0 ;;
         --no-start) start_stack=0 ;;
         --bin-dir)
             if [[ "$#" -lt 2 ]]; then
@@ -124,8 +127,13 @@ ensure_venv() {
 ensure_uv
 printf '[1/6] Using %s\n' "$(uv --version)"
 
-if [[ "$recreate" -eq 1 ]] && dlp_existing="$(venv_python "$stack_dir/.venv" 2>/dev/null)"; then
-    "$dlp_existing" "$stack_dir/stack.py" stop >/dev/null 2>&1 || true
+# The process registry stays in the checkout even when service state is redirected.
+if [[ "$recreate" -eq 1 && -e "$stack_dir/logs/processes.json" ]]; then
+    if ! dlp_existing="$(venv_python "$stack_dir/.venv" 2>/dev/null)" ||
+        ! "$dlp_existing" "$stack_dir/stack.py" stop; then
+        printf '%s\n' 'Could not stop the installed stack. Resolve the failure before recreating its environments.' >&2
+        exit 1
+    fi
 fi
 
 printf '[2/6] Ensuring runtime virtual environments...\n'
@@ -133,7 +141,7 @@ ensure_venv "$stack_dir/.venv" 3.12 --seed
 dlp_python="$(venv_python "$stack_dir/.venv")"
 mode="$("$dlp_python" -c 'from runtime_config import load_runtime_config; print(load_runtime_config().mode)')"
 if [[ "$mode" != dlp-only ]]; then
-    ensure_venv "$stack_dir/.headroom-venv" 3.11
+    ensure_venv "$stack_dir/.headroom-venv" 3.11 --no-project
 fi
 if [[ "$with_quality" -eq 1 ]]; then
     ensure_venv "$stack_dir/.quality-venv" 3.12
@@ -160,11 +168,11 @@ fi
 
 if [[ "$install_wrappers" -eq 1 ]]; then
     printf '[5/6] Installing PATH wrappers...\n'
-    if [[ -n "$bin_dir" ]]; then
-        bash "$stack_dir/install-wrappers.sh" --bin-dir "$bin_dir"
-    else
-        bash "$stack_dir/install-wrappers.sh"
+    wrapper_args=(--bin-dir "${bin_dir:-${BIN_DIR:-$HOME/bin}}")
+    if [[ "$update_path" -eq 0 ]]; then
+        wrapper_args+=(--no-path-update)
     fi
+    bash "$stack_dir/install-wrappers.sh" "${wrapper_args[@]}"
 else
     printf '[5/6] Skipping PATH wrappers (--no-wrappers).\n'
 fi
@@ -176,10 +184,16 @@ else
     printf '[6/6] Skipping stack startup (--no-start).\n'
 fi
 
-cat <<'EOF'
+if [[ "$install_wrappers" -eq 0 ]]; then
+    printf '\nDone. Run %q %q --help to manage this checkout.\n' "$dlp_python" "$stack_dir/agent_dlp.py"
+elif [[ "$update_path" -eq 0 ]]; then
+    printf '\nDone. Add the wrapper directory to PATH for this session, or invoke the wrappers by path.\n'
+else
+    cat <<'EOF'
 
 Done! Open a new terminal (or run `source ~/.bashrc`), then use:
   agent-dlp run codex      # or claude
   agent-dlp stats --watch
   agent-dlp stop
 EOF
+fi

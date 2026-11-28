@@ -78,6 +78,26 @@ jobs:
           }
           Write-Output "PASS: *.ps1 clean"
 
+  clean-install:
+    name: Clean install (${{ matrix.os }}, ${{ matrix.mode }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        mode: [dlp-only, combined, compression-only]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: false
+      - name: Verify documented install and lifecycle
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          bash test_install.sh "${{ matrix.mode }}"
+
   full-stack-integration:
     name: Full-stack integration
     runs-on: ubuntu-latest

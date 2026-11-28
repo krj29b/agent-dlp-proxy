@@ -173,21 +173,25 @@ Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effecti
 
 ## Installation from scratch
 
-Run the one-shot installer from the repository root in Windows Git Bash, macOS, or Linux. It installs the Python environments required by the selected mode, runs `test_dlp.py`, adds `agent-dlp` and the `safe-*` wrappers to `PATH`, and starts the stack.
+Use a Bash shell on Linux or macOS, or Git Bash on Windows. Install `uv` and make it available on `PATH`. The installer needs network access to download managed Python and packages. Select available loopback ports before installing if the defaults are occupied. The installer creates the environments for the selected mode, runs `test_dlp.py`, installs the wrappers and starts the stack. See the [installation and lifecycle qualification record](docs/qualification/p1-qualification.md) for results by platform and mode.
 
 ```bash
-./install.sh
+./install.sh --bin-dir "$PWD/.build/bin" --no-path-update
+export PATH="$PWD/.build/bin:$PATH"
+agent-dlp status
 ```
 
-Useful flags: `./install.sh --with-quality` (`.quality-venv` lint/test tools), `./install.sh --bin-dir DIR`, `./install.sh --recreate`, `./install.sh --no-start`.
+This sets PATH for the current shell. Add the dedicated wrapper directory to PATH in later sessions to keep using the commands. Running `./install.sh` with no flags uses the default wrapper directory and updates shell startup files and Windows User PATH as applicable. Reserve the wrapper directory for this checkout because installation rewrites the wrapper filenames.
+
+Use `--no-start` to install before starting services, or `--no-wrappers` to manage the checkout using its runtime Python. `--with-quality` installs the development tools in `.quality-venv`.
 
 For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also use the Python 3.11 Headroom environment.
 
-If you prefer to install manually (requires `uv`, available ports `8080` and `8781–8783`, and network access):
+To install the default combined mode manually:
 
 ```bash
 uv venv --seed --python 3.12 --python-preference only-managed .venv
-uv venv --python 3.11 --python-preference only-managed .headroom-venv
+uv venv --no-project --python 3.11 --python-preference only-managed .headroom-venv
 
 dlp_python=.venv/bin/python
 headroom_python=.headroom-venv/bin/python
@@ -204,6 +208,14 @@ uv pip install --python "$headroom_python" --group headroom -c constraints/headr
 bash ./install-wrappers.sh
 bash ./start-stack.sh
 ```
+
+### Check readiness, recover, or remove the installation
+
+Run `agent-dlp doctor` to check prerequisites and policy. Run `agent-dlp status --json` to inspect listener conflicts, service health and protection. After fixing a startup problem, run `agent-dlp restart` and check status again. Keep the selected mode when repairing its dependencies.
+
+To rebuild an environment on the same revision, finish active sessions and run `./install.sh --recreate --no-start --no-wrappers`. If the checkout has a process registry, the installer stops the tracked services first and aborts if it cannot verify shutdown. Run `agent-dlp doctor`, then `agent-dlp start` and `agent-dlp status`. Keep a copy of your configuration, policy and custom route files before changing revisions. In-place upgrades and cross-version rollback are outside the verified installation scope.
+
+Removal is manual. Stop the stack with `agent-dlp stop` and check for `STOPPED`. Remove only the wrappers installed for this checkout, including the corresponding `.cmd` files on Windows. Remove PATH entries you added exclusively for those wrappers. With the stack stopped, you can remove the checkout's `.venv`, `.headroom-venv` and `.quality-venv` directories. Keep your configuration, policy, route files and any logs you want to retain. The default CA directory may be shared with other mitmproxy installations. Handle any trust-store entries you added for this project separately.
 
 ## CA certificate
 
