@@ -1,12 +1,15 @@
 """Local HTTP JSON and SSE DLP for explicitly mapped model endpoints."""
 
 import asyncio
+from collections.abc import Mapping
 import json
 import logging
 from pathlib import Path
 import re
 import sys
 from threading import Lock
+import time
+from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent
@@ -36,27 +39,38 @@ ENDPOINTS = {
     **{host: (CLOUDCODE_PATH, 8783) for host in GOOGLE_CLOUDCODE},
 }
 STATS_FILE = ROOT / "logs" / "dlp-stats.json"
+MAX_RECENT_EVENTS = 15
+MAX_EVENT_TOKENS = 8
 
 
-def count_redactions(mapping):
-    counts = {}
+def _placeholder_kind(placeholder: str) -> str:
+    return placeholder.removeprefix("[REDACTED_").rsplit("_", 1)[0]
+
+
+def count_redactions(mapping: Mapping[str, str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
     for placeholder in mapping:
-        kind = placeholder.removeprefix("[REDACTED_").rsplit("_", 1)[0]
+        kind = _placeholder_kind(placeholder)
         if kind != "LITERAL":
             counts[kind] = counts.get(kind, 0) + 1
     return counts
 
 
-class DLPStats:
-    """Persist only counts and categories for the active session, never values."""
+def recent_placeholders(mapping: Mapping[str, str], limit: int = MAX_EVENT_TOKENS) -> list[str]:
+    tokens = [placeholder for placeholder in mapping if _placeholder_kind(placeholder) != "LITERAL"]
+    return tokens[:limit]
 
-    def __init__(self, path=STATS_FILE):
+
+class DLPStats:
+    """Persist only counts, categories, and placeholder metadata for the active session, never values."""
+
+    def __init__(self, path: Path | str = STATS_FILE) -> None:
         self.path = Path(path)
         self.lock = Lock()
-        self.data = self._empty()
+        self.data: dict[str, Any] = self._empty()
 
     @staticmethod
-    def _empty():
+    def _empty() -> dict[str, Any]:
         return {
             "requests": 0,
             "requests_with_redactions": 0,
@@ -65,16 +79,18 @@ class DLPStats:
             "secrets_total": 0,
             "redactions_total": 0,
             "by_kind": {},
+            "recent": [],
         }
 
-    def reset(self):
+    def reset(self) -> None:
         with self.lock:
             self.data = self._empty()
             self._write()
 
-    def record_request(self, mapping):
+    def record_request(self, mapping: Mapping[str, str], *, endpoint: str = "") -> None:
         counts = count_redactions(mapping)
         total = sum(counts.values())
+        tokens = recent_placeholders(mapping) if total else []
         with self.lock:
             self.data["requests"] += 1
             if total:
@@ -84,6 +100,16 @@ class DLPStats:
                 by_kind = self.data["by_kind"]
                 for kind, count in counts.items():
                     by_kind[kind] = by_kind.get(kind, 0) + count
+                recent: list[dict[str, Any]] = self.data.setdefault("recent", [])
+                recent.append({
+                    "ts": time.strftime("%H:%M:%S"),
+                    "endpoint": endpoint,
+                    "total": total,
+                    "by_kind": dict(sorted(counts.items())),
+                    "tokens": tokens,
+                })
+                if len(recent) > MAX_RECENT_EVENTS:
+                    del recent[:-MAX_RECENT_EVENTS]
             self._write()
 
     def record_outcome(self, field):
@@ -147,7 +173,8 @@ class DLP:
             flow.response = http.Response.make(422, b"DLP could not sanitize the request")
             return
 
-        self.stats.record_request(mapping)
+        endpoint = f"{request.host.lower().rstrip('.')}{request.path.split('?', 1)[0]}"
+        self.stats.record_request(mapping, endpoint=endpoint)
         self.mappings[flow.id] = mapping
         request.headers.pop("x-headroom-base-url", None)
         request.headers.pop("x-headroom-original-path", None)

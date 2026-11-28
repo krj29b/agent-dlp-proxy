@@ -16,7 +16,7 @@ CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
 
 ## Protection Layers
 
-The scanner in `dlp/` uses Python 3.11's standard library for its default layers (instant startup, no ML dependencies required):
+The scanner in `dlp/` uses Python 3.12+'s standard library for its default layers (instant startup, no ML dependencies required):
 
 1. **Layer 1 — Code-aware secrets (`dlp/secrets.py`)**: PEM private keys, provider-prefixed API tokens (OpenAI, Anthropic, AWS, GitHub, GitLab, GCP, Slack, Stripe, HuggingFace, PyPI, npm, SendGrid, Age, Vault), header-validated JWTs, `Authorization` headers, URI credentials, JSON `SECRET_KEYS`, and context-gated assignment secrets (`password`, `hasło`, `api_key`, etc.) with filters for type hints, null/env/call expressions, and Git/SHA hashes.
 2. **Layer 2 — Validated structured PII (`dlp/pii.py`)**: IPv4/IPv6 (masking private + public IPs while allowing loopback `127.0.0.0/8`, `0.0.0.0`, `::1`, RFC 5737/3849 documentation ranges, version strings, and `::` code slices), emails, ISO 7064 mod-97 IBANs, Luhn-validated credit cards, checksum-validated Polish `PESEL` and `NIP`, formatted phone numbers, Polish legal suffixes (`Sp. z o.o.`, `Sp. k.`, `Sp. j.`), and local OS usernames in home-directory paths (`C:\Users\<user>`, `/home/<user>`, `/Users/<user>`).
@@ -37,7 +37,7 @@ This installs `safe-codex`, `safe-claude`, `safe-agy`, `safe-ai-stats`, and `saf
 
 ```bash
 safe-codex                # or safe-claude / safe-agy from any directory
-safe-ai-stats             # session tokens, compression, saved $, and DLP counts
+safe-ai-stats             # session tokens, compression, saved $, DLP counts, and recent redacted tokens
 safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --watch 1)
 safe-ai-stop
 ```
@@ -122,7 +122,7 @@ sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keyc
 - `python test_dlp.py --transport-only` runs only transport and hook tests.
 - `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.
 - Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyrightconfig.json`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally run `pip-audit` and optional `PSScriptAnalyzer`.
-- Run `./stats.sh` (or `python stack.py stats`) to inspect saved tokens, compression ratio, and DLP redaction counts from `logs/dlp-stats.json` (categories and counts only, never secret values).
+- Run `./stats.sh` (or `python stack.py stats`) to inspect saved tokens, compression ratio, DLP redaction counts, and recent redacted placeholder tokens from `logs/dlp-stats.json` (timestamps, endpoints, categories, and placeholder tokens only, never secret values).
 
 ## Scope of protection
 

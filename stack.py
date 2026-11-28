@@ -298,7 +298,36 @@ def format_headroom_stats(entries):
     return ["Headroom", *table]
 
 
-def format_dlp_stats(path=DLP_STATS):
+MAX_DISPLAY_TOKENS = 2
+
+
+def _format_event_tokens(tokens: list[str], total: int) -> str:
+    shown = tokens[:MAX_DISPLAY_TOKENS]
+    remaining = max(total - len(shown), 0)
+    text = ", ".join(shown) if shown else "-"
+    return f"{text} (+{remaining} more)" if remaining else text
+
+
+def format_recent_redactions(events: list[dict[str, Any]], *, limit: int = 8) -> list[str]:
+    if not events or limit <= 0:
+        return []
+    rows = []
+    for event in events[-limit:]:
+        by_kind = event.get("by_kind", {})
+        counts = ", ".join(f"{kind}={count}" for kind, count in sorted(by_kind.items())) or "-"
+        tokens = event.get("tokens", [])
+        total = int(event.get("total", len(tokens)))
+        rows.append((
+            str(event.get("ts", "-")),
+            str(event.get("endpoint") or "-"),
+            counts,
+            _format_event_tokens(tokens, total),
+        ))
+    table, _ = render_table(("Time", "Endpoint", "Categories", "Redacted Tokens"), rows)
+    return ["", "Recent Redactions", *table]
+
+
+def format_dlp_stats(path: Path = DLP_STATS, *, recent_limit: int = 8) -> list[str]:
     if not path.is_file():
         return ["DLP", "No stats file (logs/dlp-stats.json)"]
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -314,20 +343,23 @@ def format_dlp_stats(path=DLP_STATS):
     table, _ = render_table(headers, [row], align_right={0, 1, 2, 3, 4, 5})
     by_kind = data.get("by_kind", {})
     categories = ", ".join(f"{kind}={count}" for kind, count in sorted(by_kind.items())) or "none"
-    return ["DLP", *table, f"Categories: {categories}"]
+    recent = format_recent_redactions(data.get("recent", []), limit=recent_limit)
+    return ["DLP", *table, f"Categories: {categories}", *recent]
 
 
-def format_stats_snapshot() -> str:
+def format_stats_snapshot(*, recent_limit: int = 8) -> str:
     entries = [
         (name, port, headroom_live_stats(port) or headroom_log_stats(name))
         for name, port in HEADROOM_SERVICES
     ]
-    return "\n".join(format_headroom_stats(entries) + [""] + format_dlp_stats())
+    return "\n".join(format_headroom_stats(entries) + [""] + format_dlp_stats(recent_limit=recent_limit))
 
 
-def stats(watch: float | None = None):
+def stats(watch: float | None = None, *, recent: int = 8) -> None:
+    if recent < 0:
+        raise RuntimeError("--recent must be 0 or greater")
     if watch is None:
-        print(format_stats_snapshot())
+        print(format_stats_snapshot(recent_limit=recent))
         return
     if watch <= 0:
         raise RuntimeError("--watch interval must be greater than 0")
@@ -335,7 +367,7 @@ def stats(watch: float | None = None):
     try:
         while True:
             header = f"agent-dlp-proxy stats ({time.strftime('%H:%M:%S')}, every {watch:g}s — Ctrl+C to stop)"
-            print(f"{clear}{header}\n\n{format_stats_snapshot()}", flush=True)
+            print(f"{clear}{header}\n\n{format_stats_snapshot(recent_limit=recent)}", flush=True)
             time.sleep(watch)
     except KeyboardInterrupt:
         return
@@ -348,10 +380,14 @@ if __name__ == "__main__":
         "--watch", nargs="?", const=2.0, type=float, metavar="SECONDS",
         help="Refresh stats continuously (stats action only; default: 2s)",
     )
+    parser.add_argument(
+        "--recent", type=int, default=8, metavar="COUNT",
+        help="Number of recent redaction events to show (stats action only; default: 8, 0 to hide)",
+    )
     args = parser.parse_args()
     try:
         if args.action == "stats":
-            stats(watch=args.watch)
+            stats(watch=args.watch, recent=args.recent)
         else:
             with stack_lock():
                 {"start": start, "stop": stop, "ensure": ensure}[args.action]()

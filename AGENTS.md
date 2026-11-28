@@ -1,11 +1,46 @@
+# Agent onboarding
+
+## Project overview
+
+`agent-dlp-proxy` is a local code-first DLP and token-compression proxy stack for CLI coding agents (`codex`, `claude`, `agy`):
+
+- `dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`) plus optional Layer 4 prose NER (`prose.py`).
+- `dlp_headroom_addon.py` — mitmproxy addon routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders.
+- `stack.py` — cross-platform lifecycle manager (`start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google).
+- `run-agent.sh`, `run-agent.ps1`, `safe-ai.sh`, `safe-ai.ps1`, `install-wrappers.sh`, `*.sh` — agent launchers and PATH wrapper installers.
+- `test_dlp.py` — test suite (transport, mock mitmproxy hooks, canary round-trips, clean-code false positives, policy, ReDoS latency).
+- `quality_gate.py` — pre-commit quality gate runner.
+
+Environments:
+- `.venv` (Python 3.12+): runtime environment (`mitmproxy`, `psutil`, `certifi`, optional `--extra prose`).
+- `.quality-venv` (Python 3.12+): isolated quality tools (`--group quality`).
+- `.headroom-venv` (Python 3.11): isolated Headroom proxy service (`--group headroom`).
+
+## Code conventions
+
+Write **Python 3.12+ typed modern Python** across all project modules (`requires-python = ">=3.12"`, Ruff `--target-version py312`, Pyright `pythonVersion: "3.12"`):
+
+- **Typing**: Annotate all new and modified function/method parameters, return types, and public attributes. Use modern built-in generics (`list[str]`, `dict[str, Any]`, `tuple[int, ...]`), union syntax (`X | None`), `collections.abc` (`Callable`, `Iterable`, `Mapping`, `Sequence`), parameterized regex types (`re.Pattern[str]`, `re.Match[str]`), and PEP 695 `type` aliases / generic syntax where appropriate. Avoid legacy `typing.Optional`, `typing.Union`, `typing.List`, `typing.Dict`, and `typing.Tuple`.
+- **Modern stdlib idioms**: Prefer `@dataclass(frozen=True)` for immutable value objects, `pathlib.Path` over `os.path`, `tomllib` for TOML, and `match`/structural patterns only when clearer than simple dispatch.
+- **Zero-ML default path**: Keep default scanning layers (`dlp/` excluding `dlp/prose.py`) strictly on the Python 3.12+ standard library so startup stays instant and dependency-free.
+- **Simplicity & structure**: Keep every function/method at cyclomatic complexity `CC <= 10` (decompose into small, cohesive helpers) and leave zero dead code (`unref`).
+- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration strictly scoped to per-request mappings, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `test_dlp.py`.
+
+## Workflow & testing
+
+- Check `DEAD_ENDS.md` (if present locally) before attempting non-obvious workarounds, and log any abandoned approach there so subsequent agents do not repeat it.
+- Run tests via `.venv`:
+  - `.venv/bin/python test_dlp.py` (Windows: `.venv/Scripts/python.exe test_dlp.py`)
+  - Add `--transport-only` for fast transport/hook checks.
+
 # Quality checks
 
 Before every commit, run `quality_gate.py` across the entire project. It must exit with code `0`. It enforces:
 
 - **unref**: zero dead code
-- **Ruff** (`E4,E7,E9,F,B,S,UP`): zero violations
+- **Ruff** (`E4,E7,E9,F,B,S,UP`, `--target-version py312`): zero violations
 - **Radon**: cyclomatic complexity `CC <= 10` for every block
-- **Pyright**: zero static type errors (`pyrightconfig.json`)
+- **Pyright**: zero static type errors (`pyrightconfig.json`, Python 3.12)
 - **ShellCheck**: zero warnings/errors across `*.sh`
 - **Coverage**: `>= 85%` branch coverage on `dlp/` (excluding optional ML `dlp/prose.py`) and `dlp_headroom_addon.py`
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
@@ -13,10 +48,10 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 
 Run `.quality-venv/bin/python quality_gate.py --audit` periodically (or in CI) to also run `pip-audit` against `.venv` and `PSScriptAnalyzer` on `*.ps1` (if installed on Windows).
 
-Install the tools in a separate `.quality-venv` environment using Python 3.11 (versions pinned in `pyproject.toml` under `[dependency-groups].quality`).
+Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].quality`).
 
 ```bash
-uv venv --python 3.11 .quality-venv
+uv venv --python 3.12 .quality-venv
 uv pip install --python .quality-venv/bin/python --group quality
 .quality-venv/bin/python quality_gate.py
 ```

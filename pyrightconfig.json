@@ -1,5 +1,5 @@
 {
-  "pythonVersion": "3.11",
+  "pythonVersion": "3.12",
   "typeCheckingMode": "basic",
   "include": [
     "dlp",
@@ -10,6 +10,6 @@
   ],
   "extraPaths": [
     ".quality-venv/Lib/site-packages",
-    ".quality-venv/lib/python3.11/site-packages"
+    ".quality-venv/lib/python3.12/site-packages"
   ]
 }

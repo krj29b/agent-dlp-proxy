@@ -17,6 +17,8 @@ from dlp_headroom_addon import (
     DLP,
     DLPStats,
     MAX_BODY,
+    MAX_EVENT_TOKENS,
+    MAX_RECENT_EVENTS,
     SSE,
     Scanner,
     count_redactions,
@@ -172,6 +174,44 @@ class TransportTests(unittest.TestCase):
                 stack.ensure()
                 start_mock.assert_not_called()
 
+    def test_recent_redactions_feed_caps_events_tokens_and_hides_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stats_path = Path(folder) / "dlp-stats.json"
+            dlp_stats = DLPStats(stats_path)
+            dlp_stats.reset()
+            for idx in range(MAX_RECENT_EVENTS + 3):
+                mapping = {
+                    f"[REDACTED_SECRET_{idx}_{slot}]": f"raw-secret-{idx}-{slot}"
+                    for slot in range(MAX_EVENT_TOKENS + 2)
+                }
+                mapping[f"[REDACTED_LITERAL_{idx}]"] = "literal-placeholder"
+                dlp_stats.record_request(mapping, endpoint=f"api.openai.com/v1/responses-{idx}")
+            dlp_stats.record_request({}, endpoint="api.openai.com/v1/clean")
+
+            raw = stats_path.read_text(encoding="utf-8")
+            self.assertNotIn("raw-secret-", raw)
+            self.assertNotIn("literal-placeholder", raw)
+            saved = json.loads(raw)
+            recent = saved["recent"]
+            self.assertEqual(len(recent), MAX_RECENT_EVENTS)
+            self.assertEqual(recent[0]["endpoint"], "api.openai.com/v1/responses-3")
+            self.assertEqual(recent[-1]["endpoint"], f"api.openai.com/v1/responses-{MAX_RECENT_EVENTS + 2}")
+            self.assertEqual(recent[-1]["total"], MAX_EVENT_TOKENS + 2)
+            self.assertEqual(len(recent[-1]["tokens"]), MAX_EVENT_TOKENS)
+            self.assertTrue(all("_LITERAL_" not in tok for tok in recent[-1]["tokens"]))
+
+            rendered = "\n".join(format_dlp_stats(stats_path, recent_limit=2))
+            self.assertIn("Recent Redactions", rendered)
+            self.assertIn(f"api.openai.com/v1/responses-{MAX_RECENT_EVENTS + 2}", rendered)
+            self.assertNotIn("api.openai.com/v1/responses-3", rendered)
+            self.assertIn(f"(+{MAX_EVENT_TOKENS} more)", rendered)
+            self.assertNotIn("raw-secret-", rendered)
+
+            hidden = "\n".join(format_dlp_stats(stats_path, recent_limit=0))
+            self.assertNotIn("Recent Redactions", hidden)
+            with self.assertRaises(RuntimeError):
+                stack.stats(recent=-1)
+
 
 class DlpHookTests(unittest.TestCase):
     def _make_addon(self, folder: str) -> DLP:
@@ -235,6 +275,12 @@ class DlpHookTests(unittest.TestCase):
             addon.response(flow)
             self.assertEqual(json.loads(flow.response.content), {"output": secret})
             self.assertNotIn("f-codex", addon.mappings)
+            recent = addon.stats.data["recent"]
+            self.assertEqual(len(recent), 1)
+            self.assertEqual(recent[0]["endpoint"], "chatgpt.com/backend-api/codex/responses")
+            self.assertEqual(recent[0]["tokens"], [placeholder])
+            self.assertNotIn("foo=1", json.dumps(recent))
+            self.assertNotIn(secret, json.dumps(recent))
 
     def test_responseheaders_sets_sse_stream_and_error_clears_mapping(self):
         with tempfile.TemporaryDirectory() as folder:

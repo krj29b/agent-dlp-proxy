@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent
 MAX_CC = 10
 MIN_BRANCH_COVERAGE = 85
 RUFF_RULES = "E4,E7,E9,F,B,S,UP"
+RUFF_TARGET_VERSION = "py312"
 RUFF_PER_FILE_IGNORES = {
     "test_dlp.py": ("S101", "S105", "S106"),
 }
@@ -156,8 +157,18 @@ def check_exception_register(files: list[str]) -> bool:
 
 
 def _run_ruff(ruff: str, files: list[str]) -> bool:
-    print(f"\n[Ruff] {RUFF_RULES}", flush=True)
-    cmd = [ruff, "check", "--isolated", "--no-fix", "--no-cache", "--select", RUFF_RULES]
+    print(f"\n[Ruff] {RUFF_RULES} ({RUFF_TARGET_VERSION})", flush=True)
+    cmd = [
+        ruff,
+        "check",
+        "--isolated",
+        "--no-fix",
+        "--no-cache",
+        "--target-version",
+        RUFF_TARGET_VERSION,
+        "--select",
+        RUFF_RULES,
+    ]
     for file, codes in RUFF_PER_FILE_IGNORES.items():
         for code in codes:
             cmd.extend(["--per-file-ignores", f"{file}:{code}"])

@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           uv venv --python 3.12 .venv
-          uv venv --python 3.11 .quality-venv
+          uv venv --python 3.12 .quality-venv
 
           dlp_python=.venv/bin/python
           quality_python=.quality-venv/bin/python
@@ -93,7 +93,7 @@ jobs:
         shell: bash
         run: |
           uv venv --python 3.12 .venv
-          uv venv --python 3.11 .quality-venv
+          uv venv --python 3.12 .quality-venv
           uv pip install --python .venv/bin/python -r pyproject.toml
           uv pip install --python .quality-venv/bin/python --group audit
 
