@@ -73,3 +73,16 @@ max_cc = 10
 shellcheck_severity = "warning"
 required_gitignore = ["dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/"]
 audited_runtimes = [".venv", ".headroom-venv"]
+
+[[tool.quality-gate.audit_exceptions]]
+runtime = ".venv"
+package = "tornado"
+expires = "2026-12-31"
+owner = "Maintainer"
+ids = [
+    "CVE-2026-116577",
+    "CVE-2026-115927",
+    "CVE-2026-116578",
+    "CVE-2026-126347",
+]
+rationale = "mitmproxy==12.3.1 caps tornado<=6.5.10; agent-dlp-proxy runs mitmdump only (never mitmweb), so tornado is not imported at runtime."

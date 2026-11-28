@@ -30,5 +30,5 @@
 | `P0-02` | Fail-closed protected request processing | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
 | `P0-03` | Telemetry isolation and sanitized diagnostics | `Verified` | Local Windows evidence; hosted CI qualification pending on final candidate SHA |
 | `P0-04` | Full-stack integration and streaming correctness | `Verified` | Ubuntu CI passed on `98db820` (`141078006555`); local Windows integration verified |
-| `P0-05` | Complete deployed dependency stack audit | `Blocked` | `.headroom-venv` passed (`0` findings); `prose` extra excluded (`Out of scope`); `.venv` blocked on 4 Tornado `6.5.10` CVEs (`LEDGER-03`) |
+| `P0-05` | Complete deployed dependency stack audit | `In progress` | `.headroom-venv` passed (`0` findings); `prose` extra excluded (`Out of scope`); `.venv` has maintainer-approved time-bounded exception (`expires 2026-12-31`) for unreachable Tornado `6.5.10` CVEs (`LEDGER-03`), pending CI rerun |
 | `P0-06` | Threat model and protection boundary | `Verified` | [THREAT_MODEL.md](../THREAT_MODEL.md), [SECURITY.md](../../SECURITY.md), and [README.md](../../README.md) aligned with tested guarantees and `STAB-06` scope |

@@ -1,6 +1,7 @@
 """Run the project's static, type, coverage, script, and hygiene quality checks."""
 
 import argparse
+from datetime import UTC, date, datetime
 import os
 from pathlib import Path
 import re
@@ -263,6 +264,21 @@ def _venv_site_packages(env_name: str) -> list[Path]:
     return paths if all(path.is_dir() and path.is_relative_to(root) for path in paths) else []
 
 
+def _active_audit_ignores(environment: str) -> list[str] | None:
+    today = datetime.now(UTC).date()
+    ignores: list[str] = []
+    for entry in GATE_CONFIG.get("audit_exceptions", ()):
+        if entry.get("runtime") != environment:
+            continue
+        expires = date.fromisoformat(str(entry["expires"]))
+        ids = [str(item) for item in entry.get("ids", ())]
+        if today > expires:
+            print(f"FAIL: expired pip-audit exception for {environment} ({', '.join(ids)}) expired {expires}", file=sys.stderr)
+            return None
+        ignores.extend(ids)
+    return ignores
+
+
 def _audit_runtime(environment: str) -> bool:
     print(f"\n[Audit] pip-audit ({environment})", flush=True)
     pip_audit = tool("pip-audit")
@@ -270,7 +286,12 @@ def _audit_runtime(environment: str) -> bool:
     if not pip_audit or not site_packages:
         print(f"pip-audit or {environment} site-packages unavailable.", file=sys.stderr)
         return False
+    ignores = _active_audit_ignores(environment)
+    if ignores is None:
+        return False
     command = [pip_audit, "--strict", "--progress-spinner", "off"]
+    for vuln_id in ignores:
+        command.extend(("--ignore-vuln", vuln_id))
     for path in site_packages:
         command.extend(("--path", str(path)))
     return _passed_proc(run(command))
