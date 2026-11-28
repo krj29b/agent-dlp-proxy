@@ -1,8 +1,8 @@
 """Start and stop loopback services from Windows, Linux, or macOS."""
 
 import argparse
-from collections.abc import Sequence
-from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, redirect_stdout
 import errno
 import json
 import os
@@ -16,15 +16,11 @@ from typing import Any
 from urllib.request import ProxyHandler, build_opener
 
 from dlp.policy import load_policy
+from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, RuntimeConfig, load_runtime_config
 
 
 ROOT = Path(__file__).resolve().parent
-LOGS = ROOT / "logs"
-STATE = LOGS / "processes.json"
-DLP_STATS = LOGS / "dlp-stats.json"
-CA_DIR = Path(os.environ["DLP_CA_DIR"]) if "DLP_CA_DIR" in os.environ else Path.home() / ".mitmproxy"
-HEADROOM_SERVICES = (("anthropic", 8781), ("openai", 8782), ("google", 8783))
-PORTS = (8781, 8782, 8783, 8080)
+STATE = DEFAULT_CONFIG.state_dir / "processes.json"
 PERF_RE = re.compile(r"\bPERF\b.*\btok_before=(\d+)\b.*\btotal_saved=(\d+)\b")
 
 
@@ -33,32 +29,32 @@ def executable(environment, name):
     return str(ROOT / environment / folder / (name + (".exe" if os.name == "nt" else "")))
 
 
-def listening(port):
+def listening(port: int, timeout: float = 0.25) -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+        with socket.create_connection((LOOPBACK, port), timeout=timeout):
             return True
     except OSError:
         return False
 
 
-def ready(port):
-    if port == 8080:
-        log = LOGS / "mitmdump.log"
-        return listening(port) and "DLP scanners ready" in log.read_text(
-            encoding="utf-8", errors="replace"
-        )
+def ready(port: int, config: RuntimeConfig = DEFAULT_CONFIG, *, timeout: float = 1.0) -> bool:
     try:
-        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/health", timeout=1) as response:
+        if port == config.proxy_port:
+            log = config.state_dir / "mitmdump.log"
+            return listening(port, min(0.25, timeout)) and "DLP scanners ready" in log.read_text(
+                encoding="utf-8", errors="replace",
+            )
+        with build_opener(ProxyHandler({})).open(f"http://{LOOPBACK}:{port}/health", timeout=timeout) as response:
             return response.status == 200
     except OSError:
         return False
 
 
 @contextmanager
-def stack_lock():
-    LOGS.mkdir(exist_ok=True)
+def stack_lock() -> Iterator[None]:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
     # The OS releases the lock when the command exits, even after a crash.
-    with (LOGS / "stack.lock").open("a+b") as lock_file:
+    with STATE.with_name("stack.lock").open("a+b") as lock_file:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -75,17 +71,37 @@ def stack_lock():
         yield
 
 
-def recorded_processes():
-    import psutil
+def _process_records(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or any(
+        not isinstance(item, dict)
+        or type(item.get("pid")) is not int
+        or item["pid"] <= 0
+        or type(item.get("created")) not in (int, float)
+        for item in value
+    ):
+        raise RuntimeError(f"Invalid stack process state in {STATE}")
+    return value
 
+
+def _read_state() -> tuple[list[dict[str, Any]], str | None]:
     try:
         saved = STATE.read_text(encoding="utf-8")
         # Older versions could leave an empty file if interrupted during startup.
-        items = json.loads(saved) if saved.strip() else []
+        state = json.loads(saved) if saved.strip() else []
     except FileNotFoundError:
-        return []
+        return [], None
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise RuntimeError(f"Invalid stack process state in {STATE}") from exc
+    if isinstance(state, list):
+        return _process_records(state), None
+    if isinstance(state, dict) and isinstance(state.get("config"), str):
+        return _process_records(state.get("processes")), state["config"]
+    raise RuntimeError(f"Invalid stack process state in {STATE}")
+
+
+def _owned_processes(items: list[dict[str, Any]]) -> list[Any]:
+    import psutil
+
     processes = []
     for item in items:
         try:
@@ -97,11 +113,11 @@ def recorded_processes():
     return processes
 
 
-def stop():
+def stop(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     import psutil
 
     processes = []
-    for process in recorded_processes():
+    for process in _owned_processes(_read_state()[0]):
         processes.append(process)
         try:
             processes.extend(process.children(recursive=True))
@@ -112,16 +128,19 @@ def stop():
             process.terminate()
         except psutil.NoSuchProcess:
             continue
-    _, alive = psutil.wait_procs(processes, timeout=8)
+    grace = config.shutdown_timeout_seconds * (8 / 11)
+    _, alive = psutil.wait_procs(processes, timeout=grace)
     for process in alive:
         process.kill()
-    _, alive = psutil.wait_procs(alive, timeout=3)
+    _, alive = psutil.wait_procs(alive, timeout=config.shutdown_timeout_seconds - grace)
     if alive:
         raise RuntimeError("Some stack processes could not be stopped")
     STATE.unlink(missing_ok=True)
 
 
-def launch_services(services, env):
+def launch_services(
+    services: Sequence[tuple[str, int, list[str]]], env: dict[str, str], config: RuntimeConfig = DEFAULT_CONFIG,
+) -> list[tuple[str, int, subprocess.Popen[bytes]]]:
     import psutil
 
     options: dict[str, Any] = (
@@ -130,10 +149,12 @@ def launch_services(services, env):
     )
     pids = []
     children = []
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
     for name, port, command in services:
         if name != "mitmdump":
             command = command + ["--port", str(port)]
-        with (LOGS / f"{name}.log").open("wb") as log:
+        with (config.state_dir / f"{name}.log").open("wb") as log:
             process = subprocess.Popen(  # noqa: S603
                 command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 env=env, cwd=ROOT, **options,
@@ -141,26 +162,38 @@ def launch_services(services, env):
         pids.append({"pid": process.pid, "created": psutil.Process(process.pid).create_time()})
         children.append((name, port, process))
         temporary = STATE.with_suffix(".tmp")
-        temporary.write_text(json.dumps(pids), encoding="utf-8")
+        temporary.write_text(json.dumps({"processes": pids, "config": config.fingerprint()}), encoding="utf-8")
         temporary.replace(STATE)
     return children
 
 
-def wait_until_ready(children: Sequence[tuple[str, int, subprocess.Popen[bytes]]]) -> None:
-    pending = list(children)
-    deadline = time.monotonic() + 120
+def _pending_services(
+    children: Sequence[tuple[str, int, subprocess.Popen[bytes]]], config: RuntimeConfig, deadline: float,
+) -> list[str]:
+    pending = []
+    for name, port, process in children:
+        if process.poll() is not None:
+            raise RuntimeError(f"{name} exited. See {config.state_dir / (name + '.log')}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not ready(port, config, timeout=min(1.0, remaining)):
+            pending.append(name)
+    return pending
+
+
+def wait_until_ready(
+    children: Sequence[tuple[str, int, subprocess.Popen[bytes]]], config: RuntimeConfig = DEFAULT_CONFIG,
+) -> None:
+    pending = [name for name, _, _ in children]
+    deadline = time.monotonic() + config.startup_timeout_seconds
     while pending and time.monotonic() < deadline:
-        for name, _port, process in children:
-            if process.poll() is not None:
-                raise RuntimeError(f"{name} exited. See logs/{name}.log")
-        pending = [(name, port, process) for name, port, process in children if not ready(port)]
+        pending = _pending_services(children, config, deadline)
         if pending:
-            time.sleep(0.5)
+            time.sleep(max(0.0, min(0.5, deadline - time.monotonic())))
     if pending:
-        raise RuntimeError(f"Startup timed out. Check {', '.join(name for name, _, _ in pending)} logs")
+        raise RuntimeError(f"Startup timed out. Check {', '.join(pending)} logs")
 
 
-def service_environment() -> dict[str, str]:
+def service_environment(config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, str]:
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().endswith("_PROXY")
@@ -172,53 +205,72 @@ def service_environment() -> dict[str, str]:
         HF_HUB_DISABLE_TELEMETRY="1", PYTHONUTF8="1", OMP_NUM_THREADS="2",
         HEADROOM_DISABLE_KOMPRESS="1", HEADROOM_KOMPRESS_WARMUP="0",
     )
+    env[SNAPSHOT_ENV] = config.snapshot()
     return env
 
 
-def service_commands() -> list[tuple[str, int, list[str]]]:
+def service_commands(config: RuntimeConfig = DEFAULT_CONFIG) -> list[tuple[str, int, list[str]]]:
     from dlp_headroom_addon import ENDPOINTS
 
     headroom = executable(".headroom-venv", "headroom")
     hosts = "(?i)^(?:" + "|".join(map(re.escape, ENDPOINTS)) + r")\.?:443$"
-    common = [headroom, "proxy", "--host", "127.0.0.1", "--no-telemetry",
+    common = [headroom, "proxy", "--host", LOOPBACK, "--no-telemetry",
               "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
     return [
-        ("anthropic", 8781, common + ["--anthropic-api-url", "https://api.anthropic.com"]),
-        ("openai", 8782, common + ["--openai-api-url", "https://api.openai.com"]),
-        ("google", 8783, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com",
+        ("anthropic", config.anthropic_port, common + ["--anthropic-api-url", "https://api.anthropic.com"]),
+        ("openai", config.openai_port, common + ["--openai-api-url", "https://api.openai.com"]),
+        ("google", config.google_port, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com",
                                    "--cloudcode-api-url", "https://cloudcode-pa.googleapis.com"]),
-        ("mitmdump", 8080, [executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
-                            "--listen-host", "127.0.0.1", "--set", f"confdir={CA_DIR}",
+        ("mitmdump", config.proxy_port, [executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
+                            "--listen-host", LOOPBACK, "--set", f"confdir={config.ca_dir}",
                             "--allow-hosts", hosts,
                             "--set", "connection_strategy=lazy", "--set", "flow_detail=0",
-                            "--set", "termlog_verbosity=warn", "-p", "8080"]),
+                            "--set", "termlog_verbosity=warn", "-p", str(config.proxy_port)]),
     ]
 
 
-def start() -> None:
+def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     load_policy()
     import certifi
 
-    if recorded_processes():
-        raise RuntimeError("Stack processes are already running. Run stack.py stop first")
-    if any(map(listening, PORTS)):
-        raise RuntimeError("At least one stack port is already in use")
+    if _owned_processes(_read_state()[0]):
+        raise RuntimeError("Stack processes are already running. Stop the stack before starting it again.")
+    for port in config.ports:
+        if listening(port):
+            raise RuntimeError(f"Stack port {port} is already in use. Select another port or free the listener.")
     STATE.unlink(missing_ok=True)
     try:
-        wait_until_ready(launch_services(service_commands(), service_environment()))
-        ca = (CA_DIR / "mitmproxy-ca-cert.pem").read_bytes()
-        (ROOT / "ca-bundle.pem").write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
-        print("Listening on 127.0.0.1 ports", *PORTS)
+        wait_until_ready(launch_services(service_commands(config), service_environment(config), config), config)
+        ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()
+        config.ca_bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
+        print(f"Listening on {LOOPBACK} ports", *config.ports)
     except BaseException:
-        stop()
+        stop(config)
         raise
 
 
-def ensure() -> None:
-    if (ROOT / "ca-bundle.pem").is_file() and all(map(ready, PORTS)):
+def _matching_processes(config: RuntimeConfig) -> int:
+    records, active_fingerprint = _read_state()
+    count = len(_owned_processes(records))
+    accepted = active_fingerprint == config.fingerprint() or (active_fingerprint is None and config == DEFAULT_CONFIG)
+    if count and not accepted:
+        raise RuntimeError("Stack configuration changed. Stop the running stack and start it with the new configuration.")
+    return count
+
+
+def is_ready(config: RuntimeConfig) -> bool:
+    return (
+        _matching_processes(config) == len(config.ports)
+        and config.ca_bundle.is_file()
+        and all(ready(port, config) for port in config.ports)
+    )
+
+
+def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+    if is_ready(config):
         load_policy()
-        return
-    start()
+    else:
+        start(config)
 
 
 def headroom_live_stats(port):
@@ -244,8 +296,8 @@ def headroom_live_stats(port):
     }
 
 
-def headroom_log_stats(name):
-    log = LOGS / f"{name}.log"
+def headroom_log_stats(name: str, config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, Any] | None:
+    log = config.state_dir / f"{name}.log"
     if not log.is_file():
         return None
     requests = compressed = before = saved = 0
@@ -341,7 +393,7 @@ def format_recent_redactions(events: list[dict[str, Any]], *, limit: int = 8) ->
     return ["", "Recent Redactions", *table]
 
 
-def format_dlp_stats(path: Path = DLP_STATS, *, recent_limit: int = 8) -> list[str]:
+def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: int = 8) -> list[str]:
     if not path.is_file():
         return ["DLP", "No stats file (logs/dlp-stats.json)"]
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -361,19 +413,19 @@ def format_dlp_stats(path: Path = DLP_STATS, *, recent_limit: int = 8) -> list[s
     return ["DLP", *table, f"Categories: {categories}", *recent]
 
 
-def format_stats_snapshot(*, recent_limit: int = 8) -> str:
+def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
     entries = [
-        (name, port, headroom_live_stats(port) or headroom_log_stats(name))
-        for name, port in HEADROOM_SERVICES
+        (name, port, headroom_live_stats(port) or headroom_log_stats(name, config))
+        for name, port in config.headroom.items()
     ]
-    return "\n".join(format_headroom_stats(entries) + [""] + format_dlp_stats(recent_limit=recent_limit))
+    return "\n".join(format_headroom_stats(entries) + [""] + format_dlp_stats(config.stats_file, recent_limit=recent_limit))
 
 
-def stats(watch: float | None = None, *, recent: int = 8) -> None:
+def stats(watch: float | None = None, *, recent: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     if recent < 0:
         raise RuntimeError("--recent must be 0 or greater")
     if watch is None:
-        print(format_stats_snapshot(recent_limit=recent))
+        print(format_stats_snapshot(recent_limit=recent, config=config))
         return
     if watch <= 0:
         raise RuntimeError("--watch interval must be greater than 0")
@@ -381,15 +433,36 @@ def stats(watch: float | None = None, *, recent: int = 8) -> None:
     try:
         while True:
             header = f"agent-dlp-proxy stats ({time.strftime('%H:%M:%S')}, every {watch:g}s — Ctrl+C to stop)"
-            print(f"{clear}{header}\n\n{format_stats_snapshot(recent_limit=recent)}", flush=True)
+            print(f"{clear}{header}\n\n{format_stats_snapshot(recent_limit=recent, config=config)}", flush=True)
             time.sleep(watch)
     except KeyboardInterrupt:
         return
 
 
+def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
+    if args.action == "stats":
+        stats(watch=args.watch, recent=args.recent, config=config)
+        return
+    with stack_lock():
+        if args.action == "agent-env":
+            load_policy()
+            if not is_ready(config):
+                raise RuntimeError("The protected stack is unready. Run agent-dlp start first.")
+        elif args.agent_env:
+            with redirect_stdout(sys.stderr):
+                ensure(config)
+        else:
+            {"start": start, "stop": stop, "ensure": ensure}[args.action](config)
+    if args.agent_env == "json":
+        print(json.dumps({"proxy": config.proxy_url, "bundle": str(config.ca_bundle)}))
+    elif args.action == "agent-env" or args.agent_env:
+        sys.stdout.buffer.write(f"{config.proxy_url}\n{config.ca_bundle}\n".encode())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "stop", "ensure", "stats"))
+    parser.add_argument("action", choices=("start", "stop", "ensure", "stats", "agent-env"))
+    parser.add_argument("--agent-env", nargs="?", const="text", choices=("text", "json"), help=argparse.SUPPRESS)
     parser.add_argument(
         "--watch", nargs="?", const=2.0, type=float, metavar="SECONDS",
         help="Refresh stats continuously (stats action only; default: 2s)",
@@ -399,11 +472,9 @@ if __name__ == "__main__":
         help="Number of recent redaction events to show (stats action only; default: 8, 0 to hide)",
     )
     args = parser.parse_args()
+    if args.agent_env and args.action not in ("ensure", "agent-env"):
+        parser.error("--agent-env requires ensure or agent-env")
     try:
-        if args.action == "stats":
-            stats(watch=args.watch, recent=args.recent)
-        else:
-            with stack_lock():
-                {"start": start, "stop": stop, "ensure": ensure}[args.action]()
+        _legacy_action(args, load_runtime_config())
     except RuntimeError as exc:
         parser.exit(1, f"{exc}\n")

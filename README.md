@@ -33,13 +33,27 @@ Full-stack fixtures use local mock providers for representative JSON routes and 
 
 ## Running the stack
 
-Install the unified wrappers into your `PATH` (defaults to `~/bin`; override with `BIN_DIR=/path ./install-wrappers.sh` or `--bin-dir`):
+After setting up the runtime environments, install `agent-dlp` and the existing wrappers into your `PATH`. The default directory is `~/bin`. Use `./install-wrappers.sh --bin-dir /path` to select another directory.
 
 ```bash
 ./install-wrappers.sh
 ```
 
-This installs `safe-codex`, `safe-claude`, `safe-agy`, `safe-ai-stats`, and `safe-ai-stop` (plus `.cmd` shims and Windows User `PATH` registration on Windows). They can be run from any project directory — they auto-start the stack if needed, set proxy and CA variables for the agent, print the session stats table on exit, and leave the stack running for fast subsequent launches:
+Run these commands from your project directory:
+
+```bash
+agent-dlp --help
+agent-dlp --version
+agent-dlp run codex -- --help   # pass --help to Codex
+agent-dlp stats --watch
+agent-dlp stop
+```
+
+Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex`, `claude`, and `agy`. It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, invoke `agent_dlp.py` directly with the runtime Python as shown below.
+
+Management commands return `0` on success, `1` for a stack or local I/O failure, `2` for invalid usage or policy, and `3` for a missing stack runtime. Before launching a child, `run` returns `127` for an unavailable agent. Once launched, the child supplies the exit status. An interrupted CLI returns `130`. Use `agent-dlp stats --help` for the refresh and recent-event options.
+
+The installer also provides the legacy `safe-*` wrappers. The agent wrappers auto-start the stack, print session statistics to stderr on exit, and leave the stack running:
 
 ```bash
 safe-codex                # or safe-claude / safe-agy from any directory
@@ -62,10 +76,9 @@ From PowerShell without Cygwin:
 
 ```powershell
 Set-Location "$HOME\agent-dlp-proxy"
-.\.venv\Scripts\python.exe .\stack.py start
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\safe-ai.ps1 codex.cmd
-.\.venv\Scripts\python.exe .\stack.py stats
-.\.venv\Scripts\python.exe .\stack.py stop
+.\.venv\Scripts\python.exe .\agent_dlp.py run codex -- --help
+.\.venv\Scripts\python.exe .\agent_dlp.py stats
+.\.venv\Scripts\python.exe .\agent_dlp.py stop
 ```
 
 ### Customizing local policy
@@ -82,9 +95,43 @@ DLP_PROSE_NER=1 ./start-stack.sh
 
 You can override the default prose NER models with any HuggingFace token-classification model (including commercial-friendly Apache-2.0/MIT models) via `DLP_PROSE_EN_MODEL` / `DLP_PROSE_PL_MODEL` or `[prose_ner]` in `dlp-policy.toml`.
 
+### Configuring ports and local paths
+
+Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.
+
+1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start`.
+2. Environment variables `DLP_PROXY_PORT`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, and `DLP_MODE`.
+3. The selected TOML file. `--config-file` takes precedence over `DLP_CONFIG_FILE`.
+4. Built-in defaults shown below. You can specify only the settings you want to change.
+
+```toml
+schema_version = 1
+mode = "combined"
+
+[proxy]
+port = 8080
+
+[headroom]
+anthropic_port = 8781
+openai_port = 8782
+google_port = 8783
+
+[lifecycle]
+startup_timeout_seconds = 120
+shutdown_timeout_seconds = 11
+
+[paths]
+state_dir = "logs"
+ca_dir = "~/.mitmproxy"
+```
+
+Ports must be distinct, and listeners bind to `127.0.0.1`. The currently supported mode is `combined`. Timeout values are in seconds and must be positive and finite. Relative paths resolve from the checkout root. Keep custom state directories outside tracked files. The state directory holds service logs and DLP statistics and, when customized, the generated client CA bundle. The process registry and lock stay under the checkout's `logs/` directory so changing the state directory still leaves the running stack discoverable.
+
+Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effective settings. This output contains operational settings only. Use the same settings when starting the stack and launching an agent. For settings you share with the `safe-*` wrappers, use a TOML file or environment variables. To change settings for a running stack, run `agent-dlp stop` and then start or launch with the new configuration.
+
 ## Installation from scratch
 
-Run the one-shot installer from the repository root (works in Windows Git Bash, macOS, and Linux — installs `uv` if missing, downloads managed Python 3.12 & 3.11, creates `.venv` and `.headroom-venv`, installs dependencies, runs `test_dlp.py`, installs `safe-*` wrappers into `PATH`, and starts the stack):
+Run the one-shot installer from the repository root (works in Windows Git Bash, macOS, and Linux — installs `uv` if missing, downloads managed Python 3.12 & 3.11, creates `.venv` and `.headroom-venv`, installs dependencies, runs `test_dlp.py`, installs `agent-dlp` and the `safe-*` wrappers into `PATH`, and starts the stack):
 
 ```bash
 ./install.sh

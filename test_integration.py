@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from inspect import getsource
@@ -24,7 +24,8 @@ from unittest.mock import patch
 
 from mitmproxy import http as mitm_http
 
-from dlp_headroom_addon import DLP, ENDPOINTS
+from dlp_headroom_addon import DLP
+from runtime_config import DEFAULT_CONFIG, SNAPSHOT_ENV, RuntimeConfig
 import stack
 
 
@@ -81,7 +82,8 @@ main()
 
 class IntegrationDLP(DLP):
     def __init__(self, folder: Path) -> None:
-        super().__init__(folder / "statistics" / "dlp-stats.json")
+        unavailable = folder / "statistics"
+        super().__init__(unavailable / "dlp-stats.json" if unavailable.is_file() else None)
         self.events_path = folder / "addon-events.jsonl"
 
     def _observe(self, phase: str, flow: mitm_http.HTTPFlow, **fields: object) -> None:
@@ -108,8 +110,6 @@ class IntegrationDLP(DLP):
 addons: list[IntegrationDLP] = []
 if os.environ.get("DLP_TEST_ADDON") == "1":
     sys.addaudithook(restrict_network)
-    ports = json.loads(os.environ["DLP_TEST_PORTS"])
-    ENDPOINTS.update({host: (pattern, ports[str(port)]) for host, (pattern, port) in ENDPOINTS.items()})
     addons.append(IntegrationDLP(Path(os.environ["DLP_TEST_FOLDER"])))
 
 
@@ -233,20 +233,19 @@ def free_ports(count: int) -> list[int]:
 
 
 def child_environment(
-    folder: Path, ports: dict[int, int], provider_port: int, upstream_timeout_seconds: int | None,
+    folder: Path, config: RuntimeConfig, provider_port: int, upstream_timeout_seconds: int | None,
 ) -> dict[str, str]:
     policy = folder / "policy.toml"
     policy.touch()
     allowed = {
         "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "PYTHONUTF8",
         "HEADROOM_OFFLINE", "HEADROOM_TELEMETRY", "HEADROOM_DISABLE_KOMPRESS", "HEADROOM_KOMPRESS_WARMUP",
-        "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "TRANSFORMERS_OFFLINE", "OMP_NUM_THREADS",
+        "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "TRANSFORMERS_OFFLINE", "OMP_NUM_THREADS", SNAPSHOT_ENV,
     }
-    env = {key: value for key, value in stack.service_environment().items() if key in allowed}
+    env = {key: value for key, value in stack.service_environment(config).items() if key in allowed}
     env.update(
         PYTHONPATH=str(SOURCE.parent), DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
-        DLP_TEST_PORTS=json.dumps(ports), DLP_TEST_PROVIDER_PORT=str(provider_port), DLP_POLICY_FILE=str(policy),
-        DLP_CA_DIR=str(folder / "ca"),
+        DLP_TEST_PROVIDER_PORT=str(provider_port), DLP_POLICY_FILE=str(policy),
         HEADROOM_WORKSPACE_DIR=str(folder / "headroom"), HEADROOM_CONFIG_DIR=str(folder / "headroom-config"),
         HF_HOME=str(folder / "models"), HEADROOM_ALLOWED_BASE_URLS="https://chatgpt.com",
     )
@@ -255,14 +254,11 @@ def child_environment(
     return env
 
 
-def local_services(folder: Path, ports: dict[int, int], provider_port: int) -> list[tuple[str, int, list[str]]]:
+def local_services(config: RuntimeConfig, provider_port: int) -> list[tuple[str, int, list[str]]]:
     services = []
-    for name, original_port, command in stack.service_commands():
-        port = ports[original_port]
+    for name, port, command in stack.service_commands(config):
         if name == "mitmdump":
             command[2] = str(SOURCE)
-            command[command.index("--set") + 1] = f"confdir={folder / 'ca'}"
-            command[-1] = str(port)
         else:
             command = [stack.executable(".headroom-venv", "python"), "-c", HEADROOM_ENTRY, *command[1:]]
             command = [f"http://127.0.0.1:{provider_port}" if arg.startswith("https://") else arg for arg in command]
@@ -321,37 +317,31 @@ def running_stack(
         logs.mkdir()
         if stats_unavailable:
             (folder / "statistics").touch()
-        ports: dict[int, int] = dict(zip(stack.PORTS, free_ports(len(stack.PORTS)), strict=True))
-        proxy_port = ports[8080]
+        anthropic, openai, google, proxy = free_ports(4)
+        config = replace(DEFAULT_CONFIG, anthropic_port=anthropic, openai_port=openai, google_port=google,
+                         proxy_port=proxy, ca_dir=folder / "ca", state_dir=logs)
         thread = Thread(target=provider.serve_forever, daemon=True)
         thread.start()
-        check_ready = stack.ready
-
-        def ready(port: int) -> bool:
-            if port == proxy_port:
-                return stack.listening(port) and "DLP scanners ready" in (logs / "mitmdump.log").read_text(encoding="utf-8")
-            return check_ready(port)
-
-        with patch.multiple(stack, LOGS=logs, STATE=logs / "processes.json", ready=ready):
+        with patch.object(stack, "STATE", logs / "processes.json"):
             processes: list[tuple[str, int, Popen[bytes]]] = []
             try:
-                env = child_environment(folder, ports, provider.server_port, upstream_timeout_seconds)
+                env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds)
                 if invalid_policy:
                     Path(env["DLP_POLICY_FILE"]).write_text("unknown_key = true\n", encoding="utf-8")
-                processes = stack.launch_services(local_services(folder, ports, provider.server_port), env)
+                processes = stack.launch_services(local_services(config, provider.server_port), env, config)
                 try:
-                    stack.wait_until_ready(processes)
+                    stack.wait_until_ready(processes, config)
                 except RuntimeError as exc:
                     failed = [logs / f"{name}.log" for name, _port, process in processes if process.poll() is not None]
                     diagnostics = "\n".join(path.read_text(encoding="utf-8", errors="replace")[-2000:] for path in failed)
                     raise RuntimeError(f"{exc}\n{diagnostics}") from exc
-                yield RunningStack(folder, proxy_port, provider, {name: process for name, _port, process in processes})
+                yield RunningStack(folder, config.proxy_port, provider, {name: process for name, _port, process in processes})
             finally:
                 try:
-                    stack.stop()
+                    stack.stop(config)
                     for _name, _port, process in processes:
                         process.wait(timeout=5)
-                    if any(map(stack.listening, ports.values())):
+                    if any(map(stack.listening, config.ports)):
                         raise AssertionError("A proxy service remained listening after cleanup")
                 finally:
                     provider.release_stream.set()
@@ -398,7 +388,7 @@ class FullStackTests(unittest.TestCase):
             status, response = services.request(clean)
             self.assertEqual(status, 200, response)
             self.assertEqual(services.provider.requests()[-1][1]["input"], clean.body["input"])
-            self.assertNotIn(CANARY, (services.folder / "statistics" / "dlp-stats.json").read_text(encoding="utf-8"))
+            self.assertNotIn(CANARY, (services.folder / "logs" / "dlp-stats.json").read_text(encoding="utf-8"))
             self._assert_backend_unavailable(services)
 
     def _assert_backend_unavailable(self, services: RunningStack) -> None:

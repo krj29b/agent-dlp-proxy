@@ -28,11 +28,11 @@ if [[ -x "$stack_dir/.venv/Scripts/python.exe" ]]; then
     python="$stack_dir/.venv/Scripts/python.exe"
 fi
 
-"$python" "$stack_dir/stack.py" ensure
-
-bundle="$stack_dir/ca-bundle.pem"
-if [ ! -r "$bundle" ]; then
-    printf 'Missing CA bundle: %s\n' "$bundle" >&2
+launch_settings="$(PYTHONIOENCODING=utf-8 "$python" "$stack_dir/stack.py" ensure --agent-env)"
+proxy="${launch_settings%%$'\n'*}"
+bundle="${launch_settings#*$'\n'}"
+if [[ -z "$proxy" || ! -r "$bundle" ]]; then
+    printf 'Could not read proxy settings or CA bundle.\n' >&2
     exit 1
 fi
 if command -v cygpath >/dev/null 2>&1; then
@@ -41,7 +41,7 @@ fi
 
 status=0
 (
-    export HTTP_PROXY=http://127.0.0.1:8080 HTTPS_PROXY=http://127.0.0.1:8080
+    export HTTP_PROXY="$proxy" HTTPS_PROXY="$proxy"
     export NO_PROXY=localhost,127.0.0.1
     export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" no_proxy="$NO_PROXY"
     export NODE_EXTRA_CA_CERTS="$bundle" SSL_CERT_FILE="$bundle" REQUESTS_CA_BUNDLE="$bundle"

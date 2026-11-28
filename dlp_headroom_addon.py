@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 
 from dlp.engine import Scanner  # noqa: E402
 from dlp.sse import MAX_BODY, SSE, dump, restore_json  # noqa: E402
+from runtime_config import DEFAULT_CONFIG, LOOPBACK, RuntimeConfig, child_runtime_config  # noqa: E402
 
 
 LOG = logging.getLogger("ai-dlp")
@@ -37,13 +38,13 @@ GOOGLE_CLOUDCODE = {
     "autopush-cloudcode-pa.googleapis.com",
 }
 ENDPOINTS = {
-    "api.anthropic.com": (ANTHROPIC_PATH, 8781),
-    "api.openai.com": (OPENAI_PATH, 8782),
-    "chatgpt.com": (CODEX_PATH, 8782),
-    "generativelanguage.googleapis.com": (GEMINI_PATH, 8783),
-    **{host: (CLOUDCODE_PATH, 8783) for host in GOOGLE_CLOUDCODE},
+    "api.anthropic.com": (ANTHROPIC_PATH, "anthropic"),
+    "api.openai.com": (OPENAI_PATH, "openai"),
+    "chatgpt.com": (CODEX_PATH, "openai"),
+    "generativelanguage.googleapis.com": (GEMINI_PATH, "google"),
+    **{host: (CLOUDCODE_PATH, "google") for host in GOOGLE_CLOUDCODE},
 }
-STATS_FILE = ROOT / "logs" / "dlp-stats.json"
+STATS_FILE = DEFAULT_CONFIG.stats_file
 MAX_RECENT_EVENTS = 15
 MAX_EVENT_TOKENS = 8
 
@@ -158,10 +159,10 @@ class DLPStats:
                 temporary.unlink(missing_ok=True)
 
 
-def route(host: str, path: str) -> int | None:
+def route(host: str, path: str, config: RuntimeConfig = DEFAULT_CONFIG) -> int | None:
     endpoint = ENDPOINTS.get(host.lower().rstrip("."))
     if endpoint and endpoint[0].fullmatch(path.split("?", 1)[0]):
-        return endpoint[1]
+        return config.headroom[endpoint[1]]
     return None
 
 
@@ -184,8 +185,8 @@ def is_supported_request(request: http.Request) -> bool:
     )
 
 
-def classify_request(request: http.Request) -> tuple[RequestOutcome, int | None]:
-    port = route(request.host, request.path)
+def classify_request(request: http.Request, config: RuntimeConfig = DEFAULT_CONFIG) -> tuple[RequestOutcome, int | None]:
+    port = route(request.host, request.path, config)
     if port is None:
         return RequestOutcome.UNSUPPORTED, None
     if not is_supported_request(request) or request.trailers:
@@ -237,9 +238,9 @@ def prepare_forwarding(request: http.Request, port: int, content: bytes) -> None
         request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
     request.headers["accept-encoding"] = "identity"
     request.scheme = "http"
-    request.host = "127.0.0.1"
+    request.host = LOOPBACK
     request.port = port
-    request.host_header = f"127.0.0.1:{port}"
+    request.host_header = f"{LOOPBACK}:{port}"
 
 
 def endpoint_label(request: http.Request) -> str:
@@ -260,6 +261,8 @@ class DLP:
 
     def running(self) -> None:
         self.scanner = None
+        self.config = child_runtime_config()
+        self.stats = DLPStats(self.stats_file if self.stats_file is not None else self.config.stats_file)
         scanner = Scanner()
         scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."})
         self.stats.reset()
@@ -268,7 +271,7 @@ class DLP:
 
     async def request(self, flow: http.HTTPFlow) -> None:
         request = flow.request
-        outcome, port = classify_request(request)
+        outcome, port = classify_request(request, self.config)
         if port is None:
             return
         if outcome is RequestOutcome.REJECTED:
@@ -305,10 +308,12 @@ class DLP:
         flow.response = http.Response.make(status, message)
         self.stats.record_outcome(outcome)
 
-    def __init__(self, stats_file: Path = STATS_FILE) -> None:
+    def __init__(self, stats_file: Path | None = None) -> None:
         self.scanner: Scanner | None = None
         self.mappings: dict[str, dict[str, str]] = {}
-        self.stats = DLPStats(stats_file)
+        self.config: RuntimeConfig = DEFAULT_CONFIG
+        self.stats_file: Path | None = stats_file
+        self.stats: DLPStats = DLPStats(stats_file if stats_file is not None else STATS_FILE)
 
     def responseheaders(self, flow):
         if flow.id not in self.mappings or content_type(flow.response) != "text/event-stream":

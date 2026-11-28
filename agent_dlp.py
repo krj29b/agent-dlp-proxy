@@ -1,0 +1,180 @@
+"""Management CLI for the local agent-dlp-proxy checkout."""
+
+import argparse
+from collections.abc import Sequence
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath
+import re
+from shutil import which
+import subprocess
+import sys
+import tomllib
+
+from dlp.policy import PolicyError
+from runtime_config import ENV_KEYS, LOOPBACK, ConfigError, RuntimeConfig, load_runtime_config
+import stack
+
+
+AGENTS = ("codex", "claude", "agy")
+NPM_TARGET = re.compile(r'"%_prog%"\s+"%dp0%\\(node_modules\\[^"\r\n]+)"\s+%\*\s*\Z', re.IGNORECASE)
+
+
+class UsageError(ValueError):
+    """A command option has an invalid value."""
+
+
+class AgentUnavailable(RuntimeError):
+    """The selected agent has no supported executable."""
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agent-dlp", description="Manage the local DLP and Headroom stack.")
+    parser.add_argument("--version", action="store_true", help="Show the project version")
+    parser.add_argument("--config-file", help="Select the runtime configuration TOML file")
+    for key, variable in ENV_KEYS.items():
+        parser.add_argument("--" + key.replace("_", "-"), help=f"Override {variable} and the configuration file")
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+    run = commands.add_parser("run", help="Start the protected stack and run a coding agent")
+    run.add_argument("agent", choices=AGENTS)
+    run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
+    commands.add_parser("start", help="Start the stack and wait for readiness")
+    commands.add_parser("stop", help="Stop the stack")
+    stats = commands.add_parser("stats", help="Show aggregate proxy statistics")
+    stats.add_argument("--watch", nargs="?", const=2.0, type=float, metavar="SECONDS", help="Refresh stats (default: 2s)")
+    stats.add_argument("--recent", type=int, default=8, metavar="COUNT", help="Show this many recent events (0 to hide)")
+    config = commands.add_parser("config", help="Inspect the effective runtime configuration")
+    config_actions = config.add_subparsers(dest="config_action", required=True)
+    show = config_actions.add_parser("show", help="Print effective configuration")
+    show.add_argument("--json", action="store_true", help="Print versioned JSON")
+    return parser
+
+
+def _npm_command(shim: Path) -> list[str]:
+    # Stdlib subprocess can hand a Windows batch file to cmd.exe implicitly.
+    # Resolve the standard npm shim to its Node entry point instead.
+    try:
+        source = shim.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return []
+    match = NPM_TARGET.search(source)
+    if match is None:
+        return []
+    relative = PureWindowsPath(match[1])
+    if relative.anchor or ".." in relative.parts:
+        return []
+    target = shim.parent.joinpath(*relative.parts)
+    node = shim.with_name("node.exe")
+    executable = str(node) if node.is_file() else which("node.exe")
+    if executable and target.is_file():
+        return [executable, str(target)]
+    return []
+
+
+def _agent_command(agent: str) -> list[str]:
+    found = which(agent)
+    if found is None:
+        raise AgentUnavailable(f"{agent} was not found on PATH.")
+    path = Path(found).absolute()
+    if sys.platform != "win32" or path.suffix.lower() == ".exe":
+        return [str(path)]
+    if path.suffix.lower() == ".cmd":
+        command = _npm_command(path)
+        if command:
+            return command
+    raise AgentUnavailable(f"{agent} requires a Windows executable or a standard npm shim with Node.js.")
+
+
+def _agent_environment(config: RuntimeConfig) -> dict[str, str]:
+    env = os.environ.copy()
+    proxy = config.proxy_url
+    bundle = str(config.ca_bundle)
+    env.update(
+        HTTP_PROXY=proxy, HTTPS_PROXY=proxy, NO_PROXY=f"localhost,{LOOPBACK}",
+        NODE_EXTRA_CA_CERTS=bundle, SSL_CERT_FILE=bundle, REQUESTS_CA_BUNDLE=bundle,
+    )
+    if sys.platform != "win32":
+        env.update(http_proxy=proxy, https_proxy=proxy, no_proxy=env["NO_PROXY"])
+    return env
+
+
+def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig) -> int:
+    command = _agent_command(agent)
+    with stack.stack_lock():
+        stack.ensure(config)
+    if not config.ca_bundle.is_file():
+        raise RuntimeError("Missing CA bundle. Run agent-dlp start to prepare the stack.")
+    forwarded = arguments[1:] if arguments[:1] == ["--"] else arguments
+    try:
+        child = subprocess.run([*command, *forwarded], env=_agent_environment(config), check=False)  # noqa: S603
+    except OSError as exc:
+        raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
+    if sys.platform == "win32":
+        # Windows reports a DWORD. SystemExit accepts its signed equivalent.
+        return child.returncode - (1 << 32) if child.returncode >= (1 << 31) else child.returncode
+    if child.returncode < 0:
+        return 128 - child.returncode
+    return child.returncode
+
+
+def _stats(watch: float | None, recent: int, config: RuntimeConfig) -> None:
+    if recent < 0:
+        raise UsageError("--recent must be 0 or greater.")
+    if watch is not None and (not math.isfinite(watch) or watch <= 0):
+        raise UsageError("--watch interval must be a positive finite number.")
+    stack.stats(watch=watch, recent=recent, config=config)
+
+
+def _dispatch(args: argparse.Namespace) -> int:
+    overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
+    config = load_runtime_config(config_file=args.config_file, overrides=overrides)
+    if args.command == "run":
+        return _run_agent(args.agent, args.agent_args, config)
+    if args.command == "config":
+        data = config.settings()
+        if args.json:
+            print(json.dumps({"schema_version": 1, **data}, sort_keys=True))
+        else:
+            for key, value in sorted(data.items()):
+                print(f"{key} = {value}")
+    elif args.command == "stats":
+        _stats(args.watch, args.recent, config)
+    else:
+        with stack.stack_lock():
+            {"start": stack.start, "stop": stack.stop}[args.command](config)
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        with (stack.ROOT / "pyproject.toml").open("rb") as metadata:
+            print(f"agent-dlp {tomllib.load(metadata)['project']['version']}")
+        return 0
+    if args.command is None:
+        parser.error("a command is required")
+    try:
+        return _dispatch(args)
+    except (UsageError, PolicyError, ConfigError) as exc:
+        print(f"agent-dlp: {exc}", file=sys.stderr)
+        return 2
+    except AgentUnavailable as exc:
+        print(f"agent-dlp: {exc}", file=sys.stderr)
+        return 127
+    except (ImportError, FileNotFoundError):
+        print("agent-dlp: A required runtime or executable is missing. Run ./install.sh.", file=sys.stderr)
+        return 3
+    except RuntimeError as exc:
+        print(f"agent-dlp: {exc}", file=sys.stderr)
+        return 1
+    except OSError:
+        print("agent-dlp: Could not access the stack's local files or services.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,203 @@
+"""Resolve the checkout's operational settings independently of detection policy."""
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import tomllib
+
+
+ROOT = Path(__file__).resolve().parent
+LOOPBACK = "127.0.0.1"
+SNAPSHOT_ENV = "_AGENT_DLP_RUNTIME_SNAPSHOT"
+SECTIONS = {
+    "proxy": {"port": "proxy_port"},
+    "headroom": {"anthropic_port": "anthropic_port", "openai_port": "openai_port", "google_port": "google_port"},
+    "lifecycle": {"startup_timeout_seconds": "startup_timeout_seconds", "shutdown_timeout_seconds": "shutdown_timeout_seconds"},
+    "paths": {"state_dir": "state_dir", "ca_dir": "ca_dir"},
+}
+
+
+class ConfigError(RuntimeError):
+    """Operational settings could not be resolved safely."""
+
+
+def _default_ca_dir() -> Path:
+    try:
+        return Path.home() / ".mitmproxy"
+    except RuntimeError:
+        # A child with a supplied snapshot never needs to resolve this default.
+        return Path("~/.mitmproxy")
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    mode: str = "combined"
+    proxy_port: int = 8080
+    anthropic_port: int = 8781
+    openai_port: int = 8782
+    google_port: int = 8783
+    startup_timeout_seconds: float = 120.0
+    shutdown_timeout_seconds: float = 11.0
+    state_dir: Path = ROOT / "logs"
+    ca_dir: Path = _default_ca_dir()
+
+    @property
+    def headroom(self) -> dict[str, int]:
+        return {"anthropic": self.anthropic_port, "openai": self.openai_port, "google": self.google_port}
+
+    @property
+    def ports(self) -> tuple[int, ...]:
+        return (*self.headroom.values(), self.proxy_port)
+
+    @property
+    def proxy_url(self) -> str:
+        return f"http://{LOOPBACK}:{self.proxy_port}"
+
+    @property
+    def stats_file(self) -> Path:
+        return self.state_dir / "dlp-stats.json"
+
+    @property
+    def ca_bundle(self) -> Path:
+        return (ROOT if self.state_dir == DEFAULT_CONFIG.state_dir else self.state_dir) / "ca-bundle.pem"
+
+    def settings(self) -> dict[str, object]:
+        fields = asdict(self)
+        fields["state_dir"], fields["ca_dir"] = str(self.state_dir), str(self.ca_dir)
+        return fields
+
+    def snapshot(self) -> str:
+        return json.dumps(self.settings(), sort_keys=True)
+
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.snapshot().encode("utf-8")).hexdigest()
+
+
+DEFAULT_CONFIG = RuntimeConfig()
+ENV_KEYS = {key: f"DLP_{key.upper()}" for key in DEFAULT_CONFIG.settings()}
+
+
+def _path(value: object, field: str) -> Path:
+    if not isinstance(value, str) or not value.strip() or any(char in value for char in "\0\r\n"):
+        raise ConfigError(f"{field} must be a nonempty path on one line.")
+    try:
+        return (ROOT / Path(value).expanduser()).resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise ConfigError(f"{field} is not a usable local path.") from None
+
+
+def _directory(value: object, field: str) -> Path:
+    path = _path(value, field)
+    try:
+        if path.exists() and not path.is_dir():
+            raise ConfigError(f"{field} must be a directory.")
+    except OSError:
+        raise ConfigError(f"{field} is not a usable local directory.") from None
+    return path
+
+
+def _port(value: object, field: str) -> int:
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise ConfigError(f"{field} must be an integer from 1 to 65535.")
+    return value
+
+
+def _timeout(value: object, field: str) -> float:
+    try:
+        if type(value) in (float, int) and isinstance(value, (float, int)) and math.isfinite(value) and value > 0:
+            return float(value)
+    except OverflowError:
+        pass
+    raise ConfigError(f"{field} must be a positive finite number.")
+
+
+def _resolve(values: Mapping[str, object]) -> RuntimeConfig:
+    if values["mode"] != "combined":
+        raise ConfigError("mode must be 'combined'. Independent modes require a later release.")
+    config = RuntimeConfig(
+        proxy_port=_port(values["proxy_port"], "proxy.port"),
+        anthropic_port=_port(values["anthropic_port"], "headroom.anthropic_port"),
+        openai_port=_port(values["openai_port"], "headroom.openai_port"),
+        google_port=_port(values["google_port"], "headroom.google_port"),
+        startup_timeout_seconds=_timeout(values["startup_timeout_seconds"], "lifecycle.startup_timeout_seconds"),
+        shutdown_timeout_seconds=_timeout(values["shutdown_timeout_seconds"], "lifecycle.shutdown_timeout_seconds"),
+        state_dir=_directory(values["state_dir"], "paths.state_dir"),
+        ca_dir=_directory(values["ca_dir"], "paths.ca_dir"),
+    )
+    if len(set(config.ports)) != len(config.ports):
+        raise ConfigError("The proxy and Headroom ports must be distinct.")
+    return config
+
+
+def _read_toml(path: Path, explicit: bool) -> dict[str, object]:
+    try:
+        with path.open("rb") as file:
+            return tomllib.load(file)
+    except FileNotFoundError:
+        if not explicit:
+            return {}
+        raise ConfigError("The selected runtime configuration file is missing.") from None
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        raise ConfigError("The runtime configuration file must be readable UTF-8 TOML.") from None
+
+
+def _flatten(data: Mapping[str, object]) -> dict[str, object]:
+    version = data.get("schema_version", 1)
+    if type(version) is not int or version != 1:
+        raise ConfigError("Runtime configuration schema_version must be 1.")
+    if data.keys() - (SECTIONS.keys() | {"mode", "schema_version"}):
+        raise ConfigError("The runtime configuration contains an unknown top-level setting.")
+    result = {"mode": data["mode"]} if "mode" in data else {}
+    for section, keys in SECTIONS.items():
+        contents = data.get(section, {})
+        if not isinstance(contents, dict) or contents.keys() - keys.keys():
+            raise ConfigError(f"Invalid table or unknown setting in [{section}].")
+        result.update({keys[key]: value for key, value in contents.items()})
+    return result
+
+
+def _parse_overrides(values: Mapping[str, str]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in values.items():
+        try:
+            if key.endswith("_port"):
+                result[key] = int(value)
+            elif key.endswith("_timeout_seconds"):
+                result[key] = float(value)
+            else:
+                result[key] = value
+        except ValueError:
+            raise ConfigError(f"{key} must be numeric.") from None
+    return result
+
+
+def load_runtime_config(
+    *, config_file: str | None = None, overrides: Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> RuntimeConfig:
+    env = os.environ if environ is None else environ
+    selected = config_file if config_file is not None else env.get("DLP_CONFIG_FILE")
+    path = ROOT / "agent-dlp.toml" if selected is None else _path(selected, "The config file")
+    file_values = _flatten(_read_toml(path, selected is not None))
+    env_values = {key: env[name] for key, name in ENV_KEYS.items() if name in env}
+    supplied = env_values | dict(overrides or {})
+    if supplied.keys() - ENV_KEYS.keys():
+        raise ConfigError("The runtime overrides contain an unknown setting.")
+    return _resolve(DEFAULT_CONFIG.settings() | file_values | _parse_overrides(supplied))
+
+
+def child_runtime_config() -> RuntimeConfig:
+    snapshot = os.environ.get(SNAPSHOT_ENV)
+    if snapshot is None:
+        return load_runtime_config()
+    try:
+        values = json.loads(snapshot)
+        if not isinstance(values, dict) or values.keys() != ENV_KEYS.keys():
+            raise ValueError
+    except ValueError:
+        raise ConfigError("The stack runtime snapshot is invalid.") from None
+    return _resolve(values)

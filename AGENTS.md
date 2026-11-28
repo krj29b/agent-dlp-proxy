@@ -67,7 +67,9 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `E402` | `dlp_headroom_addon.py`, module imports | Ensures repository root is on `sys.path` before importing `dlp.*` when launched via `mitmdump -s` from another cwd. |
 | ruff | `S603` | `quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
 | ruff | `S603` | `stack.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
+| ruff | `S603` | `agent_dlp.py`, `_run_agent` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |
 | ruff | `S101,S105,S106` | `test_dlp.py`, `RUFF_PER_FILE_IGNORES` | Unit tests contain synthetic canary secret literals and assertions. |
+| ruff | `S603` | `test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
 | unref | `unused-method` | `test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
 
 Radon and Pyright currently have no exceptions.

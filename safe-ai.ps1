@@ -1,10 +1,17 @@
-﻿$bundle = Join-Path $PSScriptRoot 'ca-bundle.pem'
+﻿$python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+$stackPy = Join-Path $PSScriptRoot 'stack.py'
 if (-not $args.Count) { throw 'Usage: .\safe-ai.ps1 <codex|claude|agy> [args...]' }
-if (-not (Test-Path -LiteralPath $bundle)) { throw 'Missing CA bundle. Start the stack first (stack.py start).' }
+$launchJson = & $python $stackPy agent-env --agent-env json
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$launch = $launchJson | ConvertFrom-Json
+$bundle = $launch.bundle
+if (-not $launch.proxy -or -not $bundle -or -not (Test-Path -LiteralPath $bundle)) {
+    throw 'Could not read proxy settings or CA bundle. Start the stack first (stack.py start).'
+}
 
 $settings = @{
-    HTTP_PROXY = 'http://127.0.0.1:8080'
-    HTTPS_PROXY = 'http://127.0.0.1:8080'
+    HTTP_PROXY = $launch.proxy
+    HTTPS_PROXY = $launch.proxy
     NO_PROXY = 'localhost,127.0.0.1'
     NODE_EXTRA_CA_CERTS = $bundle
     SSL_CERT_FILE = $bundle

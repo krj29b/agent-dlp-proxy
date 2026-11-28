@@ -3,6 +3,8 @@
   "typeCheckingMode": "basic",
   "include": [
     "dlp",
+    "agent_dlp.py",
+    "runtime_config.py",
     "dlp_headroom_addon.py",
     "stack.py",
     "quality_gate.py",

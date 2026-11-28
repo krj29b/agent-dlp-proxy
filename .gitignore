@@ -12,3 +12,4 @@ __pycache__/
 logs/
 ca-bundle.pem
 dlp-policy.toml
+agent-dlp.toml

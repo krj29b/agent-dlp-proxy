@@ -3,10 +3,15 @@ import asyncio
 from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
+from io import StringIO
 import json
 import os
 from pathlib import Path
-from subprocess import Popen
+from shutil import copyfile, which
+from subprocess import Popen, run
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -22,6 +27,7 @@ from mitmproxy.proxy.layers import http as proxy_http
 from mitmproxy.proxy.layers.http._events import RequestData, RequestEndOfMessage, RequestHeaders
 from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 
+import agent_dlp
 from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
@@ -42,9 +48,245 @@ from dlp_headroom_addon import (
 )
 import stack
 from stack import format_dlp_stats, format_headroom_stats
+from runtime_config import DEFAULT_CONFIG, SNAPSHOT_ENV, ConfigError, child_runtime_config, load_runtime_config
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+class AgentCliTests(unittest.TestCase):
+    def test_help_and_version(self) -> None:
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as exit_info:
+            agent_dlp.main(["--help"])
+        self.assertEqual(exit_info.exception.code, 0)
+        self.assertIn("Start the protected stack", output.getvalue())
+        with redirect_stdout(output := StringIO()):
+            self.assertEqual(agent_dlp.main(["--version"]), 0)
+        self.assertRegex(output.getvalue(), r"^agent-dlp \d+\.\d+\.\d+\n$")
+
+    def test_rejects_invalid_invocations(self) -> None:
+        for args in ([], ["run", "unknown"], ["status"], ["stop", "--watch"]):
+            with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_info:
+                agent_dlp.main(args)
+            self.assertEqual(exit_info.exception.code, 2)
+
+    def test_management_delegates_and_keeps_stats_options(self) -> None:
+        lock = Mock(return_value=nullcontext())
+        with patch.multiple(stack, stack_lock=lock, start=Mock(), stop=Mock(), stats=Mock()):
+            self.assertEqual(agent_dlp.main(["start"]), 0)
+            self.assertEqual(agent_dlp.main(["stop"]), 0)
+            self.assertEqual(agent_dlp.main(["stats", "--watch", "--recent", "0"]), 0)
+            config = load_runtime_config()
+            cast(Mock, stack.start).assert_called_once_with(config)
+            cast(Mock, stack.stop).assert_called_once_with(config)
+            cast(Mock, stack.stats).assert_called_once_with(watch=2.0, recent=0, config=config)
+            self.assertEqual(lock.call_count, 2)
+
+    def test_invalid_stats_options_are_usage_errors(self) -> None:
+        for args in (["--watch", "nan"], ["--watch", "0"], ["--recent", "-1"]):
+            with self.subTest(args=args), redirect_stderr(StringIO()), patch.object(stack, "stats") as stats:
+                self.assertEqual(agent_dlp.main(["stats", *args]), 2)
+                stats.assert_not_called()
+
+    def test_run_preserves_arguments_environment_and_child_status(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            bundle = root / "ca-bundle.pem"
+            bundle.touch()
+            receipt = root / "agent.json"
+            code = (
+                "import json, os, sys; from pathlib import Path; "
+                "Path(sys.argv[1]).write_text(json.dumps([sys.argv[2:], os.environ['HTTPS_PROXY'], "
+                "os.environ['NODE_EXTRA_CA_CERTS']]), encoding='utf-8'); sys.exit(23)"
+            )
+            arguments = ["two words", "zażółć", "", 'a"b', "&|<>%!", "--", "/path with spaces"]
+            command = [sys.executable, "-c", code, str(receipt)]
+            with (patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+                  patch.object(agent_dlp, "_agent_command", return_value=command)):
+                options = ["--state-dir", str(root), "--proxy-port", "19080"]
+                self.assertEqual(agent_dlp.main([*options, "run", "codex", "--", *arguments]), 23)
+                config = cast(Mock, stack.ensure).call_args.args[0]
+                self.assertEqual(config.proxy_port, 19080)
+            self.assertEqual(
+                json.loads(receipt.read_text(encoding="utf-8")), [arguments, "http://127.0.0.1:19080", str(bundle)],
+            )
+
+    def test_launch_requires_agent_policy_and_ready_stack(self) -> None:
+        for error, status in ((PolicyError("Invalid policy"), 2), (RuntimeError("Stack unready"), 1)):
+            with (self.subTest(status=status), redirect_stderr(StringIO()),
+                  patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
+                  patch.multiple(stack, stack_lock=nullcontext, ensure=Mock(side_effect=error)),
+                  patch.object(agent_dlp.subprocess, "run") as launch):
+                self.assertEqual(agent_dlp.main(["run", "codex"]), status)
+                launch.assert_not_called()
+        with redirect_stderr(StringIO()), patch.object(agent_dlp, "which", return_value=None):
+            with patch.object(stack, "ensure") as ensure:
+                self.assertEqual(agent_dlp.main(["run", "codex"]), 127)
+                ensure.assert_not_called()
+
+    def test_missing_ca_bundle_and_interrupt(self) -> None:
+        with (tempfile.TemporaryDirectory() as folder, redirect_stderr(StringIO()),
+              patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
+              patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+              patch.object(agent_dlp.subprocess, "run", side_effect=KeyboardInterrupt) as launch):
+            args = ["--state-dir", folder, "run", "codex"]
+            self.assertEqual(agent_dlp.main(args), 1)
+            launch.assert_not_called()
+            (Path(folder) / "ca-bundle.pem").touch()
+            self.assertEqual(agent_dlp.main([*args, "--verbose"]), 130)
+            self.assertEqual(launch.call_args.args[0], ["codex", "--verbose"])
+
+    def test_windows_child_status_preserves_all_bits(self) -> None:
+        with (tempfile.TemporaryDirectory() as folder, patch.object(agent_dlp.sys, "platform", "win32"),
+              patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
+              patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0xC000013A))):
+            (Path(folder) / "ca-bundle.pem").touch()
+            self.assertEqual(agent_dlp.main(["--state-dir", folder, "run", "codex"]), -1073741510)
+
+    def test_windows_npm_shim_uses_direct_node_invocation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shim, node = root / "codex.cmd", root / "node.exe"
+            target = root / "node_modules" / "@openai" / "codex" / "bin" / "codex.js"
+            target.parent.mkdir(parents=True)
+            target.touch()
+            node.touch()
+            shim.write_text('@ECHO off\nendLocal & "%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\n',
+                            encoding="utf-8")
+            with patch.object(agent_dlp.sys, "platform", "win32"), patch.object(agent_dlp, "which", return_value=str(shim)):
+                self.assertEqual(agent_dlp._agent_command("codex"), [str(node), str(target)])
+                shim.write_text("@echo arbitrary batch command", encoding="utf-8")
+                with self.assertRaises(agent_dlp.AgentUnavailable):
+                    agent_dlp._agent_command("codex")
+
+    def test_bash_launchers_preserve_legacy_exit_and_arguments(self) -> None:
+        bash = which("bash")
+        if bash is None:
+            self.skipTest("Bash is unavailable")
+        with tempfile.TemporaryDirectory(prefix="dlp cli ") as folder:
+            root = Path(folder)
+            for name in ("agent-dlp.sh", "codex.sh", "run-agent.sh"):
+                launcher = root / name
+                copyfile(ROOT / name, launcher)
+                launcher.chmod(0o755)
+            for name, body in (
+                (".venv/bin/python", 'case "$2" in\n'
+                 'ensure) printf "%s\\n" http://127.0.0.1:19080 "$PWD/ca-bundle.pem"; exit 0;;\n'
+                 'stats) exit 0;;\nesac\nprintf "%s\\n" "$@"'),
+                ("bin/codex", '[[ "$HTTPS_PROXY" == http://127.0.0.1:19080 ]] || exit 99; printf "%s\\n" "$@"; exit 27'),
+            ):
+                executable = root / name
+                executable.parent.mkdir(parents=True, exist_ok=True)
+                executable.write_bytes(("#!/usr/bin/env bash\n" + body + "\n").encode("utf-8"))
+                executable.chmod(0o755)
+            (root / "ca-bundle.pem").touch()
+            env = dict(os.environ, PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}")
+            for script, args, status in (
+                ("codex.sh", ["two words", "zażółć", ""], 27),
+                ("agent-dlp.sh", ["--version"], 0),
+            ):
+                self._check_bash_launcher(bash, root, env, script, args, status)
+
+    def _check_bash_launcher(
+        self, bash: str, root: Path, env: dict[str, str], script: str, args: list[str], status: int,
+    ) -> None:
+        result = run([bash, script, *args], cwd=root, env=env, check=False, capture_output=True, encoding="utf-8")  # noqa: S603
+        self.assertEqual(result.returncode, status, result.stderr)
+        lines = result.stdout.splitlines()
+        if script == "agent-dlp.sh":
+            self.assertTrue(lines.pop(0).endswith("/agent_dlp.py"))
+        self.assertEqual(lines, args)
+
+
+class RuntimeConfigTests(unittest.TestCase):
+    def test_file_environment_and_cli_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            config_file = Path(folder) / "settings.toml"
+            config_file.write_text(
+                '[proxy]\nport=18000\n[headroom]\nopenai_port=18982\n[paths]\nstate_dir="żółte logi"\n',
+                encoding="utf-8",
+            )
+            config = load_runtime_config(
+                config_file=str(config_file), environ={"DLP_PROXY_PORT": "18001", "DLP_CA_DIR": "certs"},
+                overrides={"proxy_port": "18002"},
+            )
+            self.assertEqual(config.ports, (8781, 18982, 8783, 18002))
+            self.assertEqual(config.state_dir, ROOT / "żółte logi")
+            self.assertEqual(config.ca_dir, ROOT / "certs")
+            self.assertEqual(config.ca_bundle, config.state_dir / "ca-bundle.pem")
+            self.assertEqual(load_runtime_config(environ={"DLP_CONFIG_FILE": str(config_file)}).proxy_port, 18000)
+            env = {"DLP_CONFIG_FILE": str(config_file), "DLP_PROXY_PORT": "18001"}
+            self.assertEqual(load_runtime_config(environ=env).proxy_port, 18001)
+
+    def test_invalid_explicit_settings(self) -> None:
+        for values in (
+            {"proxy_port": "65536"}, {"mode": "dlp-only"}, {"proxy_port": "8781"},
+            {"startup_timeout_seconds": "infinity"}, {"shutdown_timeout_seconds": "0"},
+            {"state_dir": "\n"}, {"ca_dir": ""},
+        ):
+            with self.subTest(values=values), self.assertRaises(ConfigError):
+                load_runtime_config(environ={}, overrides=values)
+        with tempfile.TemporaryDirectory() as folder:
+            config_file = Path(folder) / "settings.toml"
+            with self.assertRaisesRegex(ConfigError, "missing"):
+                load_runtime_config(environ={}, config_file=str(config_file))
+            for invalid in ("[broken", "[proxy]\nport=true\n", "[proxy]\nunknown=1\n", "schema_version=true\n"):
+                with self.subTest(contents=invalid), self.assertRaises(ConfigError):
+                    config_file.write_text(invalid, encoding="utf-8")
+                    load_runtime_config(environ={}, config_file=str(config_file))
+
+    def test_child_uses_snapshot_for_addon_routes(self) -> None:
+        config = replace(DEFAULT_CONFIG, proxy_port=18000, openai_port=18982)
+        env = {SNAPSHOT_ENV: config.snapshot(), "DLP_PROXY_PORT": "invalid"}
+        with patch.dict(os.environ, env):
+            child = child_runtime_config()
+        self.assertEqual(child, config)
+        self.assertEqual(route("api.openai.com", "/v1/responses", child), 18982)
+        self.assertEqual(stack.service_commands(config)[-1][2][-1], "18000")
+        self.assertEqual(stack.service_environment(config)[SNAPSHOT_ENV], config.snapshot())
+
+    def test_config_show_has_only_effective_settings(self) -> None:
+        output = StringIO()
+        with redirect_stdout(output), patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic-credential"}):
+            self.assertEqual(agent_dlp.main(["--proxy-port", "18000", "config", "show", "--json"]), 0)
+        self.assertNotIn("synthetic-credential", output.getvalue())
+        data = json.loads(output.getvalue())
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["proxy_port"], 18000)
+
+    def test_active_config_change_requires_restart(self) -> None:
+        config = replace(DEFAULT_CONFIG, proxy_port=18000)
+        with (patch.object(stack, "_read_state", return_value=([], DEFAULT_CONFIG.fingerprint())),
+              patch.object(stack, "_owned_processes", return_value=[object()] * 4),
+              patch.object(stack, "ready") as ready, patch.object(stack, "start") as start):
+            with self.assertRaisesRegex(RuntimeError, "configuration changed"):
+                stack.ensure(config)
+            ready.assert_not_called()
+            start.assert_not_called()
+
+    def test_occupied_port_prevents_launch(self) -> None:
+        config = replace(DEFAULT_CONFIG, proxy_port=18000)
+        with (patch.object(stack, "_read_state", return_value=([], None)),
+              patch.object(stack, "listening", side_effect=lambda port: port == config.proxy_port),
+              patch.object(stack, "launch_services") as services):
+            with self.assertRaisesRegex(RuntimeError, "18000 is already in use"):
+                stack.start(config)
+            services.assert_not_called()
+
+    def test_process_state_accepts_legacy_records_and_rejects_invalid_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "processes.json"
+            with patch.object(stack, "STATE", state):
+                records = [{"pid": 10, "created": 10.5}]
+                state.write_text(json.dumps(records), encoding="utf-8")
+                self.assertEqual(stack._read_state(), (records, None))
+                state.write_text(json.dumps({"config": "fingerprint", "processes": records}), encoding="utf-8")
+                self.assertEqual(stack._read_state(), (records, "fingerprint"))
+                state.write_text('[{"pid": true, "created": 1}]', encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "Invalid stack process state"):
+                    stack._read_state()
 
 
 class FakeMessage:
@@ -185,20 +427,24 @@ class TransportTests(unittest.TestCase):
 
     def test_stack_ensure_starts_only_when_not_ready(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            with patch.object(stack, "ROOT", root), patch.object(stack, "ready", return_value=True), patch.object(stack, "start") as start_mock:
-                stack.ensure()
+            config = replace(DEFAULT_CONFIG, state_dir=Path(folder))
+            with (patch.object(stack, "_matching_processes", return_value=4),
+                  patch.object(stack, "ready", return_value=True), patch.object(stack, "start") as start_mock):
+                stack.ensure(config)
                 start_mock.assert_called_once()
-                (root / "ca-bundle.pem").write_text("cert", encoding="utf-8")
+                config.ca_bundle.write_text("cert", encoding="utf-8")
                 start_mock.reset_mock()
-                stack.ensure()
+                stack.ensure(config)
                 start_mock.assert_not_called()
 
     def test_stack_detects_exit_of_previously_ready_service(self) -> None:
         ready_child = cast(Popen[bytes], Mock(poll=Mock(side_effect=[None, 1])))
         pending_child = cast(Popen[bytes], Mock(poll=Mock(return_value=None)))
         children = [("openai", 8782, ready_child), ("mitmdump", 8080, pending_child)]
-        with patch.object(stack, "ready", side_effect=lambda port: port == 8782), patch.object(stack.time, "sleep"):
+        with (
+            patch.object(stack, "ready", side_effect=lambda port, config, timeout: port == 8782),
+            patch.object(stack.time, "sleep"),
+        ):
             with self.assertRaisesRegex(RuntimeError, "openai exited"):
                 stack.wait_until_ready(children)
 
@@ -1017,8 +1263,7 @@ class PolicyLoadingTests(unittest.TestCase):
                     with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
                         stack.start()
                     launch.assert_not_called()
-                (root / "ca-bundle.pem").touch()
-                with patch.object(stack, "ROOT", root), patch.object(stack, "ready", return_value=True):
+                with patch.object(stack, "is_ready", return_value=True):
                     with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
                         stack.ensure()
                 addon = DLP(root / "dlp-stats.json")
@@ -1061,6 +1306,8 @@ if __name__ == "__main__":
     tests.addTests(loader.loadTestsFromTestCase(CrossEventSseTests))
     tests.addTests(loader.loadTestsFromTestCase(DlpHookTests))
     if not args.transport_only:
+        tests.addTests(loader.loadTestsFromTestCase(AgentCliTests))
+        tests.addTests(loader.loadTestsFromTestCase(RuntimeConfigTests))
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
     if args.with_prose_ner:

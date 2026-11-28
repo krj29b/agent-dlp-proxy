@@ -178,7 +178,7 @@ fi
 cat <<'EOF'
 
 Done! Open a new terminal (or run `source ~/.bashrc`), then use:
-  safe-codex        # or safe-claude / safe-agy
-  safe-ai-stats     # live dashboard: safe-ai-stats --watch
-  safe-ai-stop
+  agent-dlp run codex      # or claude / agy
+  agent-dlp stats --watch
+  agent-dlp stop
 EOF

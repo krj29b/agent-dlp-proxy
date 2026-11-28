@@ -10,7 +10,6 @@ $ErrorActionPreference = 'Stop'
 $stackDir = $PSScriptRoot
 $python = Join-Path $stackDir '.venv\Scripts\python.exe'
 $stackPy = Join-Path $stackDir 'stack.py'
-$bundle = Join-Path $stackDir 'ca-bundle.pem'
 
 $cmd = Get-Command "$Agent.cmd" -ErrorAction SilentlyContinue
 if (-not $cmd) { $cmd = Get-Command "$Agent.exe" -ErrorAction SilentlyContinue }
@@ -20,16 +19,18 @@ if (-not $cmd) {
     exit 127
 }
 
-& $python $stackPy ensure
+$launchJson = & $python $stackPy ensure --agent-env json
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-if (-not (Test-Path -LiteralPath $bundle)) {
-    [Console]::Error.WriteLine("Missing CA bundle: $bundle")
+$launch = $launchJson | ConvertFrom-Json
+$bundle = $launch.bundle
+if (-not $launch.proxy -or -not $bundle -or -not (Test-Path -LiteralPath $bundle)) {
+    [Console]::Error.WriteLine('Could not read proxy settings or CA bundle.')
     exit 1
 }
 
 $settings = @{
-    HTTP_PROXY = 'http://127.0.0.1:8080'
-    HTTPS_PROXY = 'http://127.0.0.1:8080'
+    HTTP_PROXY = $launch.proxy
+    HTTPS_PROXY = $launch.proxy
     NO_PROXY = 'localhost,127.0.0.1'
     NODE_EXTRA_CA_CERTS = $bundle
     SSL_CERT_FILE = $bundle

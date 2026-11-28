@@ -11,6 +11,7 @@ fi
 
 mkdir -p "$bin_dir"
 chmod +x \
+    "$stack_dir/agent-dlp.sh" \
     "$stack_dir/run-agent.sh" \
     "$stack_dir/codex.sh" \
     "$stack_dir/claude.sh" \
@@ -33,6 +34,7 @@ EOF
     chmod +x "$dest"
 }
 
+install_sh_wrapper agent-dlp "$stack_dir/agent-dlp.sh"
 install_sh_wrapper safe-codex "$stack_dir/codex.sh"
 install_sh_wrapper safe-claude "$stack_dir/claude.sh"
 install_sh_wrapper safe-agy "$stack_dir/agy.sh"
@@ -68,6 +70,8 @@ if command -v cygpath >/dev/null 2>&1 && command -v powershell.exe >/dev/null 2>
     win_stack="$(cygpath -aw "$stack_dir")"
     win_bin="$(cygpath -aw "$bin_dir")"
 
+    printf '@echo off\r\nif not exist "%s\\.venv\\Scripts\\python.exe" (\r\n    >&2 echo agent-dlp: The DLP runtime is missing. Run ./install.sh.\r\n    exit /b 3\r\n)\r\n"%s\\.venv\\Scripts\\python.exe" "%s\\agent_dlp.py" %%*\r\n' \
+        "$win_stack" "$win_stack" "$win_stack" > "$bin_dir/agent-dlp.cmd"
     for agent in codex claude agy; do
         printf '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "%s\\run-agent.ps1" %s %%*\r\n' \
             "$win_stack" "$agent" > "$bin_dir/safe-$agent.cmd"
@@ -93,4 +97,4 @@ if command -v cygpath >/dev/null 2>&1 && command -v powershell.exe >/dev/null 2>
     '
 fi
 
-printf 'Installed wrappers in %s: safe-codex, safe-claude, safe-agy, safe-ai-stats, safe-ai-stop\n' "$bin_dir"
+printf 'Installed wrappers in %s: agent-dlp, safe-codex, safe-claude, safe-agy, safe-ai-stats, safe-ai-stop\n' "$bin_dir"
