@@ -30,6 +30,7 @@ from mitmproxy import http as mitm_http
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
 from benchmarks.token_metrics import prompt_units, shared_prefix
+from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, encode_stream, stream_contract
 from dlp_headroom_addon import DLP, ENDPOINTS, route
 from route_registry import load_route_registry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
@@ -204,6 +205,13 @@ def fixture_usage(path: str) -> dict[str, Any]:
     if path.endswith(":generateContent"):
         return {"usageMetadata": {"promptTokenCount": 16, "candidatesTokenCount": 3, "cachedContentTokenCount": 5}}
     return {"usage": {"input_tokens": 16, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 5}}}
+
+
+def provider_protocol_stream(path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+    payload = json.dumps(body)
+    placeholder = PLACEHOLDER.search(payload)
+    value = placeholder.group() if placeholder else CANARY if CANARY in payload else "missing fixture"
+    return "text/event-stream", encode_stream(TRANSCRIPTS[path](value))
 
 
 def fixture_sse(text: str) -> bytes:
@@ -460,6 +468,37 @@ def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_pro
 
 
 class FullStackTests(unittest.TestCase):
+    def test_provider_stream_protocols_in_all_modes(self) -> None:
+        for mode in Mode:
+            with running_stack(mode=mode, responder=provider_protocol_stream) as services:
+                for case in self._provider_stream_cases():
+                    with self.subTest(mode=mode, path=case.path, fixture_revision=REVISION):
+                        self._assert_provider_stream(services, case, mode)
+
+    def _provider_stream_cases(self) -> list[ProviderCase]:
+        cases = []
+        for case in provider_cases(CANARY):
+            if case.path.endswith(":generateContent"):
+                cases.append(replace(case, path=case.path.replace(":generateContent", ":streamGenerateContent") + "?alt=sse"))
+            else:
+                body = {**case.body, "stream": True}
+                if case.path.endswith("/chat/completions"):
+                    body["stream_options"] = {"include_usage": True}
+                cases.append(replace(case, body=body))
+        return cases
+
+    def _assert_provider_stream(self, services: RunningStack, case: ProviderCase, mode: Mode) -> None:
+        path = case.path.partition("?")[0]
+        with services.response(case) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+            actual = stream_contract(response.read())
+        self.assertTrue(actual == stream_contract(encode_stream(TRANSCRIPTS[path](CANARY))),
+                        "Stream events or reconstructed channels differ from the fixture")
+        upstream_path, upstream_body = services.provider.requests()[-1]
+        self.assertEqual(upstream_path, path)
+        self.assertEqual(CANARY in json.dumps(upstream_body), not mode.dlp_enabled)
+
     def test_offline_coding_task_fidelity(self) -> None:
         from benchmarks.coding_fidelity import run_fidelity
 

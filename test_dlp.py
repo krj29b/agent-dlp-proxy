@@ -36,6 +36,7 @@ from benchmarks.coding_tasks import TASKS, grade, respond
 import benchmarks.runner as benchmark_runner
 from benchmarks.token_cache import Session, loopback_session
 from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction, shared_prefix
+from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_contract
 import diagnostics
 from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
@@ -1382,6 +1383,22 @@ class CodeFirstScannerTests(unittest.TestCase):
 
 
 class CrossEventSseTests(unittest.TestCase):
+    def test_provider_transcripts_are_invariant_under_byte_fragmentation(self) -> None:
+        from itertools import pairwise
+
+        placeholder = "[REDACTED_SECRET_123456]"
+        original = 'fixture-☕-"quoted"'
+        for path, transcript in TRANSCRIPTS.items():
+            expected = stream_contract(encode_stream(transcript(original)))
+            for separator in (b"\n", b"\r\n"):
+                wire = encode_stream(transcript(placeholder), separator)
+                for seed in range(5):
+                    with self.subTest(path=path, separator=separator, seed=seed):
+                        stream = SSE({placeholder: original})
+                        offsets = (0, *range(1 + seed, len(wire), 11 + seed * 2), len(wire))
+                        restored = b"".join(stream(wire[left:right]) for left, right in pairwise(offsets))
+                        self.assertEqual(stream_contract(restored + stream(b"")), expected)
+
     @staticmethod
     def _parse_sse_events(wire: bytes) -> list[Any]:
         events: list[Any] = []
