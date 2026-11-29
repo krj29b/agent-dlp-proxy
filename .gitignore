@@ -9,6 +9,7 @@ __pycache__/
 .ruff_cache/
 .coverage*
 .build/
+.specs/
 logs/
 ca-bundle.pem
 dlp-policy.toml
