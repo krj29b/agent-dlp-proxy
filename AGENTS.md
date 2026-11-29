@@ -10,7 +10,7 @@
 - `run-agent.sh`, `run-agent.ps1`, `safe-ai.sh`, `safe-ai.ps1`, `install-wrappers.sh`, `*.sh` — agent launchers and PATH wrapper installers.
 - `test_dlp.py` — test suite (transport, mock mitmproxy hooks, canary round-trips, clean-code false positives, policy, ReDoS latency, benchmark harness).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venv/bin/python -m benchmarks.runner`).
-- `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps live in gitignored `.specs/` and RFCs in `.build/proposals/{pending,accepted}/`.
+- `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/` and `.specs/proposals/{pending,accepted}/`.
 - `quality_gate.py` — pre-commit quality gate runner.
 
 Environments:
