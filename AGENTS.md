@@ -10,7 +10,7 @@
 - `run-agent.sh`, `run-agent.ps1`, `safe-ai.sh`, `safe-ai.ps1`, `install-wrappers.sh`, `*.sh` — agent launchers and PATH wrapper installers.
 - `test_dlp.py` — test suite (transport, mock mitmproxy hooks, canary round-trips, clean-code false positives, policy, ReDoS latency, benchmark harness).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venv/bin/python -m benchmarks.runner`).
-- `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.build/plans/` and `.build/proposals/{pending,accepted}/`.
+- `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/` and `.specs/proposals/{pending,accepted}/`.
 - `quality_gate.py` — pre-commit quality gate runner.
 
 Environments:
@@ -33,7 +33,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - **Branching & PRs**: `main` is protected by an active GitHub ruleset (`Protect main` — requires a PR and all 19 CI checks on an up-to-date branch). Always cut a short-lived branch from `main` (`feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `chore/<topic>`) and open a pull request instead of committing or pushing directly to `main`.
 - **Commit messages**: Use Conventional Commits (`<type>(<scope>): <imperative summary>`, e.g., `feat(dlp): ...`, `fix(ci): ...`, `docs: ...`, `test(install): ...`, `chore(release): ...`; lowercase type/scope, `<= 72` chars, no trailing period, optional milestone ID in parentheses such as `(P2-03)`).
 - Check `DEAD_ENDS.md` (if present locally) before attempting non-obvious workarounds, and log any abandoned approach there so subsequent agents do not repeat it.
-- Check `.build/plans/` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`), and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
+- Check `.specs/` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`, `status.md`), and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
 - Run tests via `.venv`:
   - `.venv/bin/python test_dlp.py` (Windows: `.venv/Scripts/python.exe test_dlp.py`)
   - Add `--transport-only` for fast transport/hook checks.
