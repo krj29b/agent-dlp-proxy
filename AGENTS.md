@@ -31,6 +31,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 ## Workflow & testing
 
 - **Branching & PRs**: `main` is protected by an active GitHub ruleset (`Protect main` — requires a PR and all 19 CI checks on an up-to-date branch). Always cut a short-lived branch from `main` (`feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `chore/<topic>`) and open a pull request instead of committing or pushing directly to `main`.
+- **Commit messages**: Use Conventional Commits (`<type>(<scope>): <imperative summary>`, e.g., `feat(dlp): ...`, `fix(ci): ...`, `docs: ...`, `test(install): ...`, `chore(release): ...`; lowercase type/scope, `<= 72` chars, no trailing period, optional milestone ID in parentheses such as `(P2-03)`).
 - Check `DEAD_ENDS.md` (if present locally) before attempting non-obvious workarounds, and log any abandoned approach there so subsequent agents do not repeat it.
 - Check `.build/plans/` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`), and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
 - Run tests via `.venv`:
