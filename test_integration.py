@@ -29,6 +29,7 @@ from mitmproxy import certs
 from mitmproxy import http as mitm_http
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
+from benchmarks.token_metrics import prompt_units, shared_prefix
 from dlp_headroom_addon import DLP, ENDPOINTS, route
 from route_registry import load_route_registry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
@@ -77,10 +78,12 @@ class IntegrationDLP(DLP):
         super().__init__(unavailable / "dlp-stats.json" if unavailable.is_file() else None)
         self.events_path = folder / "addon-events.jsonl"
         self.probe = os.environ.get("DLP_TEST_PROTOCOL_PROBE") == "1"
+        self.measure_tokens = os.environ.get("DLP_TEST_MEASURE_TOKENS") == "1"
+        self.previous_prompts: dict[str, tuple[str, ...]] = {}
 
     def running(self) -> None:
         super().running()
-        if self.probe:
+        if self.probe or self.measure_tokens:
             marker = self.config.state_dir / "mitmdump.log"
             marker.write_text(self.config.mode.proxy_ready_message, encoding="utf-8")
 
@@ -95,6 +98,13 @@ class IntegrationDLP(DLP):
         with self.events_path.open("a", encoding="utf-8") as events:
             events.write(json.dumps({"phase": phase, "flow": flow.id, "active": flow.id in self.mappings, **fields}) + "\n")
 
+    def _measure_prompt(self, flow: mitm_http.HTTPFlow) -> None:
+        path = flow.request.path
+        units = prompt_units(json.loads(flow.request.raw_content or b"{}"))
+        prefix = shared_prefix(self.previous_prompts.get(path), units)
+        self.previous_prompts[path] = units
+        self._observe("post_dlp", flow, path=path, tokens=len(units), prefix=prefix)
+
     async def request(self, flow: mitm_http.HTTPFlow) -> None:
         if self.probe:
             request = flow.request
@@ -104,7 +114,9 @@ class IntegrationDLP(DLP):
                 events.write(json.dumps({"recognized": recognized, "accepted": recognized and flow.response is None}) + "\n")
             return
         await super().request(flow)
-        if flow.id in self.mappings:
+        if self.measure_tokens and flow.id in self.mappings:
+            self._measure_prompt(flow)
+        elif flow.id in self.mappings:
             # Retain only boundary assertions and identifiers, even for this synthetic traffic.
             data = (flow.request.raw_content or b"").decode()
             self._observe("sanitized", flow, raw=CANARY in data or OTHER_CANARY in data,
@@ -146,9 +158,10 @@ def provider_cases(text: str) -> tuple[ProviderCase, ...]:
 
 
 class MockProvider(ThreadingHTTPServer):
-    def __init__(self, *, quiet: bool = False) -> None:
+    def __init__(self, *, quiet: bool = False, token_fixture: bool = False) -> None:
         super().__init__(("127.0.0.1", 0), ProviderHandler)
         self.quiet = quiet
+        self.token_fixture = token_fixture
         self.lock = Lock()
         self.observed: list[tuple[str, dict[str, Any]]] = []
         self.release_stream = Event()
@@ -178,6 +191,17 @@ def fixture_response(path: str, text: str) -> dict[str, Any]:
     if path.endswith(":generateContent"):
         return {"candidates": [{"content": {"parts": [{"text": text}], "role": "model"}}]}
     return {"id": "resp_fixture", "object": "response", "status": "completed", "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}]}
+
+
+def fixture_usage(path: str) -> dict[str, Any]:
+    if path.endswith("/messages"):
+        return {"usage": {"input_tokens": 11, "output_tokens": 3, "cache_read_input_tokens": 5,
+                          "cache_creation_input_tokens": 0}}
+    if path.endswith("/chat/completions"):
+        return {"usage": {"prompt_tokens": 16, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 5}}}
+    if path.endswith(":generateContent"):
+        return {"usageMetadata": {"promptTokenCount": 16, "candidatesTokenCount": 3, "cachedContentTokenCount": 5}}
+    return {"usage": {"input_tokens": 16, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 5}}}
 
 
 def fixture_sse(text: str) -> bytes:
@@ -225,7 +249,10 @@ class ProviderHandler(BaseHTTPRequestHandler):
         elif body.get("stream"):
             content_type, content = "text/event-stream", fixture_sse(value)
         else:
-            content_type, content = "application/json", json.dumps(fixture_response(path, value)).encode()
+            response = fixture_response(path, value)
+            if self._provider.token_fixture:
+                response.update(fixture_usage(path))
+            content_type, content = "application/json", json.dumps(response).encode()
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
@@ -373,7 +400,7 @@ def wait_for_fixture(processes: list[tuple[str, int, Popen[bytes]]], config: Run
         stack.wait_until_ready(processes, config)
     except RuntimeError as exc:
         failed = [config.state_dir / f"{name}.log" for name, _, process in processes if process.poll() is not None]
-        diagnostics = "\n".join(path.read_text(encoding="utf-8", errors="replace")[-2000:] for path in failed)
+        diagnostics = "\n".join(path.read_text(encoding="utf-8", errors="replace")[-2000:] for path in failed if path.is_file())
         raise RuntimeError(f"{exc}\n{diagnostics}") from exc
 
 
@@ -381,11 +408,12 @@ def wait_for_fixture(processes: list[tuple[str, int, Popen[bytes]]], config: Run
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
     mode: Mode = Mode.COMBINED, trusted_upstream: bool = True, protocol_probe: bool = False,
-    routes_file: Path | None = None,
+    routes_file: Path | None = None, token_fixture: bool = False,
 ) -> Iterator[RunningStack]:
-    with tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp, MockProvider(quiet=protocol_probe) as provider:
+    quiet = protocol_probe or token_fixture
+    with tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp, MockProvider(quiet=quiet, token_fixture=token_fixture) as provider:
         folder = Path(temp)
-        config = fixture_config(folder, mode, stats_unavailable or protocol_probe, routes_file=routes_file)
+        config = fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file)
         upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts()) if mode == Mode.DLP_ONLY else None
         commands = local_services(config, provider.server_port, upstream_ca if trusted_upstream else None)
         thread = Thread(target=provider.serve_forever, daemon=True)
@@ -395,8 +423,9 @@ def running_stack(
             try:
                 env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds)
                 configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
+                env["DLP_TEST_MEASURE_TOKENS"] = str(int(token_fixture))
                 processes = stack.launch_services(
-                    commands, env, config, quiet=protocol_probe, cwd=folder if protocol_probe else stack.ROOT,
+                    commands, env, config, quiet=quiet, cwd=folder if quiet else stack.ROOT,
                     bounded_logs=False,
                 )
                 wait_for_fixture(processes, config)

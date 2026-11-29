@@ -32,6 +32,7 @@ import agent_dlp
 from benchmarks import accuracy
 from benchmarks.corpus import build_corpus, corpus_manifest
 import benchmarks.runner as benchmark_runner
+from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction, shared_prefix
 import diagnostics
 from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
@@ -1787,6 +1788,37 @@ class BenchmarkHarnessTests(unittest.TestCase):
             self.assertIn("Incompatible comparison", buf.getvalue())
 
 
+class TokenMetricTests(unittest.TestCase):
+    def test_estimates_compare_prompt_prefixes_without_generation_settings(self) -> None:
+        original = prompt_units({"input": "common prefix end", "max_output_tokens": 32})
+        same = prompt_units({"max_output_tokens": 64, "input": "common prefix end"})
+        changed = prompt_units({"input": "common prefix changed"})
+        self.assertEqual(original, same)
+        self.assertEqual(shared_prefix(original, same), len(original))
+        self.assertLess(shared_prefix(original, changed) or 0, len(original))
+        self.assertIsNone(shared_prefix(None, original))
+        self.assertIsNone(reduction(0, 0))
+        self.assertEqual(reduction(4, 5), -0.25)
+
+    def test_usage_normalizes_provider_shapes_and_keeps_missing_counts_unknown(self) -> None:
+        for path, response, expected in (
+            ("/v1/responses", {"usage": {"input_tokens": 12, "output_tokens": 2,
+                                         "input_tokens_details": {"cached_tokens": 4, "cache_write_tokens": 0}}},
+             Usage(12, 2, 4, 0, 8)),
+            ("/v1/chat/completions", {"usage": {"prompt_tokens": 12, "completion_tokens": 2}}, Usage(12, 2)),
+            ("/v1/messages", {"usage": {"input_tokens": 5, "output_tokens": 2,
+                                        "cache_read_input_tokens": 4, "cache_creation_input_tokens": 3}},
+             Usage(12, 2, 4, 3, 5)),
+            ("/v1/messages", {"usage": {"input_tokens": 0, "output_tokens": 0}}, Usage(None, 0, None, None, 0)),
+            ("/v1beta/models/gemini:generateContent", {"usageMetadata": {"promptTokenCount": 12,
+                                                                         "candidatesTokenCount": 2,
+                                                                         "cachedContentTokenCount": 0}}, Usage(12, 2, 0)),
+            ("/v1/responses", {"usage": {"input_tokens": True, "output_tokens": -1}}, Usage()),
+        ):
+            with self.subTest(path=path, expected=expected):
+                self.assertEqual(read_usage(path, response), expected)
+
+
 class DetectorAccuracyTests(unittest.TestCase):
     def test_corpus_annotations_and_layer_coverage(self) -> None:
         cases = accuracy.evaluation_corpus()
@@ -1908,6 +1940,7 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
         tests.addTests(loader.loadTestsFromTestCase(BenchmarkHarnessTests))
+        tests.addTests(loader.loadTestsFromTestCase(TokenMetricTests))
         tests.addTests(loader.loadTestsFromTestCase(DetectorAccuracyTests))
     if args.with_prose_ner:
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
