@@ -913,7 +913,7 @@ class DlpHookTests(unittest.TestCase):
                 FakeRequest(scheme="http"),
                 FakeRequest(port=8443),
                 FakeRequest(headers={"content-type": "text/plain"}),
-                FakeRequest(headers={"content-type": "application/json", "content-encoding": "gzip"}),
+                FakeRequest(headers={"content-type": "application/json", "content-encoding": "br"}),
                 with_trailers,
             ]
             for req in bad_cases:
@@ -936,7 +936,53 @@ class DlpHookTests(unittest.TestCase):
             self.assertIn("415 reasons:", rendered)
             self.assertIn("websocket_upgrade=1", rendered)
             self.assertIn("content_encoding=1", rendered)
-            self.assertNotIn("gzip", rendered)
+            self.assertNotIn("br", rendered)
+
+    def test_compressed_request_bodies_decompress_sanitize_and_block_bombs(self) -> None:
+        import gzip
+        import zlib
+        from backports import zstd as zstd_codec
+
+        secret = "sk-ant-api03-compressedBodyCanary1234567890"
+        raw_json = json.dumps({"input": f"key={secret}"}).encode("utf-8")
+        encoded_cases = [
+            ("gzip", gzip.compress(raw_json)),
+            ("deflate", zlib.compress(raw_json)),
+            ("zstd", zstd_codec.compress(raw_json)),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            for encoding_name, compressed in encoded_cases:
+                req = FakeRequest(
+                    headers={"content-type": "application/json", "content-encoding": encoding_name},
+                    content=compressed,
+                )
+                flow = FakeFlow(request=req)
+                asyncio.run(addon.request(cast(HTTPFlow, flow)))
+                self.assertIsNone(flow.response, encoding_name)
+                self.assertNotIn("content-encoding", req.headers)
+                self.assertNotIn(secret.encode(), req.content or b"")
+                self.assertIn(b"[REDACTED_SECRET_", req.content or b"")
+
+            bomb = gzip.compress(b"a" * (MAX_BODY + 1024))
+            bomb_req = FakeRequest(
+                headers={"content-type": "application/json", "content-encoding": "gzip"},
+                content=bomb,
+            )
+            bomb_flow = FakeFlow(request=bomb_req)
+            asyncio.run(addon.request(cast(HTTPFlow, bomb_flow)))
+            self.assertEqual(bomb_flow.response.status_code, 413)
+            self.assertNotIn(bomb_flow.id, addon.mappings)
+
+            zstd_bomb = zstd_codec.compress(b"a" * (MAX_BODY + 1024))
+            zstd_req = FakeRequest(
+                headers={"content-type": "application/json", "content-encoding": "zstd"},
+                content=zstd_bomb,
+            )
+            zstd_flow = FakeFlow(request=zstd_req)
+            asyncio.run(addon.request(cast(HTTPFlow, zstd_flow)))
+            self.assertEqual(zstd_flow.response.status_code, 413)
+            self.assertNotIn(zstd_flow.id, addon.mappings)
 
     def test_request_blocks_oversized_and_invalid_json(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

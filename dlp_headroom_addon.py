@@ -13,7 +13,9 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
 from typing import Any
+import zlib
 
+from backports import zstd as zstd_codec
 from mitmproxy import ctx, exceptions, http
 
 
@@ -35,6 +37,7 @@ STATS_FILE = DEFAULT_CONFIG.stats_file
 MAX_RECENT_EVENTS = 15
 MAX_EVENT_TOKENS = 8
 COMPRESSION_FLOW = "agent_dlp_compression_only"
+SUPPORTED_REQUEST_ENCODINGS = frozenset({"identity", "gzip", "deflate", "zstd"})
 
 
 class RequestOutcome(StrEnum):
@@ -167,13 +170,17 @@ def is_json(message):
     return mime == "application/json" or mime.endswith("+json")
 
 
+def request_encoding(request: http.Request) -> str:
+    return request.headers.get("content-encoding", "identity").strip().lower() or "identity"
+
+
 def is_supported_request(request: http.Request) -> bool:
     return (
         request.method == "POST"
         and is_json(request)
         and request.scheme == "https"
         and request.port == 443
-        and request.headers.get("content-encoding", "identity").strip().lower() == "identity"
+        and request_encoding(request) in SUPPORTED_REQUEST_ENCODINGS
     )
 
 
@@ -187,7 +194,7 @@ def rejection_reason(request: http.Request) -> str:
         return "transport"
     if not is_json(request):
         return "content_type"
-    if request.headers.get("content-encoding", "identity").strip().lower() != "identity":
+    if request_encoding(request) not in SUPPORTED_REQUEST_ENCODINGS:
         return "content_encoding"
     if request.trailers:
         return "trailers"
@@ -206,12 +213,43 @@ def classify_request(
     return outcome, port
 
 
-def _checked_body(body: bytes | None) -> bytes:
+def _decompress_zlib(body: bytes, wbits: int) -> bytes:
+    decompressor = zlib.decompressobj(wbits)
+    decoded = decompressor.decompress(body, MAX_BODY + 1)
+    if len(decoded) > MAX_BODY or decompressor.unconsumed_tail:
+        raise RequestTooLarge
+    decoded += decompressor.flush(MAX_BODY + 1 - len(decoded))
+    if len(decoded) > MAX_BODY:
+        raise RequestTooLarge
+    if not decompressor.eof:
+        raise ValueError("Truncated compressed request body")
+    return decoded
+
+
+def _decompress_zstd(body: bytes) -> bytes:
+    decompressor = zstd_codec.ZstdDecompressor()
+    decoded = decompressor.decompress(body, max_length=MAX_BODY + 1)
+    if len(decoded) > MAX_BODY or (not decompressor.eof and len(decoded) >= MAX_BODY):
+        raise RequestTooLarge
+    if not decompressor.eof:
+        raise ValueError("Truncated zstd request body")
+    return decoded
+
+
+def _checked_body(body: bytes | None, encoding: str = "identity") -> bytes:
     if body is None:
         raise ValueError("Missing DLP request body")
     if len(body) > MAX_BODY:
         raise RequestTooLarge
-    return body
+    if encoding == "identity":
+        return body
+    if encoding == "gzip":
+        return _decompress_zlib(body, 16 + zlib.MAX_WBITS)
+    if encoding == "deflate":
+        return _decompress_zlib(body, zlib.MAX_WBITS)
+    if encoding == "zstd":
+        return _decompress_zstd(body)
+    raise ValueError("Unsupported request encoding")
 
 
 def _json_body(body: bytes) -> dict[str, Any]:
@@ -221,8 +259,8 @@ def _json_body(body: bytes) -> dict[str, Any]:
     return payload
 
 
-def sanitize_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, dict[str, str]]:
-    clean, mapping = scanner.sanitize(_json_body(_checked_body(body)))
+def sanitize_request(scanner: Scanner, body: bytes | None, encoding: str = "identity") -> tuple[bytes, dict[str, str]]:
+    clean, mapping = scanner.sanitize(_json_body(_checked_body(body, encoding)))
     try:
         content = dump(clean)
         if len(content) > MAX_BODY:
@@ -239,8 +277,10 @@ def _discard_scan(task: asyncio.Task[tuple[bytes, dict[str, str]]]) -> None:
         mapping.clear()
 
 
-async def _scan_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, dict[str, str]]:
-    task = asyncio.create_task(asyncio.to_thread(sanitize_request, scanner, body))
+async def _scan_request(
+    scanner: Scanner, body: bytes | None, encoding: str = "identity",
+) -> tuple[bytes, dict[str, str]]:
+    task = asyncio.create_task(asyncio.to_thread(sanitize_request, scanner, body, encoding))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -250,6 +290,7 @@ async def _scan_request(scanner: Scanner, body: bytes | None) -> tuple[bytes, di
 
 
 def prepare_origin(request: http.Request, _port: int, content: bytes, _spec: RouteSpec | None = None) -> None:
+    request.headers.pop("content-encoding", None)
     request.content = content
     request.headers.pop("x-headroom-base-url", None)
     request.headers.pop("x-headroom-original-path", None)
@@ -306,7 +347,7 @@ class DLP:
             component = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
             self._reject(
                 flow, outcome, 415,
-                component + b" requires HTTPS POST with uncompressed JSON and no trailers",
+                component + b" requires HTTPS POST with JSON (identity/gzip/deflate/zstd) and no trailers",
                 reason=rejection_reason(request),
             )
             return
@@ -323,7 +364,7 @@ class DLP:
         request = flow.request
         flow.response = http.Response.make(422, b"Compression router could not process the request")
         try:
-            body = _checked_body(request.raw_content)
+            body = _checked_body(request.raw_content, request_encoding(request))
             await asyncio.to_thread(_json_body, body)
             self.forward(request, port, body, spec)
         except RequestTooLarge:
@@ -340,7 +381,7 @@ class DLP:
         flow.response = http.Response.make(422, b"DLP could not sanitize the request")
         mapping: dict[str, str] = {}
         try:
-            content, mapping = await _scan_request(scanner, request.raw_content)
+            content, mapping = await _scan_request(scanner, request.raw_content, request_encoding(request))
             endpoint = endpoint_label(request, spec, self.routes)
             self.forward(request, port, content, spec)
             self.mappings[flow.id] = mapping
