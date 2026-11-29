@@ -1,5 +1,6 @@
 """Core span types, conflict resolution, and single-pass masking."""
 
+from bisect import bisect_left
 from dataclasses import dataclass
 import re
 
@@ -37,10 +38,6 @@ def is_allowed(snippet: str, allow_terms: frozenset[str]) -> bool:
     return bool(non_empty) and all(part in allow_terms for part in non_empty)
 
 
-def _overlaps(candidate: Span, accepted: list[Span]) -> bool:
-    return any(candidate.start < other.end and other.start < candidate.end for other in accepted)
-
-
 def resolve_spans(text: str, spans: list[Span], allow_terms: frozenset[str]) -> list[Span]:
     """Filter allowlisted spans and greedily resolve overlaps by priority, score, and length."""
     candidates = []
@@ -51,11 +48,17 @@ def resolve_spans(text: str, spans: list[Span], allow_terms: frozenset[str]) -> 
             continue
         candidates.append(span)
     candidates.sort(key=lambda s: (-s.priority, -s.score, -(s.end - s.start), s.start))
+    starts: list[int] = []
     accepted: list[Span] = []
     for span in candidates:
-        if not _overlaps(span, accepted):
-            accepted.append(span)
-    accepted.sort(key=lambda s: s.start)
+        index = bisect_left(starts, span.start)
+        # Accepted spans are sorted and disjoint, so only the two neighbors can overlap.
+        if index > 0 and accepted[index - 1].end > span.start:
+            continue
+        if index < len(starts) and starts[index] < span.end:
+            continue
+        starts.insert(index, span.start)
+        accepted.insert(index, span)
     return accepted
 
 

@@ -292,6 +292,8 @@ Run `.venv/bin/python -m benchmarks.coding_fidelity` with both runtime environme
 
 These fixtures measure transport and semantic fidelity for scripted responses. Evidence about model task success requires separate paired model trials.
 
+The [performance regression qualification guide](docs/qualification/performance-regressions.md) documents the deterministic CI gate, versioned corpus baseline, and controlled timing comparison.
+
 ## Scope of protection
 
 - The filter covers HTTPS POST requests with JSON payloads only for the hosts and paths listed in [dlp_headroom_addon.py](dlp_headroom_addon.py). Unrecognized routes may pass through unfiltered. WebSocket traffic, traffic outside the proxy, and technical keys skipped during scanning fall outside the scope of protection.

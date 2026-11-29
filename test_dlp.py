@@ -37,11 +37,13 @@ import benchmarks.runner as benchmark_runner
 from benchmarks.token_cache import Session, loopback_session
 from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction, shared_prefix
 from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_contract
+from benchmarks.regression import assess_timing, run_smoke, smoke_result
 import diagnostics
 from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
 from dlp.prose import extract_prose_segments
+from dlp.types import PRIO_PII, PRIO_SECRET, Span, is_allowed, resolve_spans
 from dlp_headroom_addon import (
     DLP,
     DLPStats,
@@ -1725,6 +1727,52 @@ class PolicyLoadingTests(unittest.TestCase):
                 self.assertIsNone(addon.scanner)
 
 
+class RegressionGateTests(unittest.TestCase):
+    def test_deterministic_smoke(self) -> None:
+        self.assertEqual(run_smoke(), {"benchmark": {"status": "PASS", "failed_phases": []}, "stability": "PASS"})
+
+    def test_timing_classification_and_incompatible_manifest(self) -> None:
+        report = benchmark_runner.run_benchmarks(benchmark_runner.BenchmarkConfig(samples=1, warmup=1))
+        trial_ids = iter(range(100))
+
+        def trial(value: float) -> dict[str, Any]:
+            return {**report, "timestamp_utc": f"fixture-{next(trial_ids)}", "results": [
+                {**item, "phases": {phase: {**stats, "samples": 30, "ok": 30, "p95_ms": value}
+                                    for phase, stats in item["phases"].items()}}
+                for item in report["results"]
+            ]}
+
+        before = [trial(value) for value in (9.9, 10.0, 10.1)]
+        for values, expected in (((10, 10, 10), "PASS"), ((11.5, 12, 13), "FAIL"), ((10, 11, 12), "INCONCLUSIVE")):
+            with self.subTest(expected=expected):
+                self.assertEqual(assess_timing(before, [trial(value) for value in values], controlled=True)["status"], expected)
+        self.assertEqual(assess_timing([], before, controlled=True)["status"], "NOT_RUN")
+        self.assertEqual(assess_timing(before, before, controlled=False)["status"], "INCONCLUSIVE")
+        incompatible = {**report, "manifest": {}}
+        self.assertEqual(smoke_result(incompatible)["status"], "INCONCLUSIVE")
+        self.assertEqual(assess_timing(before, [incompatible] * 3, controlled=True)["status"], "INCONCLUSIVE")
+        self.assertEqual(smoke_result({**report, "results": []})["status"], "FAIL")
+
+    def test_span_resolver_matches_reference(self) -> None:
+        text = "allow exact secret " * 20
+        allow = frozenset({"allow"})
+        for offset in range(24):
+            starts = [(i * 37 + offset * 13) % len(text) for i in range(96)]
+            spans = [Span(start, start + (i + offset) % 12, f"K{i}", PRIO_SECRET if i % 3 else PRIO_PII, i % 4)
+                     for i, start in enumerate(starts)]
+            spans.extend((Span(0, 5, "ALLOW", PRIO_PII), Span(0, 5, "SECRET", PRIO_SECRET)))
+            self.assertEqual(resolve_spans(text, spans, allow), self._reference(text, spans, allow))
+
+    def _reference(self, text: str, spans: list[Span], allow: frozenset[str]) -> list[Span]:
+        candidates = [span for span in spans if span.end > span.start
+                      and (span.priority >= PRIO_SECRET or not is_allowed(text[span.start:span.end], allow))]
+        accepted: list[Span] = []
+        for span in sorted(candidates, key=lambda s: (-s.priority, -s.score, -(s.end - s.start), s.start)):
+            if not any(span.start < other.end and other.start < span.end for other in accepted):
+                accepted.append(span)
+        return sorted(accepted, key=lambda span: span.start)
+
+
 class BenchmarkHarnessTests(unittest.TestCase):
     def test_corpus_is_deterministic_and_manifest_verified(self) -> None:
         first = build_corpus(seed=42)
@@ -1987,6 +2035,7 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
         tests.addTests(loader.loadTestsFromTestCase(BenchmarkHarnessTests))
+        tests.addTests(loader.loadTestsFromTestCase(RegressionGateTests))
         tests.addTests(loader.loadTestsFromTestCase(TokenMetricTests))
         tests.addTests(loader.loadTestsFromTestCase(CodingFidelityTests))
         tests.addTests(loader.loadTestsFromTestCase(DetectorAccuracyTests))
