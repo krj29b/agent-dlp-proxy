@@ -43,7 +43,7 @@ class SampleResult:
     error_type: str = ""
 
 
-def _git_head_sha(root: Path = ROOT) -> str:
+def git_head_sha(root: Path = ROOT) -> str:
     head = root / ".git" / "HEAD"
     try:
         ref = head.read_text(encoding="utf-8").strip()
@@ -184,7 +184,7 @@ def run_benchmarks(config: BenchmarkConfig) -> dict[str, Any]:
     return {
         "schema_version": SCHEMA_VERSION,
         "timestamp_utc": datetime.now(UTC).isoformat(),
-        "git_sha": _git_head_sha(),
+        "git_sha": git_head_sha(),
         "environment": {
             "python": platform.python_version(),
             "platform": platform.platform(),
