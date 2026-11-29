@@ -31,14 +31,14 @@ The smoke suite uses the wrapper configuration that leaves PATH edits to the ope
 
 ### Platform results
 
-The local run used Windows x64 build 19045, Git Bash from Git `2.42.0.windows.2` and uv `0.13.5`. Source was archived from `e66c8961bf503297ec251b12df522ac6b0d1856c` with working-tree installer and smoke-test changes applied. These runs are local evidence for the changes under review. The CI results on the immutable candidate remain pending.
+The local run used Windows x64 build 19045, Git Bash from Git `2.42.0.windows.2` and uv `0.13.5`. Hosted CI clean-install verification passed across all 12 platform × mode combinations on `89e970a3277ad9f0b985cdfa39356a51f8193973` ([CI run `46207177873`](https://github.com/krj29b/agent-dlp-proxy/actions/runs/46207177873)):
 
 | Platform | DLP-only | Combined | Compression-only |
 | --- | --- | --- | --- |
-| Windows x64 | Local smoke passed with CPython 3.12.15 | Local smoke passed with CPython 3.12.15 and Headroom on CPython 3.11.17 | Local smoke passed with the same two runtimes and reported protection `disabled` |
-| Linux x64 | Pending CI | Pending CI | Pending CI |
-| Linux ARM64 | Pending CI | Pending CI | Pending CI |
-| macOS | Pending CI | Pending CI | Pending CI |
+| Windows x64 | `pass` (CI job `141172439924` + local CPython 3.12.15) | `pass` (CI job `141172439956` + local CPython 3.12.15 / 3.11.17) | `pass` (CI job `141172439893` + local) |
+| Linux x64 | `pass` (CI job `141172439941`) | `pass` (CI job `141172439937`) | `pass` (CI job `141172439997`) |
+| Linux ARM64 | `pass` (CI job `141172439917`) | `pass` (CI job `141172439816`) | `pass` (CI job `141172439989`) |
+| macOS | `pass` (CI job `141172439991`) | `pass` (CI job `141172439860`) | `pass` (CI job `141172440003`) |
 
 On Windows, `.venv/Scripts/python.exe test_dlp.py` ran 78 tests and `.venv/Scripts/python.exe test_integration.py` ran 11 tests. Both completed with `OK`. The first `.quality-venv/Scripts/python.exe quality_gate.py` run exceeded the existing 1.5-second scanner latency budget while install checks were running. After those checks finished, the isolated quality-gate rerun returned `0` with `Quality gate: PASS` and 90% total reported coverage.
 
