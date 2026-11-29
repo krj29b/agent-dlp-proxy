@@ -31,7 +31,10 @@ import psutil
 import agent_dlp
 from benchmarks import accuracy
 from benchmarks.corpus import build_corpus, corpus_manifest
+from benchmarks.coding_fidelity import parse_tool, run_task, summarize
+from benchmarks.coding_tasks import TASKS, grade, respond
 import benchmarks.runner as benchmark_runner
+from benchmarks.token_cache import Session, loopback_session
 from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction, shared_prefix
 import diagnostics
 from dlp.engine import walk
@@ -1788,6 +1791,33 @@ class BenchmarkHarnessTests(unittest.TestCase):
             self.assertIn("Incompatible comparison", buf.getvalue())
 
 
+class CodingFidelityTests(unittest.TestCase):
+    def test_fixtures_pass_on_direct_loopback(self) -> None:
+        with loopback_session(None, responder=respond) as session:
+            rows = [run_task(session, task, None) for task in TASKS]
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([row["outcome"] for row in rows], ["pass"] * 6)
+
+    def test_grader_rejects_unexpected_edits_and_tool_arguments(self) -> None:
+        self.assertEqual(grade(TASKS[0], {"edits": [{"path": "../outside.py"}]}), "patch_mismatch")
+        self.assertEqual(grade(TASKS[-1], {"name": "verify_fixture", "arguments": {}}), "invalid_tool_call")
+        with self.assertRaises(ValueError):
+            parse_tool(b'data: {"type":"response.output_item.added"}\n\n')
+
+    def test_timeout_and_incomplete_response_count_as_attempts(self) -> None:
+        def timeout(_case: object) -> tuple[int, bytes]:
+            raise TimeoutError
+
+        with loopback_session(None, responder=respond) as live:
+            session = Session(live.provider, timeout, list)
+            timed_out = run_task(session, TASKS[0], None)
+        self.assertEqual(timed_out["outcome"], "timeout")
+        summary = summarize([timed_out, {"task": "structured_edit", "outcome": "incomplete"}])
+        self.assertEqual(summary["completion_rate"], 0)
+        self.assertEqual(summary["timeout_rate"], 0.5)
+        self.assertIsNone(summary["invalid_tool_call_rate"])
+
+
 class TokenMetricTests(unittest.TestCase):
     def test_estimates_compare_prompt_prefixes_without_generation_settings(self) -> None:
         original = prompt_units({"input": "common prefix end", "max_output_tokens": 32})
@@ -1941,6 +1971,7 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
         tests.addTests(loader.loadTestsFromTestCase(BenchmarkHarnessTests))
         tests.addTests(loader.loadTestsFromTestCase(TokenMetricTests))
+        tests.addTests(loader.loadTestsFromTestCase(CodingFidelityTests))
         tests.addTests(loader.loadTestsFromTestCase(DetectorAccuracyTests))
     if args.with_prose_ner:
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
