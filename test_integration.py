@@ -1,6 +1,6 @@
 """Run the deployed proxy binaries against synthetic provider fixtures on loopback."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
@@ -158,10 +158,12 @@ def provider_cases(text: str) -> tuple[ProviderCase, ...]:
 
 
 class MockProvider(ThreadingHTTPServer):
-    def __init__(self, *, quiet: bool = False, token_fixture: bool = False) -> None:
+    def __init__(self, *, quiet: bool = False, token_fixture: bool = False,
+                 responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None) -> None:
         super().__init__(("127.0.0.1", 0), ProviderHandler)
         self.quiet = quiet
         self.token_fixture = token_fixture
+        self.responder = responder
         self.lock = Lock()
         self.observed: list[tuple[str, dict[str, Any]]] = []
         self.release_stream = Event()
@@ -244,7 +246,9 @@ class ProviderHandler(BaseHTTPRequestHandler):
         if scenario == "disconnect":
             self._hold_stream(value)
             return
-        if scenario == "malformed":
+        if self._provider.responder is not None:
+            content_type, content = self._provider.responder(path, body)
+        elif scenario == "malformed":
             content_type, content = "application/json", b"{malformed"
         elif body.get("stream"):
             content_type, content = "text/event-stream", fixture_sse(value)
@@ -409,9 +413,13 @@ def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
     mode: Mode = Mode.COMBINED, trusted_upstream: bool = True, protocol_probe: bool = False,
     routes_file: Path | None = None, token_fixture: bool = False,
+    responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
 ) -> Iterator[RunningStack]:
-    quiet = protocol_probe or token_fixture
-    with tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp, MockProvider(quiet=quiet, token_fixture=token_fixture) as provider:
+    quiet = protocol_probe or token_fixture or responder is not None
+    with (
+        tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp,
+        MockProvider(quiet=quiet, token_fixture=token_fixture, responder=responder) as provider,
+    ):
         folder = Path(temp)
         config = fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file)
         upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts()) if mode == Mode.DLP_ONLY else None
@@ -423,7 +431,7 @@ def running_stack(
             try:
                 env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds)
                 configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
-                env["DLP_TEST_MEASURE_TOKENS"] = str(int(token_fixture))
+                env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
                 processes = stack.launch_services(
                     commands, env, config, quiet=quiet, cwd=folder if quiet else stack.ROOT,
                     bounded_logs=False,
@@ -452,6 +460,15 @@ def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_pro
 
 
 class FullStackTests(unittest.TestCase):
+    def test_offline_coding_task_fidelity(self) -> None:
+        from benchmarks.coding_fidelity import run_fidelity
+
+        report = run_fidelity()
+        for mode, result in report["modes"].items():
+            for task in result["tasks"]:
+                with self.subTest(mode=mode, task=task["task"]):
+                    self.assertEqual(task["outcome"], "pass")
+
     def test_managed_lifecycle_is_idempotent_and_restarts_only_owned_services(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dlp-lifecycle-") as temp:
             folder = Path(temp)

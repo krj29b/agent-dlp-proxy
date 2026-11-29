@@ -61,12 +61,14 @@ class Session:
 
 
 @contextmanager
-def _session(mode: Mode | None) -> Iterator[Session]:
+def loopback_session(
+    mode: Mode | None, *, responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
+) -> Iterator[Session]:
     if mode is not None:
-        with running_stack(mode=mode, token_fixture=True) as services:
+        with running_stack(mode=mode, token_fixture=responder is None, responder=responder) as services:
             yield Session(services.provider, services.request, services.events)
         return
-    with MockProvider(quiet=True, token_fixture=True) as provider:
+    with MockProvider(quiet=True, token_fixture=responder is None, responder=responder) as provider:
         thread = Thread(target=provider.serve_forever, daemon=True)
         thread.start()
         try:
@@ -147,7 +149,7 @@ def run_token_cache() -> dict[str, Any]:
     cases = workload()
     modes: dict[str, list[dict[str, Any]]] = {}
     for mode in (None, *Mode):
-        with _session(mode) as session:
+        with loopback_session(mode) as session:
             modes[mode.value if mode is not None else "direct-stub"] = [
                 row for turns in cases for row in _measure_turns(session, turns, mode)
             ]
