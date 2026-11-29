@@ -2,7 +2,7 @@
 
 `agent-dlp-proxy` is a local, loopback-only DLP and token-compression proxy for CLI coding agents (`codex`, `claude`). Its core invariant is **DLP-before-compression**: sensitive values in supported HTTPS JSON requests are replaced with per-request placeholders inside `mitmdump` before the request ever reaches Headroom or an upstream model provider, and restored locally on the way back.
 
-For security assumptions and verified invariant evidence, see [THREAT_MODEL.md](THREAT_MODEL.md) and [p0-requirements.md](qualification/p0-requirements.md).
+For security assumptions and verified invariant evidence, see [threat-model.md](threat-model.md) and [p0-requirements.md](qualification/p0-requirements.md).
 
 ---
 
@@ -65,7 +65,7 @@ flowchart LR
 
 ## 2. Operating Modes and Route Scope
 
-Runtime modes are defined in [runtime_config.py](../runtime_config.py) (`Mode`):
+Runtime modes are defined in [runtime_config.py](../runtime_config.py) (`Mode`; see [ADR-001](adr/ADR-001-independent-operating-modes.md)):
 
 | Mode | DLP Scanning & Restoration | Headroom Compression | Upstream Transport |
 | --- | --- | --- | --- |
@@ -83,7 +83,7 @@ Runtime modes are defined in [runtime_config.py](../runtime_config.py) (`Mode`):
 | `api.openai.com` | `/v1/(?:chat/completions\|responses(?:/compact)?)` | `openai` (`:8782`) | `exact` |
 | `generativelanguage.googleapis.com` | `/v1(?:beta)?/models/[A-Za-z0-9_.-]+:(?:streamGenerateContent\|generateContent\|countTokens)` | `google` (`:8783`) | `gemini_model` |
 
-Operators can extend routes and agent names via declarative TOML route packs (`paths.routes_files` / `DLP_ROUTES_FILES`). Route packs are validated at startup (DNS hostnames only, no IPs or `localhost`, HTTPS port 443 origins, regex safety checks, max 64 routes / 32 agents). Invalid packs prevent stack readiness.
+Operators can extend routes and agent names via declarative TOML route packs (`paths.routes_files` / `DLP_ROUTES_FILES`). Route packs are validated at startup (DNS hostnames only, no IPs or `localhost`, HTTPS port 443 origins, regex safety checks, max 64 routes / 32 agents). Invalid packs prevent stack readiness. See [ADR-003](adr/ADR-003-route-registry-di.md) for the design rationale.
 
 ---
 
@@ -197,7 +197,7 @@ stateDiagram-v2
 
 - **Service logs (`service_runner.py`)**: Each managed service runs its console script entry point in-process behind `RollingLog`, capping Python stdout/stderr to two 1 MiB segments (`<service>.log` and `<service>.log.1`) opened afresh at launch.
 - **DLP statistics (`DLPStats`)**: Written atomically to `<state_dir>/dlp-stats.json`. Records only request counts, category totals, fixed endpoint labels, and up to 15 recent events (max 8 placeholder IDs each) — never raw values. Statistics write failures log one warning per process and never block or weaken request protection.
-- **Diagnostics (`diagnostics.py`)**: `agent-dlp doctor` validates runtime configuration, environments, ports, and (optionally) runs an isolated loopback protocol probe without retaining sensitive artifacts.
+- **Diagnostics (`diagnostics.py`)**: `agent-dlp doctor` validates runtime configuration, environments, ports, and (optionally) runs an isolated loopback protocol probe without retaining sensitive artifacts (see [ADR-002](adr/ADR-002-isolated-synthetic-diagnostics.md)).
 
 ---
 

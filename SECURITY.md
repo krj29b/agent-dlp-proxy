@@ -6,4 +6,4 @@ Open the [repository's Security tab](https://github.com/krj29b/agent-dlp-proxy/s
 
 In the private report, include the affected version or commit, platform, runtime profile, expected and observed behavior, and impact. Use synthetic data for any example. Keep real credentials, personal data, CA private keys, raw payloads, and restoration mappings out of the report and its attachments.
 
-See the [threat model](docs/THREAT_MODEL.md) for the project's protection boundary and verified coverage.
+See the [threat model](docs/threat-model.md) for the project's protection boundary and verified coverage.

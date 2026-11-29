@@ -146,7 +146,7 @@ def _optional_import(module_name: str) -> Any:
     except ImportError as exc:
         raise RuntimeError(
             f"Optional prose NER dependency '{module_name}' is not installed. "
-            "The optional prose NER profile is excluded from this release (see docs/DEPENDENCY_AUDIT.md)."
+            "The optional prose NER profile is excluded from this release (see docs/dependency-audit.md)."
         ) from exc
 
 

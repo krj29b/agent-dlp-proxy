@@ -23,7 +23,7 @@ The scanner in `dlp/` uses Python 3.12+'s standard library for its default layer
 1. **Layer 1 — Code-aware secrets (`dlp/secrets.py`)**: PEM private keys, provider-prefixed API tokens (OpenAI, Anthropic, AWS, GitHub, GitLab, GCP, Slack, Stripe, HuggingFace, PyPI, npm, SendGrid, Age, Vault), header-validated JWTs, `Authorization` headers, URI credentials, JSON `SECRET_KEYS`, and context-gated assignment secrets (`password`, `hasło`, `api_key`, etc.) with filters for type hints, null/env/call expressions, and Git/SHA hashes.
 2. **Layer 2 — Validated structured PII (`dlp/pii.py`)**: IPv4/IPv6 (masking private + public IPs while allowing loopback `127.0.0.0/8`, `0.0.0.0`, `::1`, RFC 5737/3849 documentation ranges, version strings, and `::` code slices), emails, ISO 7064 mod-97 IBANs, Luhn-validated credit cards, checksum-validated Polish `PESEL` and `NIP`, formatted phone numbers, Polish legal suffixes (`Sp. z o.o.`, `Sp. k.`, `Sp. j.`), and local OS usernames in home-directory paths (`C:\Users\<user>`, `/home/<user>`, `/Users/<user>`).
 3. **Layer 3 — Local policy (`dlp/policy.py`, `dlp-policy.toml`)**: Optional gitignored TOML policy file (see `dlp-policy.example.toml`) for custom `deny_terms`, `internal_domains`, multi-word-safe `allow_terms`, and toggles for private IPs / local usernames.
-4. **Layer 4 — Prose-only NER (`dlp/prose.py`, excluded from first qualified release)**: Kept in source behind `DLP_PROSE_NER=1` / `[prose_ner]`, but the `prose` packaging extra and `./install.sh --with-prose` are excluded from the first qualified release due to unresolved upstream Transformers/Optimum ONNX dependency advisories (see [dependency audit](docs/DEPENDENCY_AUDIT.md)).
+4. **Layer 4 — Prose-only NER (`dlp/prose.py`, excluded from first qualified release)**: Kept in source behind `DLP_PROSE_NER=1` / `[prose_ner]`, but the `prose` packaging extra and `./install.sh --with-prose` are excluded from the first qualified release due to unresolved upstream Transformers/Optimum ONNX dependency advisories (see [dependency audit](docs/dependency-audit.md)).
 
 Headroom disables telemetry and the Kompress model while keeping its other optimizations active.
 
@@ -31,7 +31,7 @@ Headroom disables telemetry and the Kompress model while keeping its other optim
 
 Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON API requests (`api.anthropic.com`, `api.openai.com`, and `generativelanguage.googleapis.com`). DLP scans eligible JSON string values before forwarding and restores matching placeholders in supported response fields for the corresponding request. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Consumer subscription OAuth routes (`chatgpt.com/backend-api/`) and Antigravity / Cloud Code Assist (`agy` / `v1internal`) are excluded from the built-in release; operators can attach custom gateways or external route packs explicitly via `paths.routes_files` (`DLP_ROUTES_FILES` / `--routes-files`). Detection depends on the enabled rules and can miss sensitive data or redact benign text.
 
-Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
+Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/threat-model.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
 
 ## Running the stack
 
@@ -68,7 +68,7 @@ agent-dlp --mode dlp-only run codex
 agent-dlp --mode compression-only config show
 ```
 
-All three modes use the same mapped HTTPS JSON API routes for the agents listed above. The local mock-provider suite verifies representative JSON routes for OpenAI, Anthropic, and Gemini, plus OpenAI Responses SSE in each mode. See the [threat model](docs/THREAT_MODEL.md#verified-coverage) for the platform and fixture limits.
+All three modes use the same mapped HTTPS JSON API routes for the agents listed above. The local mock-provider suite verifies representative JSON routes for OpenAI, Anthropic, and Gemini, plus OpenAI Responses SSE in each mode. See the [threat model](docs/threat-model.md#verified-coverage) for the platform and fixture limits.
 
 ### Command behavior and legacy wrappers
 
@@ -270,7 +270,7 @@ Output includes the selected mode and DLP protection separately. Compression-onl
 - `python test_dlp.py --transport-only` runs only transport and hook tests.
 - `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.
 - Run `.venv/bin/python test_integration.py` (or `.venv/Scripts/python.exe test_integration.py` on Windows) with both runtime environments installed to test the local TLS proxy and Headroom using synthetic requests. The integration suite uses temporary state, loopback ports, and a mock provider.
-- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyproject.toml`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/DEPENDENCY_AUDIT.md) for CI profiles and open findings.
+- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyproject.toml`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/dependency-audit.md) for CI profiles and open findings.
 - Run `./stats.sh` (or `python stack.py stats`) to inspect saved tokens, compression ratio, DLP redaction counts, and recent redacted placeholder tokens from `logs/dlp-stats.json` (timestamps, endpoints, categories, and placeholder tokens only, never secret values).
 
 ## Scope of protection

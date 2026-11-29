@@ -33,7 +33,7 @@ EOF
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
         --with-prose)
-            printf '%s\n' '--with-prose is excluded from this release due to unresolved upstream Transformers/Optimum ONNX advisories. See docs/DEPENDENCY_AUDIT.md.' >&2
+            printf '%s\n' '--with-prose is excluded from this release due to unresolved upstream Transformers/Optimum ONNX advisories. See docs/dependency-audit.md.' >&2
             exit 2
             ;;
         --with-quality) with_quality=1 ;;
