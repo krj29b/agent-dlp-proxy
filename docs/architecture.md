@@ -59,7 +59,7 @@ flowchart LR
 | --- | --- | --- |
 | `.venv` | 3.12+ | `agent-dlp` CLI, `stack.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
 | `.headroom-venv` | 3.11 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
-| `.quality-venv` | 3.12+ | Development and pre-commit checks (`quality_gate.py`, Ruff, Pyright, Radon, unref, coverage). |
+| `.quality-venv` | 3.12+ | Development and pre-commit checks (`quality_gate.py`, Ruff, Pyright, Radon, unref, coverage, import/link checks; see [ADR-004](adr/ADR-004-quality-gate-tier1.md)). |
 
 ---
 

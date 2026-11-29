@@ -152,10 +152,9 @@ class AgentCliTests(unittest.TestCase):
                   patch.object(agent_dlp.subprocess, "run") as launch):
                 self.assertEqual(agent_dlp.main(["run", "codex"]), status)
                 launch.assert_not_called()
-        with redirect_stderr(StringIO()), patch.object(agent_dlp, "which", return_value=None):
-            with patch.object(stack, "ensure") as ensure:
-                self.assertEqual(agent_dlp.main(["run", "codex"]), 127)
-                ensure.assert_not_called()
+        with redirect_stderr(StringIO()), patch.object(agent_dlp, "which", return_value=None), patch.object(stack, "ensure") as ensure:
+            self.assertEqual(agent_dlp.main(["run", "codex"]), 127)
+            ensure.assert_not_called()
 
     def test_missing_ca_bundle_and_interrupt(self) -> None:
         with (tempfile.TemporaryDirectory() as folder, redirect_stderr(StringIO()),
@@ -578,10 +577,12 @@ class LifecycleTests(unittest.TestCase):
     def test_shutdown_timeout_leaves_failed_registry(self) -> None:
         write_state(self.path, self._state(Phase.READY))
         service = Mock(children=Mock(return_value=[]))
-        with (patch.object(stack, "_owned_processes", return_value={42: service}),
-              patch.object(psutil, "wait_procs", return_value=([], [service]))):
-            with self.assertRaisesRegex(RuntimeError, "could not be stopped"):
-                stack.stop(self.config)
+        with (
+            patch.object(stack, "_owned_processes", return_value={42: service}),
+            patch.object(psutil, "wait_procs", return_value=([], [service])),
+            self.assertRaisesRegex(RuntimeError, "could not be stopped"),
+        ):
+            stack.stop(self.config)
         service.terminate.assert_called_once()
         service.kill.assert_called_once()
         self.assertEqual(read_state(self.path).failure, "STOP_FAILED")
@@ -601,9 +602,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
     def test_concurrent_lifecycle_operation_cannot_take_the_same_lock(self) -> None:
-        with stack.stack_lock():
-            with self.assertRaisesRegex(RuntimeError, "in progress"), stack.stack_lock():
-                self.fail("A competing lifecycle operation acquired the lock")
+        with stack.stack_lock(), self.assertRaisesRegex(RuntimeError, "in progress"), stack.stack_lock():
+            self.fail("A competing lifecycle operation acquired the lock")
 
     def test_status_json_keeps_mode_and_protection_separate(self) -> None:
         fake = replace(self.config, mode=Mode.COMPRESSION_ONLY)
@@ -616,7 +616,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_service_logs_retain_only_two_bounded_segments(self) -> None:
         log = self.path.with_name("service.log")
-        with (open(os.devnull, "wb") as sink, patch.object(service_runner, "LOG_LIMIT", 8192),
+        with (Path(os.devnull).open("wb") as sink, patch.object(service_runner, "LOG_LIMIT", 8192),
               service_runner.RollingLog(log, sink.fileno()) as data):
             self.assertTrue(data.writable())
             self.assertEqual(data.fileno(), sink.fileno())
@@ -782,9 +782,9 @@ class TransportTests(unittest.TestCase):
         with (
             patch.object(stack, "_service_ready", side_effect=lambda pid, port, config, timeout: port == 8782),
             patch.object(stack.time, "sleep"),
+            self.assertRaisesRegex(RuntimeError, "openai exited"),
         ):
-            with self.assertRaisesRegex(RuntimeError, "openai exited"):
-                stack.wait_until_ready(children)
+            stack.wait_until_ready(children)
 
     def test_recent_redactions_feed_caps_events_tokens_and_hides_values(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1458,9 +1458,9 @@ class CrossEventSseTests(unittest.TestCase):
         stream = SSE(mapping.copy())
         events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
         delta_text = "".join(ev["delta"] for ev in events if ev.get("type") == "response.output_text.delta")
-        done_text = [ev["text"] for ev in events if ev.get("type") == "response.output_text.done"][0]
+        done_text = next(ev["text"] for ev in events if ev.get("type") == "response.output_text.done")
         delta_args = "".join(ev["delta"] for ev in events if ev.get("type") == "response.function_call_arguments.delta")
-        done_args = [ev["arguments"] for ev in events if ev.get("type") == "response.function_call_arguments.done"][0]
+        done_args = next(ev["arguments"] for ev in events if ev.get("type") == "response.function_call_arguments.done")
         self.assertEqual(delta_text, f"Use {secret} now")
         self.assertEqual(done_text, f"Use {secret} now")
         self.assertEqual(json.loads(delta_args), {"pw": secret})
@@ -1562,9 +1562,18 @@ class PolicyLoadingTests(unittest.TestCase):
                     load_policy(root / "missing.toml")
 
     def test_unreadable_explicit_policy(self) -> None:
-        with patch.object(Path, "open", side_effect=PermissionError("private-path")):
-            with self.assertRaisesRegex(PolicyError, "^Explicit policy path: cannot read policy file$"):
-                load_policy(Path("private-path"))
+        with (
+            patch.object(Path, "open", side_effect=PermissionError("private-path")),
+            self.assertRaisesRegex(PolicyError, "^Explicit policy path: cannot read policy file$"),
+        ):
+            load_policy(Path("private-path"))
+
+    def test_example_policy_file_matches_current_schema(self) -> None:
+        example_path = Path(__file__).resolve().parent / "dlp-policy.example.toml"
+        loaded = load_policy(example_path)
+        self.assertTrue(loaded.mask_private_ips)
+        self.assertTrue(loaded.mask_local_usernames)
+        self.assertFalse(loaded.prose_ner.enabled)
 
     def test_invalid_policy_reports_only_safe_configuration_details(self) -> None:
         cases = (
@@ -1604,9 +1613,8 @@ class PolicyLoadingTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(load_policy(path).prose_ner, ProseNerConfig(True, 1.0, False, "custom-model"))
-            with patch.dict(os.environ, {"DLP_ONNX": "invalid"}):
-                with self.assertRaisesRegex(PolicyError, "DLP_ONNX must be a boolean"):
-                    load_policy(path)
+            with patch.dict(os.environ, {"DLP_ONNX": "invalid"}), self.assertRaisesRegex(PolicyError, "DLP_ONNX must be a boolean"):
+                load_policy(path)
             path.write_text("[prose_ner]\nenabled = 1", encoding="utf-8")
             with self.assertRaisesRegex(PolicyError, "prose_ner.enabled must be a boolean"):
                 load_policy(path)
@@ -1619,9 +1627,11 @@ class PolicyLoadingTests(unittest.TestCase):
                     with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
                         stack.start()
                     launch.assert_not_called()
-                with patch.object(stack, "status", return_value={"state": Phase.READY}):
-                    with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
-                        stack.ensure()
+                with (
+                    patch.object(stack, "status", return_value={"state": Phase.READY}),
+                    self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"),
+                ):
+                    stack.ensure()
                 addon = DLP(root / "dlp-stats.json")
                 with patch("builtins.print") as output:
                     with self.assertRaisesRegex(PolicyError, "DLP_POLICY_FILE.*missing"):
@@ -1756,6 +1766,9 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
     operational_keys = {*ENV_KEYS.values(), "DLP_CONFIG_FILE", SNAPSHOT_ENV}
     env = {key: value for key, value in os.environ.items() if key not in operational_keys}
-    with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, env, clear=True):
-        with patch.object(runtime_config, "DEFAULT_CONFIG_FILE", Path(folder) / "agent-dlp.toml"):
-            raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
+    with (
+        tempfile.TemporaryDirectory() as folder,
+        patch.dict(os.environ, env, clear=True),
+        patch.object(runtime_config, "DEFAULT_CONFIG_FILE", Path(folder) / "agent-dlp.toml"),
+    ):
+        raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())

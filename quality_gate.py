@@ -1,6 +1,7 @@
 """Run the project's static, type, coverage, script, and hygiene quality checks."""
 
 import argparse
+import ast
 from datetime import UTC, date, datetime
 import os
 from pathlib import Path
@@ -27,7 +28,9 @@ RUFF_LINT: dict[str, Any] = RUFF_CONFIG.get("lint", {})
 RUFF_PER_FILE_IGNORES: dict[str, tuple[str, ...]] = {
     file: tuple(codes) for file, codes in RUFF_LINT.get("per-file-ignores", {}).items()
 }
-MIN_BRANCH_COVERAGE = int(TOOL_CONFIG.get("coverage", {}).get("report", {}).get("fail_under", 85))
+MIN_BRANCH_COVERAGE = int(TOOL_CONFIG.get("coverage", {}).get("report", {}).get("fail_under", 80))
+MIN_CORE_BRANCH_COVERAGE = int(GATE_CONFIG.get("core_branch_coverage", 85))
+MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
 FORBIDDEN_TRACKED_RE = re.compile(r"(?i)(?:^|/)(?:dlp-policy\.toml|ca-bundle\.pem|mitmproxy-ca\.pem|logs/|\.mitmproxy/|.*\.key$)")
 UNREF_INLINE_RE = re.compile(r"#\s*unref:\s*ignore\[([^\]]+)\]")
 NOQA_INLINE_RE = re.compile(r"#[ \t]*noqa:[ \t]*([A-Z0-9, \t]+)")
@@ -194,7 +197,10 @@ def _run_shellcheck(shellcheck: str) -> bool:
 
 
 def _run_branch_coverage() -> bool:
-    print(f"\n[Coverage] Branch coverage >= {MIN_BRANCH_COVERAGE}%", flush=True)
+    print(
+        f"\n[Coverage] Core DLP >= {MIN_CORE_BRANCH_COVERAGE}%, combined >= {MIN_BRANCH_COVERAGE}%",
+        flush=True,
+    )
     runtime_py = venv_python(".venv")
     if not runtime_py.is_file():
         print("Runtime .venv not found; cannot run coverage.", file=sys.stderr)
@@ -213,10 +219,71 @@ def _run_branch_coverage() -> bool:
         if not ran:
             print("FAIL: test_dlp.py failed under coverage", file=sys.stderr)
             return False
-        report = run([str(runtime_py), "-m", "coverage", "report", f"--rcfile={PYPROJECT}"], env=env)
-        return _passed_proc(report)
+        core_report = run(
+            [
+                str(runtime_py), "-m", "coverage", "report", f"--rcfile={PYPROJECT}",
+                "--include=dlp/*,dlp_headroom_addon.py",
+                f"--fail-under={MIN_CORE_BRANCH_COVERAGE}",
+            ],
+            env=env,
+        )
+        total_report = run(
+            [str(runtime_py), "-m", "coverage", "report", f"--rcfile={PYPROJECT}"],
+            env=env,
+        )
+        return _passed_proc(core_report) and _passed_proc(total_report)
     finally:
         cov_file.unlink(missing_ok=True)
+
+
+def _file_top_imports(path: Path) -> list[tuple[int, str]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, alias.name.split(".", 1)[0]) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found.append((node.lineno, node.module.split(".", 1)[0]))
+    return found
+
+
+def check_import_boundaries() -> bool:
+    print("\n[Architecture] Zero-ML stdlib import boundary (dlp/)", flush=True)
+    allowed = sys.stdlib_module_names | {"dlp"}
+    violations: list[str] = []
+    for path in sorted((ROOT / "dlp").glob("*.py")):
+        if path.name == "prose.py":
+            continue
+        for lineno, module in _file_top_imports(path):
+            if module not in allowed:
+                violations.append(f"dlp/{path.name}:{lineno}: disallowed import '{module}'")
+    for item in violations:
+        print(f"FAIL: {item}")
+    if not violations:
+        print("PASS: default dlp/ scanning layers import stdlib and dlp.* only")
+    return not violations
+
+
+def check_doc_links() -> bool:
+    print("\n[Docs] Local Markdown link integrity", flush=True)
+    doc_files = [
+        *(ROOT / name for name in ("README.md", "SECURITY.md", "AGENTS.md") if (ROOT / name).is_file()),
+        *sorted((ROOT / "docs").rglob("*.md")),
+    ]
+    broken: list[str] = []
+    for doc in doc_files:
+        text = doc.read_text(encoding="utf-8")
+        for match in MD_LINK_RE.finditer(text):
+            target = match.group(1).strip()
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            if not (doc.parent / target).resolve().exists():
+                broken.append(f"{doc.relative_to(ROOT).as_posix()}: broken link -> {target}")
+    for item in broken:
+        print(f"FAIL: {item}")
+    if not broken:
+        print(f"PASS: {len(doc_files)} tracked Markdown file(s) have zero broken local links")
+    return not broken
 
 
 def check_repo_hygiene() -> bool:
@@ -363,6 +430,8 @@ def main() -> int:
         _run_pyright(tools["pyright"]),
         _run_shellcheck(tools["shellcheck"]),
         _run_branch_coverage(),
+        check_import_boundaries(),
+        check_doc_links(),
         check_exception_register(files),
         check_repo_hygiene(),
     ]
