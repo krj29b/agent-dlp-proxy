@@ -165,7 +165,7 @@ def _valid_card_prefix(digits: str) -> bool:
         return True
     if length == 15 and digits[:2] in {"34", "37"}:
         return True
-    return length == 16 and (digits.startswith("6011") or digits.startswith("65"))
+    return length == 16 and digits.startswith(("6011", "65"))
 
 
 def _valid_pesel(digits: str) -> bool:

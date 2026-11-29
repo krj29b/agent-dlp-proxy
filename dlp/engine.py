@@ -13,13 +13,13 @@ from dlp.secrets import scan_secrets
 from dlp.types import PRIO_LITERAL, Span, TOKEN, apply_spans, resolve_spans
 
 
-SKIP = frozenset(
-    "role type model id tool_use_id tool_call_id name mimeType function_call "
-    "tools tool_choice call_id status prompt_cache_key encrypted_content "
-    "service_tier truncation include previous_response_id conversation_id "
-    "cache_control stop_reason finish_reason object created_at usage effort verbosity "
-    "client_metadata internal_chat_message_metadata_passthrough access_programs reasoning".split()
-)
+SKIP = frozenset({
+    "role", "type", "model", "id", "tool_use_id", "tool_call_id", "name", "mimeType", "function_call",
+    "tools", "tool_choice", "call_id", "status", "prompt_cache_key", "encrypted_content",
+    "service_tier", "truncation", "include", "previous_response_id", "conversation_id",
+    "cache_control", "stop_reason", "finish_reason", "object", "created_at", "usage", "effort", "verbosity",
+    "client_metadata", "internal_chat_message_metadata_passthrough", "access_programs", "reasoning",
+})
 SECRET_KEYS = frozenset({"password", "passwd", "hasło", "haslo", "api_key", "apikey", "client_secret"})
 MAX_CACHE = 1024
 MAX_MAPPINGS = 8192

@@ -203,7 +203,7 @@ def launch_services(
     write_state(STATE, state)
     for name, port, command in services:
         if name != "mitmdump":
-            command = command + ["--port", str(port)]
+            command = [*command, "--port", str(port)]
         log_path = config.state_dir / f"{name}.log"
         if not quiet and bounded_logs:
             command = _bounded_command(name, command, log_path)
@@ -302,9 +302,9 @@ def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]
     common = [headroom, "proxy", "--host", LOOPBACK, "--no-telemetry",
               "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
     return [
-        ("anthropic", config.anthropic_port, common + ["--anthropic-api-url", "https://api.anthropic.com"]),
-        ("openai", config.openai_port, common + ["--openai-api-url", "https://api.openai.com"]),
-        ("google", config.google_port, common + ["--gemini-api-url", "https://generativelanguage.googleapis.com"]),
+        ("anthropic", config.anthropic_port, [*common, "--anthropic-api-url", "https://api.anthropic.com"]),
+        ("openai", config.openai_port, [*common, "--openai-api-url", "https://api.openai.com"]),
+        ("google", config.google_port, [*common, "--gemini-api-url", "https://generativelanguage.googleapis.com"]),
     ]
 
 

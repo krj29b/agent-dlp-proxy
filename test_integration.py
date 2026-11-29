@@ -156,7 +156,7 @@ class MockProvider(ThreadingHTTPServer):
         self.stream_finished = Event()
         self.auth_at_origin: list[tuple[str, bool]] = []
 
-    def handle_error(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+    def handle_error(self, request: Any, client_address: Any) -> None:
         if not self.quiet:
             super().handle_error(request, client_address)
 
@@ -193,7 +193,11 @@ def fixture_sse(text: str) -> bytes:
 
 
 class ProviderHandler(BaseHTTPRequestHandler):
-    server: MockProvider
+    @property
+    def _provider(self) -> MockProvider:
+        if not isinstance(self.server, MockProvider):
+            raise TypeError("Expected MockProvider server")
+        return self.server
 
     def log_message(self, format: str, *args: object) -> None:
         pass
@@ -201,7 +205,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # unref: ignore[unused-method]
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         path = self.path.partition("?")[0]
-        self.server.observe(
+        self._provider.observe(
             path, body, self.headers.get("Host", ""), self.headers.get("Authorization") == "Bearer integration-fixture",
         )
         payload = json.dumps(body)
@@ -211,7 +215,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
         )
         scenario = body.get("metadata", {}).get("scenario")
         if scenario == "stall":
-            self.server.release_stalled_request.wait(timeout=30)
+            self._provider.release_stalled_request.wait(timeout=30)
             return
         if scenario == "disconnect":
             self._hold_stream(value)
@@ -237,13 +241,13 @@ class ProviderHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(first)
         self.wfile.flush()
-        self.server.release_stream.wait(timeout=15)
+        self._provider.release_stream.wait(timeout=15)
         try:
             self.wfile.write(rest)
         except ConnectionError:
             return
         finally:
-            self.server.stream_finished.set()
+            self._provider.stream_finished.set()
 
 
 def enable_provider_tls(provider: MockProvider, folder: Path, hosts: Sequence[str] = tuple(ENDPOINTS)) -> Path:
@@ -673,9 +677,11 @@ class FullStackTests(unittest.TestCase):
         self.assertFalse(services.wait_for_cleanup(flow)["active"])
 
     def test_invalid_policy_prevents_partial_stack_readiness(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, r"(?s)mitmdump exited.*Unknown policy key"):
-            with running_stack(invalid_policy=True):
-                self.fail("Invalid policy let the stack become ready")
+        with (
+            self.assertRaisesRegex(RuntimeError, r"(?s)mitmdump exited.*Unknown policy key"),
+            running_stack(invalid_policy=True),
+        ):
+            self.fail("Invalid policy let the stack become ready")
 
     def test_external_route_pack_dlp_only_round_trip(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dlp-route-pack-") as temp:

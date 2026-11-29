@@ -61,7 +61,7 @@ def _git_head_sha(root: Path = ROOT) -> str:
 def _percentile(sorted_values: Sequence[float], ratio: float) -> float:
     if not sorted_values:
         return 0.0
-    index = min(len(sorted_values) - 1, max(0, int(round((len(sorted_values) - 1) * ratio))))
+    index = min(len(sorted_values) - 1, max(0, round((len(sorted_values) - 1) * ratio)))
     return round(sorted_values[index], 4)
 
 

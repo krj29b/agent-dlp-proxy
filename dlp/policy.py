@@ -13,10 +13,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ALLOW_TERMS = frozenset(
     word.lower()
     for word in (
-        "React Next.js Vue Angular Docker Kubernetes Postgres PostgreSQL MySQL MongoDB Redis "
-        "Linux macOS Windows Python TypeScript JavaScript Node Git GitHub AWS GCP Azure "
-        "Anthropic OpenAI Google Gemini Claude Codex Headroom"
-    ).split()
+        "React", "Next.js", "Vue", "Angular", "Docker", "Kubernetes", "Postgres", "PostgreSQL", "MySQL", "MongoDB", "Redis",
+        "Linux", "macOS", "Windows", "Python", "TypeScript", "JavaScript", "Node", "Git", "GitHub", "AWS", "GCP", "Azure",
+        "Anthropic", "OpenAI", "Google", "Gemini", "Claude", "Codex", "Headroom",
+    )
 )
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})

@@ -1,7 +1,7 @@
 """Resolve the checkout's operational settings independently of detection policy."""
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 import hashlib
 import json
@@ -70,7 +70,7 @@ class RuntimeConfig:
     startup_timeout_seconds: float = 120.0
     shutdown_timeout_seconds: float = 11.0
     state_dir: Path = ROOT / "logs"
-    ca_dir: Path = _default_ca_dir()
+    ca_dir: Path = field(default_factory=_default_ca_dir)
     routes_files: tuple[Path, ...] = ()
     routes: RouteRegistry = DEFAULT_ROUTES
 
