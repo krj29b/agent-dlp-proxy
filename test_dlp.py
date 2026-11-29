@@ -29,6 +29,8 @@ from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 import psutil
 
 import agent_dlp
+from benchmarks.corpus import build_corpus, corpus_manifest
+import benchmarks.runner as benchmark_runner
 import diagnostics
 from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
@@ -1628,6 +1630,89 @@ class PolicyLoadingTests(unittest.TestCase):
                 self.assertIsNone(addon.scanner)
 
 
+class BenchmarkHarnessTests(unittest.TestCase):
+    def test_corpus_is_deterministic_and_manifest_verified(self) -> None:
+        first = build_corpus(seed=42)
+        second = build_corpus(seed=42)
+        other = build_corpus(seed=99)
+        self.assertEqual([w.digest for w in first], [w.digest for w in second])
+        m1 = corpus_manifest(first, seed=42)
+        m2 = corpus_manifest(second, seed=42)
+        m3 = corpus_manifest(other, seed=99)
+        self.assertEqual(m1["manifest_digest"], m2["manifest_digest"])
+        self.assertNotEqual(m1["manifest_digest"], m3["manifest_digest"])
+        self.assertEqual(
+            [w.name for w in first],
+            [
+                "small_coding",
+                "multi_file_context",
+                "large_logs",
+                "repeated_turns",
+                "tool_call_json",
+                "sse_stream",
+                "concurrent_sessions",
+            ],
+        )
+
+    def test_runner_records_cold_warm_cached_and_excludes_sensitive_values(self) -> None:
+        workloads = build_corpus(seed=7)
+        with tempfile.TemporaryDirectory() as folder:
+            out_dir = Path(folder)
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = benchmark_runner.main([
+                    "--suite", "all", "--seed", "7", "--samples", "2", "--warmup", "1",
+                    "--output-dir", str(out_dir),
+                ])
+            self.assertEqual(rc, 0)
+            json_text = (out_dir / "benchmark-results.json").read_text(encoding="utf-8")
+            md_text = (out_dir / "benchmark-summary.md").read_text(encoding="utf-8")
+            report = json.loads(json_text)
+            self.assertEqual(report["schema_version"], benchmark_runner.SCHEMA_VERSION)
+            self.assertIn("harness_overhead_p50_ms", report)
+            by_name = {item["name"]: item for item in report["results"]}
+            self.assertEqual(set(by_name["small_coding"]["phases"]), {"cold", "warm", "cached"})
+            self.assertEqual(set(by_name["sse_stream"]["phases"]), {"warm"})
+            self.assertGreaterEqual(by_name["small_coding"]["phases"]["warm"]["redactions_last"], 2)
+            for workload in workloads:
+                for value in workload.synthetic_values:
+                    self.assertNotIn(value, json_text)
+                    self.assertNotIn(value, md_text)
+
+    def test_measure_sample_records_errors_and_timeouts(self) -> None:
+        err = benchmark_runner.measure_sample(lambda: (_ for _ in ()).throw(RuntimeError("boom")), 1.0)
+        self.assertEqual(err.outcome, "error")
+        self.assertEqual(err.error_type, "RuntimeError")
+
+        def slow() -> int:
+            time.sleep(0.015)
+            return 1
+
+        timeout_res = benchmark_runner.measure_sample(slow, 0.001)
+        self.assertEqual(timeout_res.outcome, "timeout")
+        self.assertEqual(timeout_res.error_type, "TimeoutExceeded")
+
+    def test_compare_reports_flags_incompatible_manifests_and_computes_deltas(self) -> None:
+        base_cfg = benchmark_runner.BenchmarkConfig(suite="sse", seed=11, samples=2, warmup=0)
+        base = benchmark_runner.run_benchmarks(base_cfg)
+        same = benchmark_runner.run_benchmarks(base_cfg)
+        comp_ok = benchmark_runner.compare_reports(base, same)
+        self.assertTrue(comp_ok["compatible"])
+        self.assertEqual(len(comp_ok["deltas"]), 1)
+
+        with tempfile.TemporaryDirectory() as folder:
+            base_file = Path(folder) / "base.json"
+            base_file.write_text(json.dumps(base), encoding="utf-8")
+            buf = StringIO()
+            with redirect_stdout(buf):
+                rc = benchmark_runner.main([
+                    "--suite", "sse", "--seed", "12", "--samples", "1", "--warmup", "0",
+                    "--compare", str(base_file),
+                ])
+            self.assertEqual(rc, 2)
+            self.assertIn("Incompatible comparison", buf.getvalue())
+
+
 class ProseNerTests(unittest.TestCase):
     def test_prose_ner_masks_names_in_prose_but_skips_code(self):
         policy = Policy(prose_ner=ProseNerConfig(enabled=True, threshold=0.80))
@@ -1666,6 +1751,7 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(LifecycleTests))
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
+        tests.addTests(loader.loadTestsFromTestCase(BenchmarkHarnessTests))
     if args.with_prose_ner:
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
     operational_keys = {*ENV_KEYS.values(), "DLP_CONFIG_FILE", SNAPSHOT_ENV}
