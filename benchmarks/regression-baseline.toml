@@ -1,0 +1,33 @@
+revision = 1
+source_commit = "b0148a0"
+report_schema = 1
+corpus_revision = 1
+seed = 20261129
+manifest_digest = "22d1c8dbc0c01f7706abd7f17edbae6067263c16c15b26531bf74bcffc765640"
+
+# Initial controlled-runner investigation budget.
+minimum_trials = 3
+minimum_warm_samples = 30
+p95_relative_tolerance = 0.10
+p95_absolute_ms = 0.25
+
+[redactions]
+"small_coding.cold" = 2
+"small_coding.warm" = 2
+"small_coding.cached" = 2
+"multi_file_context.cold" = 3
+"multi_file_context.warm" = 3
+"multi_file_context.cached" = 3
+"large_logs.cold" = 3
+"large_logs.warm" = 3
+"large_logs.cached" = 3
+"repeated_turns.cold" = 2
+"repeated_turns.warm" = 2
+"repeated_turns.cached" = 2
+"tool_call_json.cold" = 3
+"tool_call_json.warm" = 3
+"tool_call_json.cached" = 3
+"sse_stream.warm" = 0
+"concurrent_sessions.cold" = 12
+"concurrent_sessions.warm" = 12
+"concurrent_sessions.cached" = 12
