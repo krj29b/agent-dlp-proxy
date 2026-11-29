@@ -29,6 +29,7 @@ from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 import psutil
 
 import agent_dlp
+from benchmarks import accuracy
 from benchmarks.corpus import build_corpus, corpus_manifest
 import benchmarks.runner as benchmark_runner
 import diagnostics
@@ -1723,6 +1724,88 @@ class BenchmarkHarnessTests(unittest.TestCase):
             self.assertIn("Incompatible comparison", buf.getvalue())
 
 
+class DetectorAccuracyTests(unittest.TestCase):
+    def test_corpus_annotations_and_layer_coverage(self) -> None:
+        cases = accuracy.evaluation_corpus()
+        self.assertEqual(cases, accuracy.evaluation_corpus())
+        self.assertEqual(len({case.name for case in cases}), len(cases))
+        categories = {
+            span.category for case in cases if case.profile == "default" for span in case.expected
+        }
+        self.assertEqual(categories, accuracy.DEFAULT_CATEGORIES)
+        self.assertGreaterEqual(len({case.format for case in cases if not case.expected}), 8)
+        for case in cases:
+            with self.subTest(fixture=case.name):
+                cursor = 0
+                for span in case.expected:
+                    self.assertLessEqual(cursor, span.start)
+                    self.assertLess(span.start, span.end)
+                    self.assertLessEqual(span.end, len(case.text))
+                    cursor = span.end
+        marked = accuracy.fixture("example", "text", "é ⟦SECRET:abcd⟧!")
+        self.assertEqual(marked.text, "é abcd!")
+        self.assertEqual(marked.expected, (accuracy.Annotation(2, 6, "SECRET"),))
+        with self.assertRaisesRegex(ValueError, "malformed-case"):
+            accuracy.fixture("malformed-case", "text", "⟦SECRET:⟧")
+
+    def test_exact_and_overlap_matching_count_each_span_once(self) -> None:
+        span = accuracy.Annotation
+        expected = (span(0, 4, "A"), span(6, 10, "A"), span(12, 16, "B"))
+        predicted = (span(1, 9, "A"), span(10, 12, "A"), span(12, 16, "C"))
+        self.assertEqual(
+            accuracy.score_spans(expected, predicted, overlap=False),
+            {"A": accuracy.Counts(0, 2, 2), "B": accuracy.Counts(0, 0, 1), "C": accuracy.Counts(0, 1, 0)},
+        )
+        self.assertEqual(
+            accuracy.score_spans(expected, predicted, overlap=True),
+            {"A": accuracy.Counts(1, 1, 1), "B": accuracy.Counts(0, 0, 1), "C": accuracy.Counts(0, 1, 0)},
+        )
+        self.assertEqual(accuracy.Counts(2, 1, 2).scores(), {"precision": 2 / 3, "recall": 0.5, "f1": 4 / 7})
+        self.assertEqual(accuracy.Counts(0, 0, 1).scores(), {"precision": None, "recall": 0.0, "f1": 0.0})
+
+    def test_round_trip_preservation_and_policy_precedence(self) -> None:
+        suites = accuracy.run_accuracy()
+        evaluation, regression = suites["evaluation"], suites["regression"]
+        for row in regression.fixtures:
+            with self.subTest(fixture=row.name):
+                self.assertTrue(row.exact_spans)
+                self.assertTrue(row.round_trip)
+                self.assertEqual(row.changed, not row.clean)
+        for profile in evaluation.profiles.values():
+            self.assertEqual(profile["round_trip"], {"exact": profile["fixtures"], "total": profile["fixtures"]})
+            self.assertEqual(profile["clean"]["modified"], 0)
+        strict = evaluation.profiles["default"]["strict"]
+        self.assertEqual(set(strict["categories"]), accuracy.DEFAULT_CATEGORIES)
+        self.assertEqual(strict["micro"]["tp"], sum(cast("int", row["tp"]) for row in strict["categories"].values()))
+        recalls = [float(row["recall"] or 0) for row in strict["categories"].values()]
+        self.assertAlmostEqual(strict["macro"]["recall"] or 0, sum(recalls) / len(recalls))
+        rows = {row.name: row for row in evaluation.fixtures + regression.fixtures}
+        self.assertEqual(len(rows), len(evaluation.fixtures) + len(regression.fixtures))
+        self.assertEqual(rows["custom-overlap"].predicted_categories, ("POLICY_CONTACT",))
+        self.assertEqual(rows["policy-secret-priority"].predicted_categories, ("SECRET",))
+        self.assertFalse(rows["policy-toggle"].changed)
+        self.assertTrue(rows["tool-arguments"].round_trip)
+
+    def test_offline_reports_do_not_export_annotated_values(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()) as stdout:
+            self.assertEqual(accuracy.main(["--output-dir", folder]), 0)
+            raw_json = (Path(folder) / "accuracy-results.json").read_text(encoding="utf-8")
+            markdown = (Path(folder) / "accuracy-summary.md").read_text(encoding="utf-8")
+        reports = raw_json + markdown + stdout.getvalue()
+        for case in (*accuracy.evaluation_corpus(), *accuracy._regression_cases()):
+            with self.subTest(fixture=case.name):
+                for span in case.expected:
+                    value = case.text[span.start:span.end]
+                    self.assertFalse(value in reports)
+                    self.assertFalse(json.dumps(value, ensure_ascii=False)[1:-1] in reports)
+        report = json.loads(raw_json)
+        self.assertTrue(report["regression_passed"])
+        self.assertEqual(report["prose_ner"], "disabled")
+        self.assertEqual(report["suites"]["evaluation"]["revision"], accuracy.CORPUS_REVISIONS["evaluation"])
+        self.assertNotIn("[REDACTED_", reports)
+        self.assertIn("Overlapping spans", markdown)
+
+
 class ProseNerTests(unittest.TestCase):
     def test_prose_ner_masks_names_in_prose_but_skips_code(self):
         policy = Policy(prose_ner=ProseNerConfig(enabled=True, threshold=0.80))
@@ -1762,6 +1845,7 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
         tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
         tests.addTests(loader.loadTestsFromTestCase(BenchmarkHarnessTests))
+        tests.addTests(loader.loadTestsFromTestCase(DetectorAccuracyTests))
     if args.with_prose_ner:
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
     operational_keys = {*ENV_KEYS.values(), "DLP_CONFIG_FILE", SNAPSHOT_ENV}
