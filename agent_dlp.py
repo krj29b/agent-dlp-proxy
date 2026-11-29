@@ -99,6 +99,7 @@ def _agent_environment(config: RuntimeConfig) -> dict[str, str]:
     env.update(
         HTTP_PROXY=proxy, HTTPS_PROXY=proxy, NO_PROXY=f"localhost,{LOOPBACK}",
         NODE_EXTRA_CA_CERTS=bundle, SSL_CERT_FILE=bundle, REQUESTS_CA_BUNDLE=bundle,
+        CODEX_CA_CERTIFICATE=bundle,
     )
     if sys.platform != "win32":
         env.update(http_proxy=proxy, https_proxy=proxy, no_proxy=env["NO_PROXY"])

@@ -612,8 +612,13 @@ def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: in
     table, _ = render_table(headers, [row], align_right={0, 1, 2, 3, 4, 5})
     by_kind = data.get("by_kind", {})
     categories = ", ".join(f"{kind}={count}" for kind, count in sorted(by_kind.items())) or "none"
+    by_reason = data.get("rejected_by_reason", {})
+    reason_lines = (
+        [f"415 reasons: {', '.join(f'{reason}={count}' for reason, count in sorted(by_reason.items()))}"]
+        if by_reason else []
+    )
     recent = format_recent_redactions(data.get("recent", []), limit=recent_limit)
-    return ["DLP", *table, f"Categories: {categories}", *recent]
+    return ["DLP", *table, f"Categories: {categories}", *reason_lines, *recent]
 
 
 def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:

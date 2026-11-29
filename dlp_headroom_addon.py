@@ -82,6 +82,7 @@ class DLPStats:
             "requests": 0,
             "requests_with_redactions": 0,
             "rejected": 0,
+            "rejected_by_reason": {},
             "blocked": 0,
             "secrets_total": 0,
             "redactions_total": 0,
@@ -116,9 +117,12 @@ class DLPStats:
                 if len(recent) > MAX_RECENT_EVENTS:
                     del recent[:-MAX_RECENT_EVENTS]
 
-    def record_outcome(self, field: str) -> None:
+    def record_outcome(self, field: str, *, reason: str | None = None) -> None:
         with self._update():
             self.data[field] += 1
+            if field == RequestOutcome.REJECTED and reason:
+                reasons: dict[str, int] = self.data.setdefault("rejected_by_reason", {})
+                reasons[reason] = reasons.get(reason, 0) + 1
 
     @contextmanager
     def _update(self) -> Iterator[None]:
@@ -171,6 +175,23 @@ def is_supported_request(request: http.Request) -> bool:
         and request.port == 443
         and request.headers.get("content-encoding", "identity").strip().lower() == "identity"
     )
+
+
+def rejection_reason(request: http.Request) -> str:
+    """Return a fixed, sanitized 415 rejection category (never raw header values)."""
+    if request.headers.get("upgrade", "").strip().lower() == "websocket":
+        return "websocket_upgrade"
+    if request.method != "POST":
+        return "method"
+    if request.scheme != "https" or request.port != 443:
+        return "transport"
+    if not is_json(request):
+        return "content_type"
+    if request.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        return "content_encoding"
+    if request.trailers:
+        return "trailers"
+    return "unsupported"
 
 
 def classify_request(
@@ -283,7 +304,11 @@ class DLP:
             return
         if outcome is RequestOutcome.REJECTED:
             component = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
-            self._reject(flow, outcome, 415, component + b" requires HTTPS POST with uncompressed JSON and no trailers")
+            self._reject(
+                flow, outcome, 415,
+                component + b" requires HTTPS POST with uncompressed JSON and no trailers",
+                reason=rejection_reason(request),
+            )
             return
         spec = self.routes.match(request.host, request.path)
         if outcome is RequestOutcome.COMPRESSION_ONLY:
@@ -331,10 +356,12 @@ class DLP:
                 self.mappings.pop(flow.id, None)
                 mapping.clear()
 
-    def _reject(self, flow: http.HTTPFlow, outcome: RequestOutcome, status: int, message: bytes) -> None:
+    def _reject(
+        self, flow: http.HTTPFlow, outcome: RequestOutcome, status: int, message: bytes, *, reason: str | None = None,
+    ) -> None:
         flow.response = http.Response.make(status, message)
         if self.config.mode.dlp_enabled:
-            self.stats.record_outcome(outcome)
+            self.stats.record_outcome(outcome, reason=reason)
 
     def __init__(self, stats_file: Path | None = None, routes: RouteRegistry | None = None) -> None:
         self.scanner: Scanner | None = None

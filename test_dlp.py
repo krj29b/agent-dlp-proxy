@@ -908,6 +908,7 @@ class DlpHookTests(unittest.TestCase):
             with_trailers = FakeRequest()
             with_trailers.trailers = {"x-extra": "sample"}
             bad_cases = [
+                FakeRequest(method="GET", headers={"upgrade": "websocket"}),
                 FakeRequest(method="GET"),
                 FakeRequest(scheme="http"),
                 FakeRequest(port=8443),
@@ -920,6 +921,22 @@ class DlpHookTests(unittest.TestCase):
                 asyncio.run(addon.request(cast(HTTPFlow, flow)))
                 self.assertEqual(flow.response.status_code, 415)
             self.assertEqual(addon.stats.data["rejected"], len(bad_cases))
+            self.assertEqual(
+                addon.stats.data["rejected_by_reason"],
+                {
+                    "websocket_upgrade": 1,
+                    "method": 1,
+                    "transport": 2,
+                    "content_type": 1,
+                    "content_encoding": 1,
+                    "trailers": 1,
+                },
+            )
+            rendered = "\n".join(stack.format_dlp_stats(addon.stats.path))
+            self.assertIn("415 reasons:", rendered)
+            self.assertIn("websocket_upgrade=1", rendered)
+            self.assertIn("content_encoding=1", rendered)
+            self.assertNotIn("gzip", rendered)
 
     def test_request_blocks_oversized_and_invalid_json(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
