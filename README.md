@@ -16,6 +16,8 @@ CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
 
 See [docs/architecture.md](docs/architecture.md) for the component topology, request/SSE restoration flow, and stack lifecycle diagrams.
 
+For a tagged installation, follow the [release verification and versioning guide](docs/release-verification.md) before extracting the source archive.
+
 ## Protection Layers
 
 The scanner in `dlp/` uses Python 3.12+'s standard library for its default layers (instant startup, no ML dependencies required):

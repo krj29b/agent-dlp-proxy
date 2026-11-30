@@ -57,6 +57,8 @@
 
 ## 4. Reconstructing and Verifying `v0.2.0`
 
+This historical baseline predates signed build provenance. Subsequent tags built by the P3-02 workflow carry a checksum manifest and Sigstore bundle. Verification commands and the archive installation procedure are in the [release verification guide](../release-verification.md).
+
 ```bash
 git clone https://github.com/krj29b/agent-dlp-proxy.git
 cd agent-dlp-proxy
