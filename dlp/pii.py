@@ -21,7 +21,7 @@ IPV6_DOC_NET = ipaddress.IPv6Network("2001:db8::/32")
 IPV6_TWO_COLON_PREFIXES = ("fe80::", "fc", "fd", "20", "24", "26", "28", "2a", "2c")
 
 EMAIL_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24})(?![A-Za-z0-9._%+-])"
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24})(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])"
 )
 IGNORED_EMAIL_DOMAINS = frozenset({
     "example.com", "example.org", "example.net", "localhost", "test.local", "users.noreply.github.com",

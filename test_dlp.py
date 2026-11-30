@@ -1299,6 +1299,34 @@ class CodeFirstScannerTests(unittest.TestCase):
                 self.assertEqual(mapping, {}, f"Unexpected redactions for: {sample}")
                 self.assertEqual(masked["text"], sample)
 
+    def test_email_followed_by_sentence_punctuation_is_masked(self):
+        canary = "a.kowalski" + "@" + "company-canary.pl"
+        samples = [
+            f"The user's email address is {canary}. Use this address only for attribution.",
+            f"Contact {canary}.",
+            f"Contact {canary}..",
+            f"Contact {canary}.\nNext line",
+            f"Contact ({canary}).",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample[-30:]):
+                masked, mapping = self.scanner.sanitize({"text": sample})
+                self.assertNotIn(canary, masked["text"])
+                self.assertEqual(list(mapping.values()), [canary])
+                self.assertEqual(restore_json(masked, mapping), {"text": sample})
+
+    def test_email_like_dotted_suffix_is_not_truncated(self):
+        canary = "ops" + "@" + "company-canary.pl"
+        masked, mapping = self.scanner.sanitize({"text": f"host {canary}.internal and {canary}.v2"})
+        self.assertEqual(list(mapping.values()), [f"{canary}.internal"])
+        self.assertIn(f"{canary}.v2", masked["text"])
+
+    def test_email_trailing_dot_scan_latency(self):
+        payload = "a" * 64 + "@" + ".".join(["b" * 63] * 200) + "." * 5000
+        started = time.perf_counter()
+        self.scanner.sanitize({"text": payload})
+        self.assertLess(time.perf_counter() - started, 1.0)
+
     def test_clean_code_corpus_zero_false_positives(self):
         corpus_files = [
             ROOT / "dlp_headroom_addon.py",
