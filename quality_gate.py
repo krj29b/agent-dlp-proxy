@@ -186,7 +186,7 @@ def _run_pyright(pyright: str) -> bool:
 
 def _run_shellcheck(shellcheck: str) -> bool:
     print("\n[ShellCheck] *.sh", flush=True)
-    scripts = sorted(path.name for path in ROOT.glob("*.sh"))
+    scripts = sorted(str(path.relative_to(ROOT)) for base in (ROOT, ROOT / "scripts") for path in base.glob("*.sh"))
     if not scripts:
         print("PASS: no shell scripts found")
         return True

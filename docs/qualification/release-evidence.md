@@ -14,8 +14,8 @@
 
 | Input | Role | SHA-256 |
 | --- | --- | --- |
-| [constraints/dlp.txt](../../constraints/dlp.txt) | Universal constraint file for `.venv` (Python 3.12+) | `8124fb4b3cbb248d5fa9498a173515ad673e176ad5662437196c8000e0e3da9e` |
-| [constraints/headroom.txt](../../constraints/headroom.txt) | Universal constraint file for `.headroom-venv` (Python 3.11) | `4dc1f275118382a5fe74562d409b99efcfc359136c264c3f9e3d51aa82be6e30` |
+| [constraints/dlp.txt](https://github.com/krj29b/agent-dlp-proxy/blob/32f9f1ba0ae61d75a4d4a397d858b73cbe2c1251/constraints/dlp.txt) | Universal constraint file for `.venv` (Python 3.12+) | `8124fb4b3cbb248d5fa9498a173515ad673e176ad5662437196c8000e0e3da9e` |
+| [constraints/headroom.txt](https://github.com/krj29b/agent-dlp-proxy/blob/32f9f1ba0ae61d75a4d4a397d858b73cbe2c1251/constraints/headroom.txt) | Universal constraint file for `.headroom-venv` (Python 3.11) | `4dc1f275118382a5fe74562d409b99efcfc359136c264c3f9e3d51aa82be6e30` |
 
 ### Retained CI resolved-package inventories (`run 46489771595`)
 

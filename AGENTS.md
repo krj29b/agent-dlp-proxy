@@ -51,13 +51,13 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
 - **Repo hygiene**: required sensitive patterns in `.gitignore` and zero tracked secret/CA/log artifacts
 
-Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit` and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the default, prose-enabled, and Headroom runtime profiles in separate jobs.
+Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit` and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the default and Headroom runtime profiles in separate jobs.
 
 Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].dev`).
 
 ```bash
 uv venv --python 3.12 .quality-venv
-uv pip install --python .quality-venv/bin/python --group dev
+uv pip sync --require-hashes --only-binary :all: --strict --python .quality-venv/bin/python constraints/quality.txt
 .quality-venv/bin/python quality_gate.py
 ```
 
