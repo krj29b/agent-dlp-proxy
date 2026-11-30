@@ -1,6 +1,6 @@
 [project]
 name = "agent-dlp-proxy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local code-first DLP and token-compression proxy stack for CLI coding agents"
 readme = "README.md"
 license = { file = "LICENSE" }
