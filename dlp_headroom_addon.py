@@ -161,11 +161,11 @@ def route(host: str, path: str, config: RuntimeConfig = DEFAULT_CONFIG, routes: 
     return config.headroom[spec.backend] if spec is not None else None
 
 
-def content_type(message):
+def content_type(message: http.Message) -> str:
     return message.headers.get("content-type", "").partition(";")[0].lower().strip()
 
 
-def is_json(message):
+def is_json(message: http.Message) -> bool:
     mime = content_type(message)
     return mime == "application/json" or mime.endswith("+json")
 
@@ -425,23 +425,27 @@ class DLP:
             flow.response.headers.pop("content-length", None)
             flow.response.stream = SSE(self.mappings[flow.id])
 
-    def response(self, flow):
+    def response(self, flow: http.HTTPFlow) -> None:
         mapping = self.mappings.pop(flow.id, None)
-        if not mapping or flow.response.stream:
+        response = flow.response
+        if not mapping or response is None or response.stream:
             return
         try:
-            if is_json(flow.response):
-                payload = json.loads(flow.response.get_content())
-                flow.response.content = dump(restore_json(payload, mapping))
-            elif content_type(flow.response) == "text/event-stream":
+            if is_json(response):
+                payload = json.loads(response.get_content() or b"")
+                response.content = dump(restore_json(payload, mapping))
+            elif content_type(response) == "text/event-stream":
+                body = response.get_content()
+                if body is None:
+                    raise ValueError("Missing SSE response body")
                 stream = SSE(mapping)
-                flow.response.content = stream(flow.response.get_content()) + stream(b"")
+                response.content = stream(body) + stream(b"")
         except (ValueError, TypeError, RecursionError):
             LOG.warning("DLP could not decode the response")
         finally:
             mapping.clear()
 
-    def error(self, flow):
+    def error(self, flow: http.HTTPFlow) -> None:
         mapping = self.mappings.pop(flow.id, None)
         if mapping is not None:
             mapping.clear()

@@ -1,6 +1,7 @@
 """Core span types, conflict resolution, and single-pass masking."""
 
 from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass
 import re
 
@@ -40,7 +41,7 @@ def is_allowed(snippet: str, allow_terms: frozenset[str]) -> bool:
 
 def resolve_spans(text: str, spans: list[Span], allow_terms: frozenset[str]) -> list[Span]:
     """Filter allowlisted spans and greedily resolve overlaps by priority, score, and length."""
-    candidates = []
+    candidates: list[Span] = []
     for span in spans:
         if span.end <= span.start:
             continue
@@ -62,7 +63,7 @@ def resolve_spans(text: str, spans: list[Span], allow_terms: frozenset[str]) -> 
     return accepted
 
 
-def apply_spans(text: str, spans: list[Span], mask_fn) -> str:
+def apply_spans(text: str, spans: list[Span], mask_fn: Callable[[str, str], str]) -> str:
     """Replace resolved non-overlapping spans in a single forward pass."""
     if not spans:
         return text
