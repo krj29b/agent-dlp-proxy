@@ -83,15 +83,17 @@ safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --w
 safe-ai-stop
 ```
 
-You can also run the project scripts directly (`codex.sh`, `claude.sh`, `stats.sh`, `stop-stack.sh`) or manage the stack explicitly with `start-stack.sh` and `safe-ai`:
+You can also use the unified CLI directly from the checkout:
 
 ```bash
 cd ~/agent-dlp-proxy
-./start-stack.sh
-safe-ai codex             # or safe-ai claude
-./stats.sh
-./stop-stack.sh
+bash ./agent-dlp.sh start
+bash ./agent-dlp.sh run codex   # or run claude
+bash ./agent-dlp.sh stats
+bash ./agent-dlp.sh stop
 ```
+
+If your shell startup file sources `safe-ai.sh`, remove that line and use `agent-dlp run codex` or `agent-dlp run claude`.
 
 From PowerShell without Cygwin:
 
@@ -134,7 +136,7 @@ When `DLP_POLICY_FILE` is unset or blank, the proxy reads the repository's optio
 The prose NER environment variables override their corresponding TOML settings after validation. Boolean overrides accept `1`, `true`, `yes`, `on`, `0`, `false`, `no`, and `off` (case-insensitive). Blank boolean overrides use the TOML setting. To enable optional prose NER:
 
 ```bash
-DLP_PROSE_NER=1 ./start-stack.sh
+DLP_PROSE_NER=1 bash ./agent-dlp.sh start
 ```
 
 You can override the default prose NER models with any HuggingFace token-classification model (including commercial-friendly Apache-2.0/MIT models) via `DLP_PROSE_EN_MODEL` / `DLP_PROSE_PL_MODEL` or `[prose_ner]` in `dlp-policy.toml`.
@@ -208,7 +210,7 @@ uv pip install --python "$headroom_python" --group headroom -c constraints/headr
 
 "$dlp_python" test_dlp.py
 bash ./install-wrappers.sh
-bash ./start-stack.sh
+bash ./agent-dlp.sh start
 ```
 
 ### Check readiness, recover, or remove the installation

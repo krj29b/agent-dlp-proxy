@@ -31,7 +31,6 @@ chmod +x \
     "$stack_dir/codex.sh" \
     "$stack_dir/claude.sh" \
     "$stack_dir/stats.sh" \
-    "$stack_dir/start-stack.sh" \
     "$stack_dir/stop-stack.sh"
 
 install_sh_wrapper() {
