@@ -477,7 +477,7 @@ class RouteRegistryTests(unittest.TestCase):
                 content=json.dumps({"choices": [{"message": {"content": placeholder}}]}).encode(),
                 headers={"content-type": "application/json"},
             )
-            addon.response(flow)
+            addon.response(cast(HTTPFlow, flow))
             self.assertEqual(json.loads(flow.response.content)["choices"][0]["message"]["content"], secret)
 
             dlp_only_cfg = replace(combined_cfg, mode=Mode.DLP_ONLY)
@@ -710,16 +710,22 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(route("evil.api.openai.com", "/v1/responses"))
         self.assertIsNone(route("auth.openai.com", "/oauth/token"))
 
-    def test_walk_skips_tool_schemas(self):
-        seen = []
+    def test_walk_scans_tool_content_and_preserves_protocol_metadata(self) -> None:
+        seen: list[tuple[str, str]] = []
         payload = {
-            "tools": [{"name": "shell", "description": "Run command on Windows"}],
+            "tools": [{
+                "type": "function",
+                "function": {"name": "shell", "description": "Run command on Windows", "parameters": {
+                    "type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"],
+                }},
+            }],
             "input": [{"role": "user", "content": "Hello"}],
             "prompt_cache_key": "abc-123",
         }
         result = walk(payload, lambda text, key: (seen.append((key, text)), text)[1])
         self.assertEqual(result, payload)
-        self.assertEqual(seen, [("content", "Hello")])
+        self.assertEqual(seen, [("description", "Run command on Windows"), ("", "command"), ("content", "Hello")])
+        self.assertEqual(Scanner(Policy()).sanitize(payload), (payload, {}))
 
     def test_dlp_stats_counts_categories_without_values(self):
         mapping = {
@@ -1021,6 +1027,25 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(addon.stats.data["blocked"], 1)
             self.assertNotIn("synthetic-secret", addon.stats.path.read_text(encoding="utf-8"))
 
+    def test_http_layer_sanitizes_tools_before_forwarding(self) -> None:
+        description_canary = "sk-test-tool-description-fixture"
+        authorization = "Bearer fixture-credential"
+        payload = {"tools": [
+            {"type": "function", "name": "lookup", "description": f"Fixture {description_canary}"},
+            {"type": "mcp", "server_label": "fixture", "headers": {"aUtHoRiZaTiOn": authorization}},
+        ]}
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            flow, destinations, downstream = self._run_http_request(addon, json.dumps(payload).encode())
+            self.assertEqual(destinations, [("127.0.0.1", 8782)])
+            forwarded = json.loads(b"".join(downstream))
+            description = forwarded["tools"][0]["description"]
+            header = forwarded["tools"][1]["headers"]["aUtHoRiZaTiOn"]
+            self.assertRegex(description, r"^Fixture \[REDACTED_SECRET_\d+\]$")
+            self.assertRegex(header, r"^\[REDACTED_SECRET_\d+\]$")
+            self.assertEqual(restore_json(forwarded, addon.mappings[flow.id]), payload)
+            addon.error(flow)
+
     def test_http_layer_sends_only_sanitized_request_data(self) -> None:
         secret = "sk-test1234567890abcdefghij"
         body = json.dumps({"input": secret}).encode()
@@ -1197,7 +1222,7 @@ class DlpHookTests(unittest.TestCase):
                 content=json.dumps({"output": placeholder}).encode(),
                 headers={"content-type": "application/json"},
             )
-            addon.response(flow)
+            addon.response(cast(HTTPFlow, flow))
             self.assertEqual(json.loads(flow.response.content), {"output": secret})
             self.assertNotIn("f-openai", addon.mappings)
             recent = addon.stats.data["recent"]
@@ -1217,7 +1242,7 @@ class DlpHookTests(unittest.TestCase):
             addon.responseheaders(cast(HTTPFlow, flow))
             self.assertIsInstance(sse_resp.stream, SSE)
             self.assertNotIn("content-length", sse_resp.headers)
-            addon.error(SimpleNamespace(id="f-sse"))
+            addon.error(cast(HTTPFlow, flow))
             self.assertNotIn("f-sse", addon.mappings)
             self.assertFalse(mapping)
 
@@ -1225,6 +1250,32 @@ class DlpHookTests(unittest.TestCase):
 class CodeFirstScannerTests(unittest.TestCase):
     def setUp(self):
         self.scanner = Scanner(Policy())
+
+    def test_legacy_function_call_and_tool_description_round_trip(self) -> None:
+        canary = "sk-test-function-fixture-value"
+        payload = {
+            "messages": [{"role": "assistant", "function_call": {
+                "name": "lookup", "arguments": json.dumps({"query": canary}, separators=(",", ":")),
+            }}],
+            "tools": [{"type": "function", "function": {"name": "lookup", "description": canary}}],
+        }
+        sanitized, mapping = self.scanner.sanitize(payload)
+        function_call = sanitized["messages"][0]["function_call"]
+        placeholder = json.loads(function_call["arguments"])["query"]
+        self.assertEqual(mapping, {placeholder: canary})
+        self.assertEqual(function_call["name"], "lookup")
+        self.assertEqual(sanitized["tools"][0]["function"]["description"], placeholder)
+        self.assertEqual(restore_json(sanitized, mapping), payload)
+
+    def test_nested_secret_key_values_use_regular_detectors(self) -> None:
+        direct_value = "fixture-value"
+        nested_canary = "sk-test-nested-fixture-value"
+        payload = {"api_key": direct_value, "password": {"label": direct_value, "value": nested_canary}}
+        sanitized, mapping = self.scanner.sanitize(payload)
+        self.assertEqual(mapping[sanitized["api_key"]], direct_value)
+        self.assertEqual(sanitized["password"]["label"], direct_value)
+        self.assertEqual(mapping[sanitized["password"]["value"]], nested_canary)
+        self.assertEqual(restore_json(sanitized, mapping), payload)
 
     def test_canary_secrets_pii_round_trip_and_stats_privacy(self):
         jwt = (
@@ -1372,7 +1423,7 @@ class CodeFirstScannerTests(unittest.TestCase):
         self.assertIn("alice", out)
         self.assertEqual(restore_json(masked, mapping), {"text": content})
 
-    def test_redos_and_large_payload_latency_budget(self):
+    def test_redos_and_large_payload_latency_budget(self) -> None:
         adversarial = [
             "1" * 150_000,
             ":" * 80_000,
@@ -1382,7 +1433,7 @@ class CodeFirstScannerTests(unittest.TestCase):
         ]
         start = time.perf_counter()
         for blob in adversarial:
-            self.scanner.sanitize({"text": blob})
+            self.scanner.sanitize({"tools": [{"type": "function", "description": blob}]})
         elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 1.5, f"Adversarial scan exceeded latency budget: {elapsed:.3f}s")
 
