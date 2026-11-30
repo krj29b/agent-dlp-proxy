@@ -205,8 +205,8 @@ if [[ -x .venv/Scripts/python.exe ]]; then
 fi
 
 # Default code-first stack (fast, zero ML dependencies; versions pinned in pyproject.toml):
-uv pip install --python "$dlp_python" -r pyproject.toml -c constraints/dlp.txt
-uv pip install --python "$headroom_python" --group headroom -c constraints/headroom.txt
+uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" constraints/dlp.txt
+uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" constraints/headroom.txt
 
 "$dlp_python" test_dlp.py
 bash ./install-wrappers.sh

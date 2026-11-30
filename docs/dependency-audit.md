@@ -1,21 +1,30 @@
 # Runtime dependency audits
 
-CI installs and audits the supported runtime profiles from PyPI on Linux. Each audit checks the installed direct and transitive Python packages, fails on findings or audit errors, and retains an inventory of the resolved package versions.
+CI installs and audits the supported runtime profiles from PyPI on Linux. Each audit checks the installed direct and transitive Python packages and fails on unapproved findings or audit errors.
 
-| Profile | Runtime | Constraint file | Status |
+| Profile | Runtime | Lock file | Status |
 | --- | --- | --- | --- |
 | Default DLP and mitmdump | `.venv`, Python 3.12 | `constraints/dlp.txt` | Supported (time-bounded exception for unreachable Tornado `6.5.10` CVEs; expires `2026-12-31`) |
 | Headroom proxy | `.headroom-venv`, Python 3.11 | `constraints/headroom.txt` | Supported (`0` findings) |
+| Quality and audit tools | `.quality-venv`, Python 3.12 | `constraints/quality.txt` | Development and CI |
 | DLP with prose NER (`prose` extra) | — | — | **Excluded** from the first qualified release |
 
 Run `quality_gate.py --audit` with the quality environment's Python to audit the two installed runtime environments on the current machine. Windows and macOS can resolve platform-specific packages that the Linux jobs do not install. OS packages, model weights, code vendored into wheels, and vulnerabilities absent from the PyPI advisory service are outside this check.
 
-The installer and CI use the same version constraints. Regenerate the constraints after changing runtime dependencies, then review the diff and run integration and audit checks. Constraints pin versions with platform markers. Package availability and wheel hashes depend on the index, and package builds may differ across platforms.
+## Lock files and inventory
+
+Each environment has a separate universal uv requirements lock. This preserves the Python 3.11 Headroom environment alongside the Python 3.12 DLP and quality environments. The installer and CI synchronize exact versions, enforce SHA-256 hashes, and install wheels. Synchronization can remove packages outside the selected lock from the managed environment. Use the installer's `--recreate` option to verify a fresh installation when migrating from an existing environment.
+
+Use the CI resolver version, uv 0.13.5. After changing `pyproject.toml`, regenerate and review the locks. The updater prefers existing pins where the declared dependencies allow them. CI recompiles the locks with the same resolver and fails if any differ.
 
 ```bash
-uv pip compile --universal --python-version 3.12 pyproject.toml --no-annotate --no-header -o constraints/dlp.txt
-uv pip compile --universal --python-version 3.11 --group headroom --no-annotate --no-header -o constraints/headroom.txt
+bash scripts/compile-locks.sh update
+bash scripts/compile-locks.sh check
 ```
+
+For regular CI and release tag runs, download `runtime-packages-dlp` and `runtime-packages-headroom` from the corresponding Actions run. Each artifact includes `runtime-packages.txt`, a CycloneDX JSON SBOM (`sbom.cdx.json`), and a package license inventory (`licenses.json`) for the installed Linux runner environment. The clean-install and quality matrices exercise the locks on Linux x86-64, Linux ARM64, macOS, and Windows.
+
+The license check reviews declared metadata against the supported license labels for the current model, in which the installer fetches third-party wheels separately from the project source. CI fails on unreviewed labels or missing metadata. The two exact `mitmproxy-linux` and `mitmproxy-rs` versions identified in the checker contain the upstream MIT license in their wheels despite missing license classifiers. The checker verifies the exact MIT license text from the `tiktoken` 0.14.0 wheel by hash. Separately review bundled components and attribution obligations before distributing third-party wheels. [mitmproxy Rust components license](https://github.com/mitmproxy/mitmproxy_rs/blob/v0.12.16/LICENSE)
 
 ## Triage and release decisions
 
@@ -29,4 +38,5 @@ Any accepted high or critical finding requires explicit maintainer approval and 
   - **Owner:** Maintainer (approved `2026-11-28`)
   - **Exposure & mitigation:** `agent-dlp-proxy` launches `mitmdump` only (never `mitmweb`, which is the component that uses Tornado); Tornado is not imported at runtime.
   - **Expiry & reevaluation trigger:** Expires `2026-12-31` (enforced by `quality_gate.py`), or earlier upon any `mitmproxy` release supporting `tornado>=6.6.1`. [mitmproxy release metadata](https://pypi.org/project/mitmproxy/12.3.1/)
+  - **P3-01 reevaluation (2026-11-30):** The newest published mitmproxy version was still 12.3.1 and its upstream project metadata capped Tornado at 6.5.10. The DLP lock therefore retains Tornado 6.5.10 with the existing expiry. Before expiry, verify a compatible release or obtain a new maintainer decision. [PyPI release history](https://pypi.org/project/mitmproxy/#history) [Upstream dependency declaration](https://github.com/mitmproxy/mitmproxy/blob/v12.3.1/pyproject.toml)
 - **`prose` profile (excluded from first qualified release):** The previously pinned `prose` extra resolved Transformers 4.57.6 (due to `optimum-onnx==0.1.0` requiring `transformers<4.58`), which triggered nine audit records across six IDs (PYSEC-2025-217, PYSEC-2026-2288, PYSEC-2026-2289, PYSEC-2026-2290, PYSEC-2026-3929, and PYSEC-2026-4174). Per `STAB-04`, the `prose` extra, `constraints/prose.txt`, `./install.sh --with-prose`, and the CI `prose` audit job are removed/disabled for the initial qualified release. [Optimum ONNX release](https://pypi.org/project/optimum-onnx/0.1.0/), [Transformers advisory](https://osv.dev/vulnerability/PYSEC-2026-4174)

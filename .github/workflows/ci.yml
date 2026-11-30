@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   schedule:
     - cron: "0 6 * * 1"
@@ -26,15 +27,41 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          enable-cache: true
-          cache-dependency-glob: |
-            pyproject.toml
-            constraints/dlp.txt
+          version: '0.13.5'
+          enable-cache: false
+
+      - name: Verify dependency locks
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/compile-locks.sh check
+
+      - name: Run actionlint
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location \
+            --output actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum --check
+          tar -xzf actionlint.tar.gz actionlint
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" -color
+
+      - name: Run zizmor
+        if: matrix.os == 'ubuntu-latest'
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 'v1.33.1'
+          advanced-security: false
+          online-audits: false
+          strict-collection: true
 
       - name: Create runtime and quality virtualenvs
         shell: bash
@@ -49,11 +76,11 @@ jobs:
             quality_python=.quality-venv/Scripts/python.exe
           fi
 
-          uv pip install --python "$dlp_python" -r pyproject.toml -c constraints/dlp.txt
+          uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" constraints/dlp.txt
           if [[ "$(uname -s)-$(uname -m)" == "Linux-aarch64" ]]; then
             command -v shellcheck >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y shellcheck)
           fi
-          uv pip install --python "$quality_python" --group dev
+          uv pip sync --require-hashes --only-binary :all: --strict --python "$quality_python" constraints/quality.txt
 
       - name: Run quality gate
         shell: bash
@@ -88,9 +115,12 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
         mode: [dlp-only, combined, compression-only]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.5'
           enable-cache: false
       - name: Verify documented install and lifecycle
         shell: bash
@@ -104,21 +134,20 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          enable-cache: true
-          cache-dependency-glob: |
-            pyproject.toml
-            constraints/dlp.txt
-            constraints/headroom.txt
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.5'
+          enable-cache: false
 
       - name: Install deployed runtimes
         run: |
           uv venv --python 3.12 .venv
           uv venv --python 3.11 .headroom-venv
-          uv pip install --python .venv/bin/python -r pyproject.toml -c constraints/dlp.txt
-          uv pip install --python .headroom-venv/bin/python --group headroom -c constraints/headroom.txt
+          uv pip sync --require-hashes --only-binary :all: --strict --python .venv/bin/python constraints/dlp.txt
+          uv pip sync --require-hashes --only-binary :all: --strict --python .headroom-venv/bin/python constraints/headroom.txt
 
       - name: Verify the loopback pipeline
         run: .venv/bin/python test_integration.py
@@ -144,36 +173,39 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          enable-cache: true
-          cache-dependency-glob: |
-            pyproject.toml
-            constraints/${{ matrix.profile }}.txt
+          version: '0.13.5'
+          enable-cache: false
 
       - name: Install runtime and record resolved inventory
         shell: bash
         run: |
           uv venv --python "$AUDIT_PYTHON" "$AUDIT_RUNTIME"
           uv venv --python 3.12 .quality-venv
-          uv pip install --python .quality-venv/bin/python --group audit
+          uv pip sync --require-hashes --only-binary :all: --strict --python .quality-venv/bin/python constraints/quality.txt
           runtime_python="$AUDIT_RUNTIME/bin/python"
-          case "$AUDIT_PROFILE" in
-            dlp) uv pip install --python "$runtime_python" -r pyproject.toml -c constraints/dlp.txt ;;
-            headroom) uv pip install --python "$runtime_python" --group headroom -c constraints/headroom.txt ;;
-          esac
+          uv pip sync --require-hashes --only-binary :all: --strict --python "$runtime_python" "constraints/$AUDIT_PROFILE.txt"
           uv pip freeze --python "$runtime_python" > runtime-packages.txt
+          .quality-venv/bin/cyclonedx-py environment "$runtime_python" --output-reproducible --output-file sbom.cdx.json
+          .quality-venv/bin/pip-licenses --python "$runtime_python" --with-system --format=json --output-file licenses.json
+          .quality-venv/bin/python scripts/check-licenses.py licenses.json
 
       - name: Audit installed dependencies
         shell: bash
         run: .quality-venv/bin/python quality_gate.py --audit-runtime "$AUDIT_RUNTIME"
 
-      - name: Retain resolved inventory
+      - name: Retain dependency evidence
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-packages-${{ matrix.profile }}
-          path: runtime-packages.txt
+          path: |
+            runtime-packages.txt
+            sbom.cdx.json
+            licenses.json
