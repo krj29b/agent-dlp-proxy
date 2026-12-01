@@ -26,6 +26,24 @@ For regular CI and release tag runs, download `runtime-packages-dlp` and `runtim
 
 The license check reviews declared metadata against the supported license labels for the current model, in which the installer fetches third-party wheels separately from the project source. CI fails on unreviewed labels or missing metadata. The two exact `mitmproxy-linux` and `mitmproxy-rs` versions identified in the checker contain the upstream MIT license in their wheels despite missing license classifiers. The checker verifies the exact MIT license text from the `tiktoken` 0.14.0 wheel by hash. Separately review bundled components and attribution obligations before distributing third-party wheels. [mitmproxy Rust components license](https://github.com/mitmproxy/mitmproxy_rs/blob/v0.12.16/LICENSE)
 
+## Third-party licenses and attribution
+
+The release assets contain only this project's source archive and its `agent_dlp_proxy` wheel, both under the [MIT License](../LICENSE). They vendor no third-party code. The installer downloads every dependency from PyPI into the local `.venv` and `.headroom-venv`, and each installed wheel carries its own license files. The project therefore does not need a `NOTICE` file for its current distribution model.
+
+| Direct dependency | Profile | License |
+| --- | --- | --- |
+| `mitmproxy` 12.3.1 | DLP | MIT |
+| `psutil` 7.2.2 | DLP | BSD-3-Clause |
+| `certifi` 2026.11.20 | DLP, Headroom | MPL-2.0 |
+| `backports.zstd` 1.7.0 (Python below 3.14) | DLP | PSF-2.0 |
+| `headroom-ai[proxy]` 0.45.0 | Headroom | Apache-2.0 |
+
+Transitive dependencies are covered by `licenses.json` in each CI dependency artifact and checked by `scripts/check-licenses.py`. Both runtimes include weak copyleft licenses (MPL-2.0 for `certifi`, LGPL for some transitive packages). These are compatible with installing unmodified packages from PyPI.
+
+The local `ca-bundle.pem` combines `certifi`'s MPL-2.0 certificate data with the local mitmproxy CA certificate. It is generated on the operator's machine, ignored by Git, and never distributed.
+
+Review this section, and add a `NOTICE` file or bundled license texts, before any change that redistributes third-party code. Examples include vendoring a module, publishing a container image, shipping a frozen executable, or attaching dependency wheels to a release. Apache-2.0 packages that ship a `NOTICE` file, and MPL-2.0 or LGPL packages that are modified, carry extra obligations in that case.
+
 ## Triage and release decisions
 
 For each finding, record its advisory ID, affected profiles and versions, severity and source, exposure in the deployed stack, and the remediation owner. Update the dependency or its parent, regenerate constraints, and rerun the affected checks. Treat an audit execution failure as a failed check and resolve it before release.
