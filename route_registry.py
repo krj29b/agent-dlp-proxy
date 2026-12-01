@@ -16,6 +16,11 @@ type LabelMode = Literal["exact", "gemini_model"]
 
 VALID_BACKENDS: frozenset[str] = frozenset({"anthropic", "openai", "google"})
 VALID_LABEL_MODES: frozenset[str] = frozenset({"exact", "gemini_model"})
+BACKEND_DEFAULT_ORIGINS: dict[Backend, str] = {
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com",
+    "google": "https://generativelanguage.googleapis.com",
+}
 MAX_ROUTE_FILE_BYTES = 256 * 1024
 MAX_ROUTES = 64
 MAX_AGENTS = 32
@@ -26,7 +31,57 @@ HOST_RE = re.compile(
 )
 HEADROOM_PATH_RE = re.compile(r"^/[A-Za-z0-9_./:-]{1,128}$")
 AGENT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+LABEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
 UNSAFE_REGEX_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?{]|([+*?])\1")
+_BUILTIN_FIXED_LABELS: dict[tuple[str, str], str] = {
+    ("api.anthropic.com", "/v1/messages"): "api.anthropic.com/v1/messages",
+    ("api.anthropic.com", "/v1/messages/count_tokens"): "api.anthropic.com/v1/messages/count_tokens",
+    ("api.openai.com", "/v1/chat/completions"): "api.openai.com/v1/chat/completions",
+    ("api.openai.com", "/v1/responses"): "api.openai.com/v1/responses",
+    ("api.openai.com", "/v1/responses/compact"): "api.openai.com/v1/responses/compact",
+}
+_GEMINI_LABEL_RE = re.compile(r"^(/v1(?:beta)?)/models/[^/:]+:(generateContent|streamGenerateContent|countTokens)$")
+_UNSUPPORTED_HEADROOM_PROBE_PATHS: dict[Backend, tuple[str, ...]] = {
+    "openai": (
+        "/v1/responses/compact",
+        "/v1/codex/responses/compact",
+        "/v1/batches",
+        "/v1/batches/batch_1",
+        "/v1/images/generations",
+    ),
+    "anthropic": (
+        "/v1/messages/batches",
+        "/v1/messages/batches/batch_1",
+        "/anthropic/v1/messages",
+        "/omlx/v1/messages",
+    ),
+    "google": (
+        "/v1internal:streamGenerateContent",
+        "/v1/v1internal:streamGenerateContent",
+        "/v1beta/models/gemini-2.5-flash:batchGenerateContent",
+        "/v1beta/batches/batch_1",
+        "/v1beta/projects/p/locations/l/publishers/google/models/gemini-2.5-flash:generateContent",
+    ),
+}
+_UNSUPPORTED_HEADROOM_PATH_RES: dict[Backend, tuple[re.Pattern[str], ...]] = {
+    "openai": (
+        re.compile(r"^/v1/(?:codex/)?responses/.+"),
+        re.compile(r"^/v1/batches(?:/.*)?$"),
+        re.compile(r"^/v1/images(?:/.*)?$"),
+    ),
+    "anthropic": (
+        re.compile(r"^/v1/messages/batches(?:/.*)?$"),
+        re.compile(r"^/(?:anthropic|omlx)/v1/messages$"),
+    ),
+    "google": (
+        re.compile(r"^/(?:v1/)?v1internal:streamGenerateContent$"),
+        re.compile(r"^/v1beta/models/[^/]+:batchGenerateContent$"),
+        re.compile(r"^/v1beta/batches/.+"),
+        re.compile(r"^/[^/]+/projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/[^/:]+:.+"),
+    ),
+}
+_BACKEND_API_SUBPATH_PROBES = ("/backend-api/responses/compact", "/backend-api/codex/responses/compact")
+_BACKEND_API_SUBPATH_RE = re.compile(r"^/backend-api/(?:codex/)?responses/.+")
 
 ROUTE_KEYS = frozenset({
     "host",
@@ -36,6 +91,7 @@ ROUTE_KEYS = frozenset({
     "forward_original_path",
     "headroom_path",
     "label_mode",
+    "label",
 })
 PACK_KEYS = frozenset({"schema_version", "routes", "agents"})
 
@@ -126,6 +182,12 @@ def _validate_agent_name(value: object, field: str) -> str:
     return value
 
 
+def _validate_label(value: object, field: str) -> str:
+    if not isinstance(value, str) or not LABEL_RE.fullmatch(value):
+        raise RouteError(f"{field} must be a fixed label without whitespace or query parameters.")
+    return value
+
+
 @dataclass(frozen=True)
 class RouteSpec:
     host: str
@@ -135,6 +197,14 @@ class RouteSpec:
     forward_original_path: bool = False
     headroom_path: str | None = None
     label_mode: LabelMode = "exact"
+    label: str | None = None
+
+    @property
+    def upstream_override(self) -> str | None:
+        origin = self.forward_base_url if self.forward_base_url is not None else f"https://{self.host}"
+        if self.forward_base_url is None and origin == BACKEND_DEFAULT_ORIGINS[self.backend]:
+            return None
+        return origin
 
     def compiled(self) -> re.Pattern[str]:
         return _compile_pattern(self.path_pattern)
@@ -148,6 +218,7 @@ class RouteSpec:
             "forward_original_path": self.forward_original_path,
             "headroom_path": self.headroom_path,
             "label_mode": self.label_mode,
+            "label": self.label,
         }
 
 
@@ -182,18 +253,19 @@ class RouteRegistry:
         return tuple(agent.name for agent in self.agents)
 
     def allowed_base_urls(self) -> tuple[str, ...]:
-        return tuple(sorted({spec.forward_base_url for spec in self.routes if spec.forward_base_url is not None}))
+        return tuple(sorted({origin for spec in self.routes if (origin := spec.upstream_override) is not None}))
 
     def format_label(self, host: str, path: str, spec: RouteSpec | None = None) -> str:
         normalized_host = host.lower().rstrip(".")
         clean_path = path.split("?", 1)[0]
         matched = spec if spec is not None else self.match(normalized_host, clean_path)
-        if matched is not None and matched.label_mode == "gemini_model":
-            prefix, sep, resource = clean_path.partition("/models/")
-            if sep and ":" in resource:
-                _, _, operation = resource.partition(":")
-                clean_path = f"{prefix}/models/{{model}}:{operation}"
-        return f"{normalized_host}{clean_path}"
+        if matched is None:
+            return "unmapped"
+        if matched.label is not None:
+            return matched.label
+        if (builtin := _builtin_label(matched, clean_path)) is not None:
+            return builtin
+        return f"{matched.host}{matched.headroom_path}" if matched.headroom_path else f"{matched.host}/{matched.backend}"
 
     def merge(self, extra_routes: Sequence[RouteSpec], extra_agents: Sequence[AgentSpec]) -> "RouteRegistry":
         seen_routes = {(spec.host, spec.path_pattern) for spec in self.routes}
@@ -235,6 +307,49 @@ class RouteRegistry:
         return cls().merge(routes, agents)
 
 
+def _builtin_label(spec: RouteSpec, clean_path: str) -> str | None:
+    if (fixed := _BUILTIN_FIXED_LABELS.get((spec.host, clean_path))) is not None:
+        return fixed
+    if spec.label_mode == "gemini_model":
+        match = _GEMINI_LABEL_RE.fullmatch(clean_path)
+        if match is not None:
+            return f"{spec.host}{match[1]}/models/{{model}}:{match[2]}"
+    return None
+
+
+def _headroom_supports_custom_origin(spec: RouteSpec) -> bool:
+    override = spec.upstream_override
+    if override is None:
+        return True
+    include_chatgpt = spec.backend == "openai" and override != "https://chatgpt.com"
+    if spec.headroom_path is not None:
+        patterns = _UNSUPPORTED_HEADROOM_PATH_RES[spec.backend]
+        if include_chatgpt:
+            patterns = (*patterns, _BACKEND_API_SUBPATH_RE)
+        return not any(pattern.fullmatch(spec.headroom_path) for pattern in patterns)
+    probes = _UNSUPPORTED_HEADROOM_PROBE_PATHS[spec.backend]
+    if include_chatgpt:
+        probes = (*probes, *_BACKEND_API_SUBPATH_PROBES)
+    compiled = spec.compiled()
+    return not any(compiled.fullmatch(probe) for probe in probes)
+
+
+def validate_routes_for_mode(registry: RouteRegistry, *, uses_headroom: bool) -> None:
+    """Reject custom routes whose effective upstream cannot be honored in the selected mode."""
+    for spec in registry.routes:
+        if not uses_headroom:
+            if spec.forward_base_url is not None and spec.forward_base_url != f"https://{spec.host}":
+                raise RouteError(
+                    f"Route {spec.host}{spec.path_pattern} sets forward_base_url to another origin, "
+                    "which dlp-only mode cannot honor.",
+                )
+        elif not _headroom_supports_custom_origin(spec):
+            raise RouteError(
+                f"Route {spec.host}{spec.path_pattern} targets a {spec.backend} Headroom path that ignores "
+                "custom upstream origins; use dlp-only mode or a supported headroom_path.",
+            )
+
+
 def _parse_route_entry(entry: object, index: int) -> RouteSpec:
     prefix = f"routes[{index}]"
     if not isinstance(entry, Mapping):
@@ -244,18 +359,29 @@ def _parse_route_entry(entry: object, index: int) -> RouteSpec:
     forward_original = entry.get("forward_original_path", False)
     if type(forward_original) is not bool:
         raise RouteError(f"{prefix}.forward_original_path must be a boolean.")
+    host = _validate_host(entry.get("host"), f"{prefix}.host")
+    path_pattern = _validate_path_pattern(entry.get("path_pattern"), f"{prefix}.path_pattern")
+    backend = _validate_backend(entry.get("backend"), f"{prefix}.backend")
     raw_base = entry.get("forward_base_url")
+    if raw_base is not None:
+        forward_base_url: str | None = _validate_origin(raw_base, f"{prefix}.forward_base_url")
+    elif f"https://{host}" != BACKEND_DEFAULT_ORIGINS[backend]:
+        forward_base_url = f"https://{host}"
+    else:
+        forward_base_url = None
     raw_headroom_path = entry.get("headroom_path")
+    raw_label = entry.get("label")
     return RouteSpec(
-        host=_validate_host(entry.get("host"), f"{prefix}.host"),
-        path_pattern=_validate_path_pattern(entry.get("path_pattern"), f"{prefix}.path_pattern"),
-        backend=_validate_backend(entry.get("backend"), f"{prefix}.backend"),
-        forward_base_url=None if raw_base is None else _validate_origin(raw_base, f"{prefix}.forward_base_url"),
+        host=host,
+        path_pattern=path_pattern,
+        backend=backend,
+        forward_base_url=forward_base_url,
         forward_original_path=forward_original,
         headroom_path=None if raw_headroom_path is None else _validate_headroom_path(
             raw_headroom_path, f"{prefix}.headroom_path",
         ),
         label_mode=_validate_label_mode(entry.get("label_mode", "exact"), f"{prefix}.label_mode"),
+        label=None if raw_label is None else _validate_label(raw_label, f"{prefix}.label"),
     )
 
 

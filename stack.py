@@ -18,8 +18,8 @@ import time
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.request import ProxyHandler, build_opener
 
-from dlp.policy import load_policy
-from route_registry import RouteRegistry
+from dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
+from route_registry import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, ConfigError, Mode, RuntimeConfig, load_runtime_config
 from stack_state import Phase, StackState, StateError, read_state, write_state
 
@@ -32,8 +32,9 @@ PERF_RE = re.compile(r"\bPERF\b.*\btok_before=(\d+)\b.*\btotal_saved=(\d+)\b")
 STATUS_REMEDIES = {
     "CA_BUNDLE_MISSING": "Restart the stack to regenerate the CA bundle.",
     "COMPONENT_UNREADY": "Check the service logs, then restart the stack.",
-    "CONFIG_MISMATCH": "Restart to apply the selected configuration.",
+    "CONFIG_MISMATCH": "Restart to apply the selected configuration or DLP policy.",
     "OPERATION_INTERRUPTED": "Stop any remaining owned services before starting the stack.",
+    "POLICY_INVALID": "Fix the selected DLP policy file before starting or restarting the stack.",
     "PORT_IN_USE": "Free the affected listener or choose a different port.",
     "STALE_STATE": "Start the stack to replace stale process records.",
     "START_FAILED": "Check the service logs and retry startup.",
@@ -193,13 +194,18 @@ def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False) -> None:
 
 def launch_services(
     services: Sequence[tuple[str, int, list[str]]], env: dict[str, str], config: RuntimeConfig = DEFAULT_CONFIG,
-    *, quiet: bool = False, cwd: Path = ROOT, bounded_logs: bool = True,
+    *, quiet: bool = False, cwd: Path = ROOT, bounded_logs: bool = True, policy_fingerprint: str | None = None,
 ) -> list[tuple[str, int, subprocess.Popen[bytes]]]:
     creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     children = []
     config.state_dir.mkdir(parents=True, exist_ok=True)
-    state = StackState(config=config.fingerprint(), phase=Phase.STARTING,
-                       mode=config.mode, operator=_identity(os.getpid()))
+    state = StackState(
+        config=config.fingerprint(),
+        policy=policy_fingerprint if config.mode.dlp_enabled else None,
+        phase=Phase.STARTING,
+        mode=config.mode,
+        operator=_identity(os.getpid()),
+    )
     write_state(STATE, state)
     for name, port, command in services:
         if name != "mitmdump":
@@ -278,11 +284,14 @@ def wait_until_ready(
         raise RuntimeError(f"Startup timed out. Check {', '.join(pending)} logs")
 
 
-def service_environment(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None) -> dict[str, str]:
+def service_environment(
+    config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None, *, policy_fingerprint: str | None = None,
+) -> dict[str, str]:
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().endswith("_PROXY")
         and key.upper() not in {"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"}
+        and key != POLICY_FINGERPRINT_ENV
     }
     env.update(
         HEADROOM_OFFLINE="1", HEADROOM_TELEMETRY="off", HF_HUB_OFFLINE="1",
@@ -293,6 +302,8 @@ def service_environment(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteReg
     registry = routes if routes is not None else config.routes
     if registry.allowed_base_urls():
         env["HEADROOM_ALLOWED_BASE_URLS"] = ",".join(registry.allowed_base_urls())
+    if config.mode.dlp_enabled and policy_fingerprint is not None:
+        env[POLICY_FINGERPRINT_ENV] = policy_fingerprint
     env[SNAPSHOT_ENV] = config.snapshot()
     return env
 
@@ -302,9 +313,9 @@ def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]
     common = [headroom, "proxy", "--host", LOOPBACK, "--no-telemetry",
               "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
     return [
-        ("anthropic", config.anthropic_port, [*common, "--anthropic-api-url", "https://api.anthropic.com"]),
-        ("openai", config.openai_port, [*common, "--openai-api-url", "https://api.openai.com"]),
-        ("google", config.google_port, [*common, "--gemini-api-url", "https://generativelanguage.googleapis.com"]),
+        ("anthropic", config.anthropic_port, [*common, "--anthropic-api-url", BACKEND_DEFAULT_ORIGINS["anthropic"]]),
+        ("openai", config.openai_port, [*common, "--openai-api-url", BACKEND_DEFAULT_ORIGINS["openai"]]),
+        ("google", config.google_port, [*common, "--gemini-api-url", BACKEND_DEFAULT_ORIGINS["google"]]),
     ]
 
 
@@ -322,24 +333,24 @@ def service_commands(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegist
 
 
 def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
-    if config.mode.dlp_enabled:
-        load_policy()
+    policy_fp = load_policy().fingerprint() if config.mode.dlp_enabled else None
     import certifi
 
     state = read_state(STATE)
     owners = _owned_processes(state)
     if owners:
-        if _health(config, state, owners)[0] == Phase.READY:
+        if _health(config, state, owners, policy_fp)[0] == Phase.READY:
             print("Stack already ready.")
             return
         raise RuntimeError("The stack has running services. Check status before restarting.")
     for port in config.ports:
         if listening(port):
-            write_state(STATE, StackState(config=config.fingerprint(), mode=config.mode, phase=Phase.FAILED,
-                                          failure="PORT_IN_USE"))
+            write_state(STATE, StackState(config=config.fingerprint(), policy=policy_fp, mode=config.mode,
+                                          phase=Phase.FAILED, failure="PORT_IN_USE"))
             raise RuntimeError(f"Stack port {port} is already in use. Select another port or free the listener.")
     try:
-        wait_until_ready(launch_services(service_commands(config), service_environment(config), config), config)
+        env = service_environment(config, policy_fingerprint=policy_fp)
+        wait_until_ready(launch_services(service_commands(config), env, config, policy_fingerprint=policy_fp), config)
         ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()
         config.ca_bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
         write_state(STATE, replace(read_state(STATE), phase=Phase.READY, operator=None))
@@ -347,8 +358,8 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
         print(config.mode.summary)
     except BaseException:
         stop(config)
-        write_state(STATE, StackState(config=config.fingerprint(), mode=config.mode, phase=Phase.FAILED,
-                                      failure="START_FAILED"))
+        write_state(STATE, StackState(config=config.fingerprint(), policy=policy_fp, mode=config.mode,
+                                      phase=Phase.FAILED, failure="START_FAILED"))
         raise
 
 
@@ -396,14 +407,39 @@ def _component_state(
     return "unready"
 
 
-def _matches(config: RuntimeConfig, state: StackState) -> bool:
+def _matches(config: RuntimeConfig, state: StackState, policy_fingerprint: str | None = None) -> bool:
     if state.mode is not None and state.mode != config.mode:
         return False
-    return state.config == config.fingerprint() or (state.config is None and config == DEFAULT_CONFIG)
+    config_ok = state.config == config.fingerprint() or (state.config is None and config == DEFAULT_CONFIG)
+    if not config_ok:
+        return False
+    if config.mode.dlp_enabled:
+        return state.policy is not None and state.policy == policy_fingerprint
+    return True
+
+
+def _owner_mismatch_reason(
+    config: RuntimeConfig, state: StackState, policy_fingerprint: str | None, policy_invalid: bool,
+) -> str | None:
+    if config.mode.dlp_enabled and policy_invalid:
+        return "POLICY_INVALID"
+    if not _matches(config, state, policy_fingerprint):
+        return "CONFIG_MISMATCH"
+    return None
+
+
+def _current_policy_fingerprint(config: RuntimeConfig) -> tuple[str | None, bool]:
+    if not config.mode.dlp_enabled:
+        return None, False
+    try:
+        return load_policy().fingerprint(), False
+    except PolicyError:
+        return None, True
 
 
 def _health(
     config: RuntimeConfig, state: StackState, owners: dict[int, Process],
+    policy_fingerprint: str | None = None, *, policy_invalid: bool = False,
 ) -> tuple[Phase, str | None, list[ComponentStatus]]:
     phase = state.phase
     if phase is not None and phase in (Phase.STARTING, Phase.STOPPING):
@@ -413,8 +449,8 @@ def _health(
         return Phase.FAILED, "OPERATION_INTERRUPTED", components
     if state.phase == Phase.FAILED:
         return Phase.FAILED, state.failure, _components(config, state, owners, probe=False)
-    if owners and not _matches(config, state):
-        return Phase.DEGRADED, "CONFIG_MISMATCH", _components(config, state, owners, probe=False)
+    if owners and (mismatch := _owner_mismatch_reason(config, state, policy_fingerprint, policy_invalid)):
+        return Phase.DEGRADED, mismatch, _components(config, state, owners, probe=False)
     components = _components(config, state, owners, probe=True)
     if not owners and state.phase is None:
         return Phase.STOPPED, _stopped_reason(state, components), components
@@ -440,11 +476,12 @@ def status(config: RuntimeConfig = DEFAULT_CONFIG) -> StatusReport:
     try:
         state = read_state(STATE)
         owners = _owned_processes(state)
-        phase, reason, components = _health(config, state, owners)
+        policy_fp, policy_invalid = _current_policy_fingerprint(config)
+        phase, reason, components = _health(config, state, owners, policy_fp, policy_invalid=policy_invalid)
     except (StateError, OSError):
         state, owners = StackState(), {}
         phase, reason, components = Phase.FAILED, "STATE_INVALID", _components(config, state, owners, probe=False)
-    mode = state.mode if reason == "CONFIG_MISMATCH" else state.mode or config.mode
+    mode = state.mode if reason in ("CONFIG_MISMATCH", "POLICY_INVALID") else state.mode or config.mode
     protection = "disabled" if mode is not None and not mode.dlp_enabled else "unverified"
     if phase == Phase.READY and mode is not None and mode.dlp_enabled:
         protection = "enabled_on_mapped_routes"
@@ -460,13 +497,13 @@ def is_ready(config: RuntimeConfig) -> bool:
 
 
 def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+    if config.mode.dlp_enabled:
+        load_policy()
     report = status(config)
     if report["state"] == Phase.STOPPED:
         start(config)
     elif report["state"] != Phase.READY:
         raise RuntimeError(f"Stack is {report['state']} ({report['reason'] or 'operation in progress'}). Check agent-dlp status.")
-    elif config.mode.dlp_enabled:
-        load_policy()
 
 
 def headroom_live_stats(port):

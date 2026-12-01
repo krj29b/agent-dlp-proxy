@@ -2,7 +2,9 @@
 
 import argparse
 import ast
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+import json
 import os
 from pathlib import Path
 import re
@@ -10,9 +12,10 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import tokenize
 import tomllib
-from typing import Any
+from typing import Any, Literal
 
 
 ROOT = Path(__file__).resolve().parent
@@ -197,6 +200,73 @@ def _run_shellcheck(shellcheck: str) -> bool:
     return ok
 
 
+@dataclass(frozen=True)
+class BranchCoverageResult:
+    scope: str
+    covered: int
+    total: int
+    target_percent: int
+
+    @property
+    def passed(self) -> bool:
+        return self.total > 0 and self.covered * 100 >= self.total * self.target_percent
+
+    @property
+    def percent(self) -> float:
+        return (self.covered * 100.0 / self.total) if self.total > 0 else 0.0
+
+
+def _evaluate_branch_totals(scope: str, payload: object, target_percent: int) -> BranchCoverageResult | None:
+    if not isinstance(payload, dict):
+        return None
+    totals = payload.get("totals")
+    if not isinstance(totals, dict):
+        return None
+    covered = totals.get("covered_branches")
+    total = totals.get("num_branches")
+    if type(covered) is not int or type(total) is not int:
+        return None
+    if total <= 0 or covered < 0 or covered > total:
+        return None
+    return BranchCoverageResult(scope=scope, covered=covered, total=total, target_percent=target_percent)
+
+
+def _check_branch_scope(
+    runtime_py: Path,
+    env: dict[str, str],
+    scope: str,
+    target_percent: int,
+    json_path: Path,
+    *,
+    include: str | None = None,
+) -> bool:
+    report_cmd = [str(runtime_py), "-m", "coverage", "report", f"--rcfile={PYPROJECT}", "--fail-under=0"]
+    json_cmd = [str(runtime_py), "-m", "coverage", "json", f"--rcfile={PYPROJECT}", "-o", str(json_path)]
+    if include is not None:
+        include_flag = f"--include={include}"
+        report_cmd.append(include_flag)
+        json_cmd.append(include_flag)
+    run(report_cmd, env=env)
+    json_proc = run(json_cmd, capture=True, env=env)
+    result: BranchCoverageResult | None = None
+    if _passed_proc(json_proc):
+        try:
+            payload: object = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        result = _evaluate_branch_totals(scope, payload, target_percent)
+    if result is None:
+        print(f"FAIL: {scope} branch coverage data unavailable", file=sys.stderr)
+        return False
+    status = "PASS" if result.passed else "FAIL"
+    comparator = ">=" if result.passed else "<"
+    print(
+        f"{status}: {result.scope} branch coverage "
+        f"{result.covered}/{result.total} ({result.percent:.2f}% {comparator} {result.target_percent}%)"
+    )
+    return result.passed
+
+
 def _run_branch_coverage() -> bool:
     print(
         f"\n[Coverage] Core DLP >= {MIN_CORE_BRANCH_COVERAGE}%, combined >= {MIN_BRANCH_COVERAGE}%",
@@ -220,19 +290,25 @@ def _run_branch_coverage() -> bool:
         if not ran:
             print("FAIL: test_dlp.py failed under coverage", file=sys.stderr)
             return False
-        core_report = run(
-            [
-                str(runtime_py), "-m", "coverage", "report", f"--rcfile={PYPROJECT}",
-                "--include=dlp/*,dlp_headroom_addon.py",
-                f"--fail-under={MIN_CORE_BRANCH_COVERAGE}",
-            ],
-            env=env,
-        )
-        total_report = run(
-            [str(runtime_py), "-m", "coverage", "report", f"--rcfile={PYPROJECT}"],
-            env=env,
-        )
-        return _passed_proc(core_report) and _passed_proc(total_report)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            core_ok = _check_branch_scope(
+                runtime_py,
+                env,
+                "Core DLP and addon",
+                MIN_CORE_BRANCH_COVERAGE,
+                tmp_path / "core.json",
+                include="dlp/*,dlp_headroom_addon.py",
+            )
+            total_ok = _check_branch_scope(
+                runtime_py,
+                env,
+                "All configured sources",
+                MIN_BRANCH_COVERAGE,
+                tmp_path / "total.json",
+                include=None,
+            )
+            return core_ok and total_ok
     finally:
         cov_file.unlink(missing_ok=True)
 
@@ -287,36 +363,74 @@ def check_doc_links() -> bool:
     return not broken
 
 
-def check_repo_hygiene() -> bool:
-    print("\n[Hygiene] Sensitive artifacts & .gitignore", flush=True)
-    gitignore = ROOT / ".gitignore"
+@dataclass(frozen=True)
+class GitInventoryResult:
+    status: Literal["ok", "not_a_checkout", "failed"]
+    tracked_count: int = 0
+    forbidden: tuple[str, ...] = ()
+    error: str = ""
+
+
+def _is_git_checkout(root: Path) -> bool:
+    git_entry = root / ".git"
+    return git_entry.exists() or git_entry.is_symlink()
+
+
+def _check_git_tracked(root: Path = ROOT) -> GitInventoryResult:
+    if not _is_git_checkout(root):
+        return GitInventoryResult("not_a_checkout")
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return GitInventoryResult(
+            "failed",
+            error="Git executable not found; cannot enumerate tracked files in this checkout.",
+        )
+    result = run([git_bin, "-C", str(root), "ls-files", "-z"], capture=True)
+    if result is None:
+        return GitInventoryResult(
+            "failed",
+            error="Could not launch git to enumerate tracked files.",
+        )
+    if result.returncode != 0:
+        return GitInventoryResult(
+            "failed",
+            error=f"git ls-files failed (exit {result.returncode}); check Git repository ownership or state.",
+        )
+    files = [path for path in result.stdout.split("\0") if path]
+    bad = [path for path in files if FORBIDDEN_TRACKED_RE.search(path)]
+    return GitInventoryResult("ok", tracked_count=len(files), forbidden=tuple(bad))
+
+
+def _check_gitignore(root: Path) -> list[str] | None:
+    gitignore = root / ".gitignore"
     if not gitignore.is_file():
         print("FAIL: .gitignore missing", file=sys.stderr)
-        return False
+        return None
     entries = {line.strip() for line in gitignore.read_text(encoding="utf-8").splitlines()}
     missing = [item for item in REQUIRED_GITIGNORE if item not in entries]
     for item in missing:
         print(f"MISSING in .gitignore: {item}")
-    tracked_bad = _check_git_tracked()
-    if not missing and not tracked_bad:
-        print("PASS: sensitive files protected")
-        return True
-    return False
+    return missing
 
 
-def _check_git_tracked() -> list[str]:
-    if not (ROOT / ".git").exists():
-        return []
-    git_bin = shutil.which("git")
-    if not git_bin:
-        return []
-    result = run([git_bin, "ls-files"], capture=True)
-    if result is None or result.returncode != 0:
-        return []
-    bad = [line for line in result.stdout.splitlines() if FORBIDDEN_TRACKED_RE.search(line)]
-    for path in bad:
+def check_repo_hygiene(root: Path = ROOT) -> bool:
+    print("\n[Hygiene] Sensitive artifacts & .gitignore", flush=True)
+    missing = _check_gitignore(root)
+    if missing is None:
+        return False
+    inventory = _check_git_tracked(root)
+    if inventory.status == "failed":
+        print(f"FAIL: {inventory.error}", file=sys.stderr)
+        return False
+    for path in inventory.forbidden:
         print(f"FORBIDDEN tracked file: {path}")
-    return bad
+    if missing or inventory.forbidden:
+        return False
+    if inventory.status == "not_a_checkout":
+        print("PASS: .gitignore rules verified (Git tracked-file inventory unavailable outside a Git checkout)")
+        return True
+    print(f"PASS: sensitive files protected ({inventory.tracked_count} tracked files checked)")
+    return True
 
 
 def _venv_site_packages(env_name: str) -> list[Path]:

@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import tomllib
 
-from route_registry import DEFAULT_ROUTES, RouteError, RouteRegistry, load_route_registry
+from route_registry import DEFAULT_ROUTES, RouteError, RouteRegistry, load_route_registry, validate_routes_for_mode
 
 
 ROOT = Path(__file__).resolve().parent
@@ -161,6 +161,7 @@ def _resolve(values: Mapping[str, object], *, preloaded_routes: RouteRegistry | 
     routes_files = _route_files(values["routes_files"], "paths.routes_files")
     try:
         routes = preloaded_routes if preloaded_routes is not None else load_route_registry(routes_files)
+        validate_routes_for_mode(routes, uses_headroom=mode.uses_headroom)
     except RouteError as exc:
         raise ConfigError(str(exc)) from None
     config = RuntimeConfig(

@@ -1,15 +1,19 @@
 """Local TOML policy loading and custom deny/domain scanning."""
 
 from dataclasses import dataclass
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import tomllib
+from typing import Any
 
 from dlp.types import PRIO_POLICY, Span
 
 
 ROOT = Path(__file__).resolve().parent.parent
+POLICY_FINGERPRINT_ENV = "_AGENT_DLP_POLICY_FINGERPRINT"
 DEFAULT_ALLOW_TERMS = frozenset(
     word.lower()
     for word in (
@@ -50,6 +54,32 @@ class Policy:
     internal_domains: tuple[str, ...] = ()
     deny_terms: tuple[tuple[str, str], ...] = ()
     prose_ner: ProseNerConfig = ProseNerConfig()
+
+    def canonical_dict(self) -> dict[str, Any]:
+        """Return a normalized dictionary capturing every setting that affects detection."""
+        by_kind: dict[str, set[str]] = {}
+        for kind, term in self.deny_terms:
+            by_kind.setdefault(kind, set()).add(term)
+        threshold = 0.0 if self.prose_ner.threshold == 0 else float(self.prose_ner.threshold)
+        return {
+            "mask_local_usernames": self.mask_local_usernames,
+            "mask_private_ips": self.mask_private_ips,
+            "allow_terms": sorted(self.allow_terms),
+            "internal_domains": sorted(set(self.internal_domains)),
+            "deny_terms": {kind: sorted(terms) for kind, terms in sorted(by_kind.items())},
+            "prose_ner": {
+                "enabled": self.prose_ner.enabled,
+                "threshold": threshold,
+                "use_onnx": self.prose_ner.use_onnx,
+                "english_model": self.prose_ner.english_model,
+                "polish_model": self.prose_ner.polish_model,
+            },
+        }
+
+    def fingerprint(self) -> str:
+        """Return a stable SHA-256 digest of the effective, normalized policy."""
+        encoded = json.dumps(self.canonical_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _env_bool(name: str, default: bool) -> bool:
