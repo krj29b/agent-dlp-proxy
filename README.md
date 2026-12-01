@@ -16,7 +16,7 @@ CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
 
 See [docs/architecture.md](docs/architecture.md) for the component topology, request/SSE restoration flow, and stack lifecycle diagrams.
 
-For a tagged installation, follow the [release verification and versioning guide](docs/release-verification.md) before extracting the source archive.
+For a tagged installation, follow the [release verification and versioning guide](docs/release-verification.md) before extracting the source archive. The [compatibility, support, and deprecation policy](docs/compatibility-policy.md) lists supported platforms, runtimes, agents, and how breaking changes are announced.
 
 ## Protection Layers
 

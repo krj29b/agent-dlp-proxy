@@ -10,7 +10,7 @@ The version in `pyproject.toml` is the version printed by `agent-dlp --version`.
 | Add a command, optional flag, optional TOML key with a compatible default, or optional JSON field | MINOR |
 | Remove or rename a documented command, flag or TOML key, require a new key, or change a documented default, field type, protection guarantee or exit-code meaning incompatibly | MAJOR from 1.0.0 onward. During 0.x, increment MINOR and describe the migration in the release notes. |
 
-These rules cover `agent-dlp.toml`, `dlp-policy.toml`, operator route packs and machine-readable CLI output. The runtime config accepts schema 1 by default. Route packs require an explicit `schema_version = 1`. Policy files currently use an unversioned schema. Existing valid files must keep their meaning in compatible releases.
+These rules cover `agent-dlp.toml`, `dlp-policy.toml`, operator route packs and machine-readable CLI output. The runtime config accepts schema 1 by default. Route packs require an explicit `schema_version = 1`. Policy files currently use an unversioned schema. Existing valid files must keep their meaning in compatible releases. The [compatibility policy](compatibility-policy.md#deprecation-lifecycle) defines the notice window and warnings that precede a removal.
 
 JSON consumers should check `schema_version` and ignore unfamiliar optional fields. An incompatible change to a versioned input or output requires a new schema version. Dropping support for an existing input schema or changing the default JSON output incompatibly also requires the breaking release increment above.
 
