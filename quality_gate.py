@@ -365,6 +365,23 @@ def _audit_runtime(environment: str) -> bool:
     return _passed_proc(run(command))
 
 
+def _audit_secrets() -> bool:
+    scanner = tool("gitleaks")
+    if not scanner:
+        print("\n[Gitleaks] Skipped (install Gitleaks to scan Git history and staged changes)")
+        return True
+    print("\n[Gitleaks] Git history and staged changes", flush=True)
+    git_bin = shutil.which("git")
+    if not git_bin or not _passed_proc(run([git_bin, "rev-parse", "--verify", "HEAD"], capture=True)):
+        print("Gitleaks requires a Git checkout with a valid HEAD.", file=sys.stderr)
+        return False
+    command = [scanner, "git", "--config", ".gitleaks.toml", "--no-banner", "--ignore-gitleaks-allow", "--redact=100"]
+    checks = [run([*command, *options, "."]) for options in (
+        ("--log-opts=--diff-merges=first-parent HEAD",), ("--pre-commit", "--staged"),
+    )]
+    return all(map(_passed_proc, checks))
+
+
 def _run_pssa() -> bool:
     if sys.platform != "win32":
         return True
@@ -409,7 +426,7 @@ def _resolve_tools():
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--audit", action="store_true", help="Also run network/host audit checks (pip-audit, PSScriptAnalyzer)")
+    parser.add_argument("--audit", action="store_true", help="Also run pip-audit and available Gitleaks/PSScriptAnalyzer checks")
     parser.add_argument("--audit-runtime", choices=AUDITED_RUNTIMES, help="Audit one installed runtime and exit")
     args = parser.parse_args()
     if args.audit_runtime:
@@ -438,6 +455,7 @@ def main() -> int:
     ]
     if args.audit:
         checks.extend(_audit_runtime(env) for env in AUDITED_RUNTIMES)
+        checks.append(_audit_secrets())
         checks.append(_run_pssa())
     passed = all(checks)
     print("\nQuality gate: " + ("PASS" if passed else "FAIL"))
