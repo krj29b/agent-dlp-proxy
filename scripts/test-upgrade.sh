@@ -8,6 +8,7 @@ case "$mode" in
     *) printf 'Usage: bash scripts/test-upgrade.sh [combined|dlp-only]\n' >&2; exit 2 ;;
 esac
 candidate=$(git rev-parse --verify HEAD)
+previous=$(git describe --tags --abbrev=0 --first-parent --match 'v[0-9]*' "$candidate^")
 if [[ -n $(git status --porcelain) || -e .venv || -e .headroom-venv || -e logs ||
       -e agent-dlp.toml || -e dlp-policy.toml || -e .build/p3-upgrade ]]; then
     printf 'Run the upgrade test from a disposable clean checkout.\n' >&2
@@ -114,11 +115,25 @@ check_preserved
 
 "$python" agent_dlp.py stop
 check_stopped
+git switch --detach v0.1.0
+"${installer[@]}"
+check_ready 0.1.0
+check_preserved
+
+"$python" agent_dlp.py stop
+check_stopped
+git switch --detach "$previous"
+"${installer[@]}"
+check_ready "${previous#v}"
+check_preserved
+
+"$python" agent_dlp.py stop
+check_stopped
 git switch --detach "$candidate"
 fail_dependency_install
-git switch --detach v0.2.0
+git switch --detach "$previous"
 "${installer[@]}"
-check_ready 0.2.0
+check_ready "${previous#v}"
 check_preserved
 
 "$python" agent_dlp.py stop
@@ -134,9 +149,9 @@ cp logs/processes.json "$fixture/processes-before-failure.json"
 # Force a dependency install failure after --recreate has stopped the live stack.
 fail_dependency_install
 
-git switch --detach v0.2.0
+git switch --detach "$previous"
 "${installer[@]}"
-check_ready 0.2.0
+check_ready "${previous#v}"
 check_preserved
 "$python" -c '
 import sys, psutil
@@ -151,12 +166,6 @@ for record in read_state(Path(sys.argv[1])).processes:
         pass
 ' "$fixture/processes-before-failure.json"
 
-"$python" agent_dlp.py stop
-check_stopped
-git switch --detach v0.1.0
-"${installer[@]}"
-check_ready 0.1.0
-check_preserved
 "$python" agent_dlp.py stop
 check_stopped
 printf 'Upgrade and rollback qualification passed for %s.\n' "$mode"

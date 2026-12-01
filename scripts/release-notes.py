@@ -59,13 +59,13 @@ def print_exceptions() -> None:
 
 
 def main() -> None:
-    base, commit, version, run_url = sys.argv[1:]
+    base, commit, run_url = sys.argv[1:]
     root = "https://github.com/krj29b/agent-dlp-proxy"
     print(f"Built from `{commit}`. [Changes since {base}]({root}/compare/{base}...{commit}).")
     print_changes()
     print_exceptions()
     docs = f"{root}/blob/{commit}/docs"
-    print(f"\n## Install and verify {version}\n")
+    print("\n## Install and verify\n")
     print(f"- [Verify the checksums and signed provenance]({docs}/release-verification.md)")
     print(f"- [Release qualification evidence]({docs}/qualification/release-evidence.md)")
     print(f"- [Upgrade and rollback]({docs}/qualification/upgrade-rollback.md)")

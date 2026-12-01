@@ -274,7 +274,7 @@ jobs:
           base=$(git describe --tags --abbrev=0 --first-parent --match 'v[0-9]*' HEAD^)
           git log --no-merges -z --format='%s%x00%b' "$base..HEAD" |
             uv run --no-project --python 3.12 -- python -X utf8 scripts/release-notes.py \
-              "$base" "$GITHUB_SHA" "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              "$base" "$GITHUB_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               > "$RUNNER_TEMP/RELEASE-NOTES.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
