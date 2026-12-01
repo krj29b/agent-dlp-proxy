@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic OpenAI-shaped fixture used in test_dlp.py"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^test_dlp\.py$''']
+regexes = ['''^sk-test1234567890abcdefghij$''']
