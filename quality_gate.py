@@ -187,6 +187,7 @@ def _run_pyright(pyright: str) -> bool:
 def _run_shellcheck(shellcheck: str) -> bool:
     print("\n[ShellCheck] *.sh", flush=True)
     scripts = sorted(str(path.relative_to(ROOT)) for base in (ROOT, ROOT / "scripts") for path in base.glob("*.sh"))
+    scripts += sorted(str(path.relative_to(ROOT)) for path in (ROOT / ".githooks").glob("*") if path.is_file())
     if not scripts:
         print("PASS: no shell scripts found")
         return True
@@ -267,7 +268,7 @@ def check_import_boundaries() -> bool:
 def check_doc_links() -> bool:
     print("\n[Docs] Local Markdown link integrity", flush=True)
     doc_files = [
-        *(ROOT / name for name in ("README.md", "SECURITY.md", "AGENTS.md") if (ROOT / name).is_file()),
+        *(ROOT / name for name in ("README.md", "SECURITY.md", "AGENTS.md", "CONTRIBUTING.md") if (ROOT / name).is_file()),
         *sorted((ROOT / "docs").rglob("*.md")),
     ]
     broken: list[str] = []

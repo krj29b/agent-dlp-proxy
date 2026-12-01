@@ -305,6 +305,10 @@ The [performance regression qualification guide](docs/qualification/performance-
 - The [provider protocol compatibility matrix](docs/qualification/protocol-compatibility.md) lists tested routes, stream contracts, modes, and verification limits.
 - Default mode relies on deterministic secret patterns, validated structured PII, and local policy rules. Share only the data the agent may need for the task.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, the branch and pull request workflow, commit conventions, and the quality gate.
+
 ## License
 
 This repository's code is licensed under the [MIT License](LICENSE).

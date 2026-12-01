@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Opt-in pre-commit hook. Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+cd -- "$root"
+
+python=.quality-venv/bin/python
+if [[ -x .quality-venv/Scripts/python.exe ]]; then
+    python=.quality-venv/Scripts/python.exe
+fi
+if [[ ! -x $python ]]; then
+    printf 'pre-commit: %s is missing. Create .quality-venv as described in CONTRIBUTING.md.\n' "$python" >&2
+    exit 1
+fi
+
+# The gate checks the working tree, so unstaged edits are included in the result.
+if ! "$python" quality_gate.py; then
+    printf 'pre-commit: quality_gate.py failed. Fix the reported issues and commit again.\n' >&2
+    exit 1
+fi
