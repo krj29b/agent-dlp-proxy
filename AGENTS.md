@@ -52,7 +52,7 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
 - **Repo hygiene**: required sensitive patterns in `.gitignore` and zero tracked secret/CA/log artifacts
 
-Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit` and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the default and Headroom runtime profiles in separate jobs.
+Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit`, scan Git history and staged changes with Gitleaks when installed, and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the two runtime profiles separately and runs Gitleaks in the Linux x64 PR quality job.
 
 Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].dev`).
 

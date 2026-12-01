@@ -62,7 +62,7 @@ On Windows, set `git config core.autocrlf false` in this checkout. Otherwise Git
 .quality-venv/bin/python quality_gate.py        # required before every commit; must exit 0
 ```
 
-The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `quality_gate.py --audit` to also audit the installed runtimes with `pip-audit`.
+The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `quality_gate.py --audit` to also audit the installed runtimes with `pip-audit` and scan Git history reachable from `HEAD` and staged changes when Gitleaks is on PATH. CI scans the pull request commit range with a checksum-pinned Gitleaks binary and redacted output. Keep any [scanner allowlist](.gitleaks.toml) entry limited to an exact synthetic value, fixture path, and rule. Revoke a detected real credential through its issuing provider and report it privately. [Security policy](SECURITY.md)
 
 Suppressions such as `# noqa`, `# type: ignore`, and `# unref: ignore` must be listed in the [AGENTS.md exception register](AGENTS.md#exception-register) in the same commit, with the tool, rule, exact scope, and rationale. The gate fails if the register and the code disagree.
 
