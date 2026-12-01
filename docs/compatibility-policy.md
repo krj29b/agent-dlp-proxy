@@ -62,7 +62,7 @@ The project does not pin or test specific `codex` or `claude` CLI versions. Supp
 
 - The built-in routes in `route_registry.py` (`DEFAULT_ROUTES`) for the documented commercial API-key endpoints listed above, and the default agent allowlist (`codex`, `claude`).
 - The route pack schema (`schema_version = 1`), its validation rules, and its safety limits: DNS host names only, no IP literals or `localhost`, HTTPS on port 443, at most 64 routes and 32 agents, path patterns of at most 256 characters, and files of at most 256 KiB.
-- The SSE and JSON envelopes that `dlp/sse.py` can restore. A provider whose stream framing differs from these envelopes needs a core parser change. Route packs cannot add parsers.
+- The SSE and JSON envelopes that `dlp/sse.py` can restore. A provider whose stream framing differs from these envelopes needs a core parser change.
 
 **The operator owns:**
 
