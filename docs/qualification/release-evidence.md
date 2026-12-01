@@ -57,6 +57,8 @@
 
 ## 4. Reconstructing and Verifying `v0.2.0`
 
+For new releases, use the [release checklist](../release-checklist.md) and [upgrade and rollback qualification](upgrade-rollback.md).
+
 This historical baseline predates signed build provenance. Subsequent tags built by the P3-02 workflow carry a checksum manifest and Sigstore bundle. Verification commands and the archive installation procedure are in the [release verification guide](../release-verification.md).
 
 ```bash
