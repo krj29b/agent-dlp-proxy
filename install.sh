@@ -137,7 +137,7 @@ if [[ "$recreate" -eq 1 && -e "$stack_dir/logs/processes.json" ]]; then
 fi
 
 printf '[2/6] Ensuring runtime virtual environments...\n'
-ensure_venv "$stack_dir/.venv" 3.12 --seed
+ensure_venv "$stack_dir/.venv" 3.12
 dlp_python="$(venv_python "$stack_dir/.venv")"
 mode="$("$dlp_python" -c 'from runtime_config import load_runtime_config; print(load_runtime_config().mode)')"
 if [[ "$mode" != dlp-only ]]; then
@@ -148,15 +148,15 @@ if [[ "$with_quality" -eq 1 ]]; then
 fi
 
 printf '[3/6] Installing dependencies...\n'
-uv pip install --python "$dlp_python" -r "$stack_dir/pyproject.toml" -c "$stack_dir/constraints/dlp.txt"
+uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" "$stack_dir/constraints/dlp.txt"
 if [[ "$mode" != dlp-only ]]; then
     headroom_python="$(venv_python "$stack_dir/.headroom-venv")"
-    uv pip install --python "$headroom_python" --group headroom -c "$stack_dir/constraints/headroom.txt"
+    uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" "$stack_dir/constraints/headroom.txt"
 fi
 
 if [[ "$with_quality" -eq 1 ]]; then
     quality_python="$(venv_python "$stack_dir/.quality-venv")"
-    uv pip install --python "$quality_python" --group dev
+    uv pip sync --require-hashes --only-binary :all: --strict --python "$quality_python" "$stack_dir/constraints/quality.txt"
 fi
 
 if [[ "$run_tests" -eq 1 ]]; then

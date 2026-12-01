@@ -91,7 +91,7 @@ Operators can extend routes and agent names via declarative TOML route packs (`p
 
 Default scanning runs strictly on the Python 3.12+ standard library for instant startup and zero ML dependencies.
 
-1. **JSON walker (`dlp/engine.py`)**: Recursively traverses request JSON string values. Protocol/metadata keys (`SKIP`, e.g., `role`, `model`, `tools`, `tool_call_id`, `usage`) are skipped to avoid corrupting API envelopes. Explicit secret keys (`SECRET_KEYS`: `password`, `passwd`, `hasło`, `haslo`, `api_key`, `apikey`, `client_secret`) are masked unconditionally.
+1. **JSON walker (`dlp/engine.py`)**: Recursively traverses request JSON string values, including those in `tools` and `function_call`. It skips protocol/metadata keys (`SKIP`, e.g., `role`, `model`, `tool_call_id`, `usage`) to preserve API envelopes. Nonempty string values directly under recognized secret keys (`SECRET_KEYS`, e.g., `password`, `api_key`, `client_secret`, `authorization`) are masked in full. Nested values use the regular detectors unless their own keys match.
 2. **Detection layers (single-pass span resolution)**:
    - **Literal guard**: Existing `[REDACTED_...]` tokens in user text are tagged `LITERAL` (`PRIO_LITERAL`) so they are never confused with synthetic placeholders.
    - **Layer 1 (`dlp/secrets.py`)**: Deterministic secret patterns (API keys, tokens, PEM blocks, credentials).

@@ -7,7 +7,7 @@
 - `dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`) plus optional Layer 4 prose NER (`prose.py`).
 - `dlp_headroom_addon.py` — mitmproxy addon routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders.
 - `stack.py` — cross-platform lifecycle manager (`start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google).
-- `run-agent.sh`, `run-agent.ps1`, `safe-ai.sh`, `safe-ai.ps1`, `install-wrappers.sh`, `*.sh` — agent launchers and PATH wrapper installers.
+- `run-agent.sh`, `run-agent.ps1`, `safe-ai.ps1`, `install-wrappers.sh`, `*.sh` — agent launchers and PATH wrapper installers.
 - `test_dlp.py` — test suite (transport, mock mitmproxy hooks, canary round-trips, clean-code false positives, policy, ReDoS latency, benchmark harness).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venv/bin/python -m benchmarks.runner`).
 - `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/` and `.specs/proposals/{pending,accepted}/`.
@@ -44,21 +44,21 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 Before every commit, run `quality_gate.py` across the entire project. It must exit with code `0`. It enforces:
 
 - **unref**: zero dead code
-- **Ruff** (`E4,E7,E9,F,B,S,UP`, `--target-version py312`): zero violations
+- **Ruff** (`E4,E7,E9,F,B,S,UP,RUF,PTH,SIM,C4,PIE,ASYNC`, `--target-version py312`): zero violations
 - **Radon**: cyclomatic complexity `CC <= 10` for every block
 - **Pyright**: zero static type errors (`pyproject.toml` `[tool.pyright]`, Python 3.12)
 - **ShellCheck**: zero warnings/errors across `*.sh`
-- **Coverage**: `>= 85%` branch coverage on `dlp/` (excluding optional ML `dlp/prose.py`) and `dlp_headroom_addon.py`
+- **Coverage**: `>= 85%` branch coverage on `dlp/` (excluding optional ML `dlp/prose.py`) and `dlp_headroom_addon.py`, and `>= 80%` across all configured coverage sources
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
 - **Repo hygiene**: required sensitive patterns in `.gitignore` and zero tracked secret/CA/log artifacts
 
-Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit` and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the default, prose-enabled, and Headroom runtime profiles in separate jobs.
+Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit` and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the default and Headroom runtime profiles in separate jobs.
 
 Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].dev`).
 
 ```bash
 uv venv --python 3.12 .quality-venv
-uv pip install --python .quality-venv/bin/python --group dev
+uv pip sync --require-hashes --only-binary :all: --strict --python .quality-venv/bin/python constraints/quality.txt
 .quality-venv/bin/python quality_gate.py
 ```
 

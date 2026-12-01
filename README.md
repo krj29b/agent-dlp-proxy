@@ -16,6 +16,8 @@ CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
 
 See [docs/architecture.md](docs/architecture.md) for the component topology, request/SSE restoration flow, and stack lifecycle diagrams.
 
+For a tagged installation, follow the [release verification and versioning guide](docs/release-verification.md) before extracting the source archive.
+
 ## Protection Layers
 
 The scanner in `dlp/` uses Python 3.12+'s standard library for its default layers (instant startup, no ML dependencies required):
@@ -205,8 +207,8 @@ if [[ -x .venv/Scripts/python.exe ]]; then
 fi
 
 # Default code-first stack (fast, zero ML dependencies; versions pinned in pyproject.toml):
-uv pip install --python "$dlp_python" -r pyproject.toml -c constraints/dlp.txt
-uv pip install --python "$headroom_python" --group headroom -c constraints/headroom.txt
+uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" constraints/dlp.txt
+uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" constraints/headroom.txt
 
 "$dlp_python" test_dlp.py
 bash ./install-wrappers.sh

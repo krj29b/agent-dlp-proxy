@@ -1,6 +1,14 @@
+[build-system]
+requires = ["uv_build==0.13.5"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "dlp"
+module-root = ""
+
 [project]
 name = "agent-dlp-proxy"
-version = "0.1.0"
+version = "0.2.1"
 description = "Local code-first DLP and token-compression proxy stack for CLI coding agents"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -16,7 +24,9 @@ headroom = [
     "headroom-ai[proxy]==0.45.0",
 ]
 audit = [
+    "cyclonedx-bom==9.0.1",
     "pip-audit==2.10.1",
+    "pip-licenses==5.5.5",
 ]
 dev = [
     {include-group = "audit"},
@@ -54,6 +64,7 @@ include = [
     "dlp_headroom_addon.py",
     "stack.py",
     "quality_gate.py",
+    "scripts/check-licenses.py",
     "test_dlp.py",
     "test_integration.py",
 ]
