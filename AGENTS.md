@@ -34,6 +34,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - **Commit messages**: Use Conventional Commits (`<type>(<scope>): <imperative summary>`, e.g., `feat(dlp): ...`, `fix(ci): ...`, `docs: ...`, `test(install): ...`, `chore(release): ...`; lowercase type/scope, `<= 72` chars, no trailing period, optional milestone ID in parentheses such as `(P2-03)`).
 - Check `DEAD_ENDS.md` (if present locally) before attempting non-obvious workarounds, and log any abandoned approach there so subsequent agents do not repeat it.
 - Check `.specs/` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`, `status.md`), and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
+- **Protect local untracked workspaces**: Never run destructive untracked cleanups (`git clean -f`, `git clean -fd`, `git clean -fdx`) and never delete `.specs/` or `.build/` (they are gitignored local state with no Git history).
 - Run tests via `.venv`:
   - `.venv/bin/python test_dlp.py` (Windows: `.venv/Scripts/python.exe test_dlp.py`)
   - Add `--transport-only` for fast transport/hook checks.
