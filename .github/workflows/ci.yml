@@ -210,6 +210,31 @@ jobs:
             sbom.cdx.json
             licenses.json
 
+  upgrade-rollback:
+    name: Upgrade and rollback (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: Verify the historical and candidate releases
+        shell: bash
+        run: |
+          # Keep the test runner outside the checkout while switching revisions.
+          cp scripts/test-upgrade.sh "$RUNNER_TEMP/test-upgrade.sh"
+          bash "$RUNNER_TEMP/test-upgrade.sh" combined
+          git switch --detach "$GITHUB_SHA"
+
   release-build:
     name: Reproducible release build and archive install
     runs-on: ubuntu-latest
@@ -217,6 +242,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -242,22 +268,48 @@ jobs:
           uv pip install --offline --no-deps --python "$python" "$RUNNER_TEMP"/dist/*.whl
           uv pip check --python "$python"
           "$python" -I -c 'from dlp.engine import Scanner; Scanner()'
+      - name: Render draft release notes
+        shell: bash
+        run: |
+          base=$(git describe --tags --abbrev=0 --first-parent --match 'v[0-9]*' HEAD^)
+          git log --no-merges -z --format='%s%x00%b' "$base..HEAD" |
+            uv run --no-project --python 3.12 -- python -X utf8 scripts/release-notes.py \
+              "$base" "$GITHUB_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              > "$RUNNER_TEMP/RELEASE-NOTES.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-distributions
           path: ${{ runner.temp }}/dist/
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/RELEASE-NOTES.md
+          if-no-files-found: error
 
   draft-release:
     name: Attest and stage tagged release
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
-    needs: [quality-gate, clean-install, full-stack-integration, dependency-audit, release-build]
+    needs: [quality-gate, clean-install, full-stack-integration, dependency-audit, release-build, upgrade-rollback]
     runs-on: ubuntu-latest
     permissions:
       attestations: write
       contents: write
       id-token: write
     steps:
+      - name: Check that the release tag has no existing draft or published entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo 'A release entry already exists for this tag. Review it before staging assets.' >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-notes
+          path: notes
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-distributions
@@ -289,4 +341,4 @@ jobs:
         run: |
           cp "$BUNDLE" dist/provenance.sigstore.json
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --draft --title "$GITHUB_REF_NAME" --notes "Built from $GITHUB_SHA."
+            --verify-tag --draft --title "$GITHUB_REF_NAME" --notes-file notes/RELEASE-NOTES.md
