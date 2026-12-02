@@ -2,6 +2,7 @@
 
 import argparse
 from collections.abc import Sequence
+from contextlib import suppress
 import json
 import math
 import os
@@ -37,6 +38,7 @@ def _parser() -> argparse.ArgumentParser:
         parser.add_argument("--" + key.replace("_", "-"), help=f"Override {variable} and the configuration file")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     run = commands.add_parser("run", help="Start the selected mode and run a coding agent")
+    run.add_argument("--legacy-wrapper", action="store_true", help=argparse.SUPPRESS)
     run.add_argument("agent", help="Agent CLI name (default: codex, claude)")
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
@@ -106,25 +108,35 @@ def _agent_environment(config: RuntimeConfig) -> dict[str, str]:
     return env
 
 
-def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig) -> int:
+def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig, *, legacy_wrapper: bool) -> int:
     command = _agent_command(agent)
+    if legacy_wrapper and not config.mode.dlp_enabled:
+        raise ConfigError("Legacy safe-* launchers require DLP. Use agent-dlp run for compression-only mode.")
     with stack.stack_lock():
         stack.ensure(config)
     if not config.ca_bundle.is_file():
         raise RuntimeError("Missing CA bundle. Run agent-dlp start to prepare the stack.")
     if not config.mode.dlp_enabled:
         print(config.mode.summary, file=sys.stderr)
-    forwarded = arguments[1:] if arguments[:1] == ["--"] else arguments
+    forwarded = arguments[1:] if not legacy_wrapper and arguments[:1] == ["--"] else arguments
     try:
         child = subprocess.run([*command, *forwarded], env=_agent_environment(config), check=False)  # noqa: S603
     except OSError as exc:
         raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
+    if legacy_wrapper:
+        # A statistics failure must preserve the agent's exit status.
+        with suppress(Exception):
+            print(f"\n{stack.format_stats_snapshot(config=config)}", file=sys.stderr)
+    return _child_exit_status(child.returncode)
+
+
+def _child_exit_status(returncode: int) -> int:
     if sys.platform == "win32":
         # Windows reports a DWORD. SystemExit accepts its signed equivalent.
-        return child.returncode - (1 << 32) if child.returncode >= (1 << 31) else child.returncode
-    if child.returncode < 0:
-        return 128 - child.returncode
-    return child.returncode
+        return returncode - (1 << 32) if returncode >= (1 << 31) else returncode
+    if returncode < 0:
+        return 128 - returncode
+    return returncode
 
 
 def _stats(watch: float | None, recent: int, config: RuntimeConfig) -> None:
@@ -170,7 +182,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if args.agent not in allowed_agents:
             choices = ", ".join(allowed_agents)
             parser.error(f"argument agent: invalid choice: {args.agent!r} (choose from {choices})")
-        return _run_agent(args.agent, args.agent_args, config)
+        return _run_agent(args.agent, args.agent_args, config, legacy_wrapper=args.legacy_wrapper)
     if args.command == "config":
         _show_config(config, args.json)
     elif args.command == "status":

@@ -7,7 +7,7 @@
 - `dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`) plus optional Layer 4 prose NER (`prose.py`).
 - `dlp_headroom_addon.py` — mitmproxy addon routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders.
 - `stack.py` — cross-platform lifecycle manager (`start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google).
-- `run-agent.sh`, `run-agent.ps1`, `safe-ai.ps1`, `install-wrappers.sh`, `*.sh` — agent launchers and PATH wrapper installers.
+- `agent_dlp.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI, Bash entry point, and PATH wrapper installer.
 - `test_dlp.py` — test suite (transport, mock mitmproxy hooks, canary round-trips, clean-code false positives, policy, ReDoS latency, benchmark harness).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venv/bin/python -m benchmarks.runner`).
 - `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/` and `.specs/proposals/{pending,accepted}/`.
