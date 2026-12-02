@@ -42,7 +42,7 @@ from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction,
 from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_contract
 from benchmarks.regression import assess_timing, run_smoke, smoke_result
 import diagnostics
-from dlp.engine import walk
+from dlp.engine import MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
 from dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
 from dlp.prose import extract_prose_segments
@@ -722,6 +722,9 @@ class LifecycleTests(unittest.TestCase):
         state_patch = patch.object(stack, "STATE", self.path)
         state_patch.start()
         self.addCleanup(state_patch.stop)
+        policy_root_patch = patch.object(policy_module, "ROOT", self.path.parent)
+        policy_root_patch.start()
+        self.addCleanup(policy_root_patch.stop)
 
     def _state(self, phase: Phase) -> StackState:
         return StackState(
@@ -1932,6 +1935,218 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(json.loads(stats.path.read_text(encoding="utf-8"))["blocked"], 1)
             self.assertFalse(stats._warned)
 
+    def _stream_anthropic_placeholder_edit(self, addon: DLP, placeholder: str) -> tuple[str, dict[str, Any]]:
+        flow = FakeFlow(
+            flow_id="f-turn3-sse",
+            request=FakeRequest(
+                host="api.anthropic.com",
+                path="/v1/messages",
+                content=json.dumps({"messages": [{"role": "user", "content": "Stream edit"}], "stream": True}).encode(),
+            ),
+        )
+        asyncio.run(addon.request(cast(HTTPFlow, flow)))
+        self.assertEqual(addon.mappings[flow.id], {})
+        flow.response = FakeMessage(headers={"content-type": "text/event-stream"})
+        addon.responseheaders(cast(HTTPFlow, flow))
+        stream = flow.response.stream
+        self.assertIsInstance(stream, SSE)
+        cut = len(placeholder) // 2
+        arg_json = f'{{"new_string":"project = \\"{placeholder}\\""}}'
+        arg_cut = arg_json.index(placeholder) + cut
+        events = [
+            ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                     "delta": {"type": "text_delta", "text": f"Apply {placeholder[:cut]}"}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                     "delta": {"type": "text_delta", "text": f"{placeholder[cut:]} done"}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                     "delta": {"type": "input_json_delta", "partial_json": arg_json[:arg_cut]}}),
+            ("content_block_delta", {"type": "content_block_delta", "index": 1,
+                                     "delta": {"type": "input_json_delta", "partial_json": arg_json[arg_cut:]}}),
+            ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+        ]
+        wire = CrossEventSseTests._encode_sse(events)
+        parsed = CrossEventSseTests._parse_sse_events(stream(wire[:37]) + stream(wire[37:]) + stream(b""))
+        asyncio.run(addon.response(cast(HTTPFlow, flow)))
+        self.assertNotIn(flow.id, addon.mappings)
+        rebuilt_text = "".join(
+            ev["delta"]["text"] for ev in parsed
+            if isinstance(ev, dict) and ev.get("delta", {}).get("type") == "text_delta"
+        )
+        rebuilt_json = "".join(
+            ev["delta"]["partial_json"] for ev in parsed
+            if isinstance(ev, dict) and ev.get("delta", {}).get("type") == "input_json_delta"
+        )
+        return rebuilt_text, json.loads(rebuilt_json)
+
+    def test_multi_turn_stateful_restoration_across_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = DLP(Path(folder) / "dlp-stats.json")
+            addon.scanner = Scanner(Policy(deny_terms=(("PROJECT", "ProjectPhoenix"),)))
+            self.assertEqual(addon.scanner.vault.max_entries, MAX_SESSION_MAPPINGS)
+
+            flow1 = FakeFlow(
+                flow_id="f-turn1",
+                request=FakeRequest(
+                    host="api.anthropic.com",
+                    path="/v1/messages",
+                    content=json.dumps({"messages": [{"role": "user", "content": "Inspect ProjectPhoenix"}]}).encode(),
+                ),
+            )
+            asyncio.run(addon.request(cast(HTTPFlow, flow1)))
+            assert flow1.request.content is not None
+            turn1_text = json.loads(flow1.request.content)["messages"][0]["content"]
+            placeholder = turn1_text.removeprefix("Inspect ")
+            self.assertRegex(placeholder, r"^\[REDACTED_PROJECT_\d{29}\]$")
+            flow1.response = FakeMessage(
+                content=json.dumps({"content": [{"type": "text", "text": f"Ack {placeholder}"}]}).encode(),
+                headers={"content-type": "application/json"},
+            )
+            asyncio.run(addon.response(cast(HTTPFlow, flow1)))
+            self.assertNotIn(flow1.id, addon.mappings)
+            self.assertEqual(json.loads(flow1.response.content)["content"][0]["text"], "Ack ProjectPhoenix")
+
+            flow2 = FakeFlow(
+                flow_id="f-turn2-json",
+                request=FakeRequest(
+                    host="api.anthropic.com",
+                    path="/v1/messages",
+                    content=json.dumps({"messages": [{"role": "user", "content": "Apply follow-up"}]}).encode(),
+                ),
+            )
+            asyncio.run(addon.request(cast(HTTPFlow, flow2)))
+            self.assertEqual(addon.mappings[flow2.id], {})
+            flow2.response = FakeMessage(
+                content=json.dumps({
+                    "type": "message",
+                    "content": [
+                        {"type": "text", "text": f"Edited {placeholder}"},
+                        {"type": "tool_use", "id": "t1", "name": "Edit", "input": {"new_string": placeholder}},
+                    ],
+                }).encode(),
+                headers={"content-type": "application/json"},
+            )
+            asyncio.run(addon.response(cast(HTTPFlow, flow2)))
+            self.assertNotIn(flow2.id, addon.mappings)
+            restored_turn2 = json.loads(flow2.response.content)
+            self.assertEqual(restored_turn2["content"][0]["text"], "Edited ProjectPhoenix")
+            self.assertEqual(restored_turn2["content"][1]["input"]["new_string"], "ProjectPhoenix")
+
+            rebuilt_text, rebuilt_args = self._stream_anthropic_placeholder_edit(addon, placeholder)
+            self.assertEqual(rebuilt_text, "Apply ProjectPhoenix done")
+            self.assertEqual(rebuilt_args, {"new_string": 'project = "ProjectPhoenix"'})
+            self.assertEqual(len(addon.scanner.vault), 1)
+
+            headless = DLP(Path(folder) / "headless.json")
+            headless.mappings["f-headless"] = {"[REDACTED_SECRET_1]": "headless-secret"}
+            hl_flow = FakeFlow(
+                flow_id="f-headless",
+                response=FakeMessage(
+                    content=b'{"text":"[REDACTED_SECRET_1]"}',
+                    headers={"content-type": "application/json"},
+                ),
+            )
+            asyncio.run(headless.response(cast(HTTPFlow, hl_flow)))
+            self.assertEqual(json.loads(hl_flow.response.content), {"text": "headless-secret"})
+
+    def _assert_vault_lru_and_collision(self) -> None:
+        vault = SessionVault(max_entries=3, key=b"k" * 32)
+        p1 = vault.resolve("SECRET", "val-1", {})
+        p2 = vault.resolve("SECRET", "val-2", {})
+        p3 = vault.resolve("SECRET", "val-3", {})
+        vault.commit({p1: "val-1", p2: "val-2", p3: "val-3"})
+        self.assertEqual(len(vault), 3)
+        _, keys_before, _ = vault.snapshot()
+        vault.commit({})
+        vault.commit({p1: "val-1"})
+        _, keys_after, _ = vault.snapshot()
+        self.assertIs(keys_before, keys_after)
+
+        p4 = vault.resolve("SECRET", "val-4", {})
+        vault.commit({p4: "val-4"})
+        snap_map, _, _ = vault.snapshot()
+        self.assertEqual(len(vault), 3)
+        self.assertNotIn(p2, snap_map)
+        self.assertEqual(snap_map, {p1: "val-1", p3: "val-3", p4: "val-4"})
+
+        coll_vault = SessionVault(max_entries=4, key=b"c" * 32)
+        digests = [b"\xaa" * 32, b"\xaa" * 32, b"\xbb" * 32, b"\xbb" * 32, b"\xcc" * 32]
+        with patch("dlp.engine.hmac.digest", side_effect=digests):
+            first = coll_vault.resolve("SECRET", "one", {})
+            coll_vault.commit({first: "one"})
+            second = coll_vault.resolve("SECRET", "two", {})
+            third = coll_vault.resolve("SECRET", "three", {second: ("SECRET", "two")})
+        self.assertEqual(len({first, second, third}), 3)
+
+    async def _cancel_inflight_scan(self, addon: DLP, raw_body: bytes) -> None:
+        flow = FakeFlow(flow_id="f-cancel", request=FakeRequest(content=raw_body))
+        started: asyncio.Future[asyncio.Task[Any]] = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
+
+        async def slow_scan(fn: Any, *args: Any) -> tuple[bytes, dict[str, str]]:
+            worker = asyncio.current_task()
+            assert worker is not None
+            started.set_result(worker)
+            await release.wait()
+            return fn(*args)
+
+        with patch("dlp_headroom_addon.asyncio.to_thread", new=slow_scan):
+            req_task = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
+            worker = await asyncio.wait_for(started, timeout=2)
+            req_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await req_task
+            release.set()
+            await worker
+
+    def test_session_vault_lru_eviction_collision_probe_and_rejected_request_isolation(self) -> None:
+        self._assert_vault_lru_and_collision()
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            assert addon.scanner is not None
+            addon.scanner.vault = SessionVault(max_entries=2, key=b"s" * 32)
+            for idx, secret in enumerate(("sk-test1111111111abcdefghij", "sk-test2222222222abcdefghij")):
+                ok_flow = FakeFlow(
+                    flow_id=f"seed-{idx}",
+                    request=FakeRequest(content=json.dumps({"input": secret}).encode()),
+                )
+                asyncio.run(addon.request(cast(HTTPFlow, ok_flow)))
+                addon.error(cast(HTTPFlow, ok_flow))
+            baseline, _, _ = addon.scanner.vault.snapshot()
+            self.assertEqual(len(baseline), 2)
+
+            big_raw = FakeFlow(
+                flow_id="f-413-raw",
+                request=FakeRequest(content=b'{"input":"' + b"x" * (MAX_BODY + 16) + b'"}'),
+            )
+            asyncio.run(addon.request(cast(HTTPFlow, big_raw)))
+            self.assertEqual(big_raw.response.status_code, 413)
+
+            big_out = FakeFlow(
+                flow_id="f-413-out",
+                request=FakeRequest(content=b'{"i":"sk-test3333333333abcdefghij"}'),
+            )
+            with patch("dlp_headroom_addon.MAX_BODY", 42):
+                asyncio.run(addon.request(cast(HTTPFlow, big_out)))
+            self.assertEqual(big_out.response.status_code, 413)
+
+            too_many = FakeFlow(
+                flow_id="f-422-cap",
+                request=FakeRequest(
+                    content=b'{"input":"sk-test4444444444abcdefghij and sk-test5555555555abcdefghij"}',
+                ),
+            )
+            with patch("dlp.engine.MAX_MAPPINGS", 1), patch.object(addon.scanner, "vault", addon.scanner.vault):
+                asyncio.run(addon.request(cast(HTTPFlow, too_many)))
+            self.assertEqual(too_many.response.status_code, 422)
+            self.assertEqual(MAX_MAPPINGS, 8192)
+
+            asyncio.run(self._cancel_inflight_scan(
+                addon, b'{"input":"sk-test6666666666abcdefghij"}',
+            ))
+            after, _, _ = addon.scanner.vault.snapshot()
+            self.assertEqual(after, baseline)
+
 
 class CodeFirstScannerTests(unittest.TestCase):
     def setUp(self):
@@ -2236,15 +2451,55 @@ class CodeFirstScannerTests(unittest.TestCase):
                 self.assertEqual(mapping, {}, f"Unexpected redaction for: {sample}")
                 self.assertEqual(masked["text"], sample)
 
-    def test_cache_stores_no_raw_secrets_and_isolates_prefixes(self):
+    def test_cache_stores_no_raw_secrets_and_isolates_prefixes(self) -> None:
         payload = {"text": "Key: sk-test1234567890abcdefghij"}
         masked_a, map_a = self.scanner.sanitize(payload)
         masked_b, map_b = self.scanner.sanitize(payload)
-        self.assertNotEqual(masked_a["text"], masked_b["text"])
+        other_scanner = Scanner(Policy())
+        masked_c, map_c = other_scanner.sanitize(payload)
+        self.assertEqual(masked_a, masked_b)
+        self.assertEqual(map_a, map_b)
+        self.assertNotEqual(masked_a["text"], masked_c["text"])
         self.assertEqual(restore_json(masked_a, map_a), payload)
         self.assertEqual(restore_json(masked_b, map_b), payload)
+        self.assertEqual(restore_json(masked_c, map_c), payload)
         cache_dump = repr(list(self.scanner.sanitize_cache.values()))
         self.assertNotIn("sk-test1234567890abcdefghij", cache_dump)
+
+    def test_literal_placeholder_in_client_input_cannot_dereference_session_vault(self) -> None:
+        secret = "sk-test9999999999abcdefghij"
+        masked_turn1, map_turn1 = self.scanner.sanitize({"text": secret})
+        p1 = masked_turn1["text"]
+        self.assertEqual(map_turn1, {p1: secret})
+
+        turn2_payload = {"text": f"Untrusted literal {p1}", "nested": [p1]}
+        masked_turn2, map_turn2 = self.scanner.sanitize(turn2_payload)
+        self.assertNotIn(p1, json.dumps(masked_turn2))
+        (p2,) = list(map_turn2)
+        self.assertTrue(p2.startswith("[REDACTED_LITERAL_"))
+        self.assertEqual(map_turn2[p2], p1)
+
+        snap_map, snap_keys, snap_max = self.scanner.restoration_snapshot(map_turn2)
+        self.assertEqual(snap_map[p1], secret)
+        self.assertEqual(snap_map[p2], p1)
+
+        restored_doc = restore_json(
+            {"text": masked_turn2["text"], "arguments": json.dumps({"literal": p2})},
+            snap_map,
+        )
+        self.assertEqual(restored_doc["text"], f"Untrusted literal {p1}")
+        self.assertEqual(json.loads(restored_doc["arguments"]), {"literal": p1})
+        self.assertNotIn(secret, json.dumps(restored_doc))
+
+        sse_wire = CrossEventSseTests._encode_sse([
+            (None, {"type": "response.output_text.delta", "delta": f"Echo {p2[:16]}"}),
+            (None, {"type": "response.output_text.delta", "delta": p2[16:]}),
+            (None, "[DONE]"),
+        ])
+        stream = SSE(snap_map, sorted_keys=snap_keys, max_key_len=snap_max)
+        sse_out = (stream(sse_wire) + stream(b"")).decode("utf-8")
+        self.assertIn(p1, sse_out)
+        self.assertNotIn(secret, sse_out)
 
     def test_prose_segmenter_excludes_code_blocks_diffs_and_numbered_files(self):
         doc = (
@@ -3613,5 +3868,6 @@ if __name__ == "__main__":
         tempfile.TemporaryDirectory() as folder,
         patch.dict(os.environ, env, clear=True),
         patch.object(runtime_config, "DEFAULT_CONFIG_FILE", Path(folder) / "agent-dlp.toml"),
+        patch.object(policy_module, "ROOT", Path(folder)),
     ):
         raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())

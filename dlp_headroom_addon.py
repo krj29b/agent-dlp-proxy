@@ -336,8 +336,10 @@ def _json_body(body: bytes) -> dict[str, Any]:
     return payload
 
 
-def sanitize_request(scanner: Scanner, body: bytes | None, encoding: str = "identity") -> tuple[bytes, dict[str, str]]:
-    clean, mapping = scanner.sanitize(_json_body(_checked_body(body, encoding)))
+def sanitize_request(
+    scanner: Scanner, body: bytes | None, encoding: str = "identity", *, commit: bool = True,
+) -> tuple[bytes, dict[str, str]]:
+    clean, mapping = scanner.sanitize(_json_body(_checked_body(body, encoding)), commit=commit)
     try:
         content = dump(clean)
         if len(content) > MAX_BODY:
@@ -346,6 +348,10 @@ def sanitize_request(scanner: Scanner, body: bytes | None, encoding: str = "iden
         mapping.clear()
         raise
     return content, mapping
+
+
+def _scan_uncommitted(scanner: Scanner, body: bytes | None, encoding: str) -> tuple[bytes, dict[str, str]]:
+    return sanitize_request(scanner, body, encoding, commit=False)
 
 
 def _discard_scan(task: asyncio.Task[tuple[bytes, dict[str, str]]]) -> None:
@@ -357,7 +363,7 @@ def _discard_scan(task: asyncio.Task[tuple[bytes, dict[str, str]]]) -> None:
 async def _scan_request(
     scanner: Scanner, body: bytes | None, encoding: str = "identity",
 ) -> tuple[bytes, dict[str, str]]:
-    task = asyncio.create_task(asyncio.to_thread(sanitize_request, scanner, body, encoding))
+    task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -403,12 +409,24 @@ def _should_offload_response(raw: bytes | None, encoding: str) -> bool:
     return raw is not None and (encoding != "identity" or len(raw) >= RESPONSE_OFFLOAD_BYTES)
 
 
-def _restore_response_body(raw: bytes | None, encoding: str, mime: str, mapping: dict[str, str]) -> bytes:
+def _restore_response_body(
+    raw: bytes | None,
+    encoding: str,
+    mime: str,
+    mapping: dict[str, str],
+    sorted_keys: tuple[str, ...] | None = None,
+    max_key_len: int | None = None,
+) -> bytes:
     body = _checked_body(raw, encoding)
     if mime == "text/event-stream":
-        stream = SSE(mapping)
+        stream = SSE(mapping, sorted_keys=sorted_keys, max_key_len=max_key_len)
         return stream(body) + stream(b"")
     return dump(restore_json(json.loads(body), mapping))
+
+
+def _clear_stream_mapping(response: http.Response | None) -> None:
+    if response is not None and isinstance(response.stream, SSE):
+        response.stream.mapping.clear()
 
 
 class DLP:
@@ -429,7 +447,8 @@ class DLP:
                 raise PolicyError("Policy changed during stack startup; restart the stack.")
             self.stats = DLPStats(self.stats_file if self.stats_file is not None else config.stats_file)
             scanner = Scanner(policy)
-            scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."})
+            scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."}, commit=False)
+            scanner.clear_vault()
             self.stats.reset()
             self.scanner = scanner
         self.config = config
@@ -481,6 +500,7 @@ class DLP:
             content, mapping = await _scan_request(scanner, request.raw_content, message_encoding(request))
             endpoint = endpoint_label(request, spec, self.routes)
             self.forward(request, port, content, spec)
+            scanner.commit_mappings(mapping)
             self.mappings[flow.id] = mapping
             flow.response = None
         except RequestTooLarge:
@@ -511,6 +531,15 @@ class DLP:
         self.stats_file: Path | None = stats_file
         self.stats: DLPStats = DLPStats(stats_file if stats_file is not None else STATS_FILE)
 
+    def _restoration_snapshot(
+        self, flow_mapping: Mapping[str, str],
+    ) -> tuple[dict[str, str], tuple[str, ...], int]:
+        if self.scanner is not None:
+            return self.scanner.restoration_snapshot(flow_mapping)
+        copied = dict(flow_mapping)
+        sorted_keys = tuple(sorted(copied))
+        return copied, sorted_keys, max((len(key) for key in sorted_keys), default=0)
+
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         if flow.response is None or content_type(flow.response) != "text/event-stream":
             return
@@ -518,36 +547,63 @@ class DLP:
             flow.response.stream = True
             return
         if flow.id in self.mappings and message_encoding(flow.response) == "identity":
+            mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id])
             flow.response.headers.pop("content-length", None)
-            flow.response.stream = SSE(self.mappings[flow.id])
+            flow.response.stream = SSE(mapping, sorted_keys=sorted_keys, max_key_len=max_key_len)
 
-    async def response(self, flow: http.HTTPFlow) -> None:
-        mapping = self.mappings.pop(flow.id, None)
-        response = flow.response
-        if not mapping or response is None or response.stream:
-            return
-        mime = content_type(response)
-        if not _is_restorable_mime(mime):
-            mapping.clear()
-            return
+    async def _restore_buffered(
+        self,
+        response: http.Response,
+        mime: str,
+        mapping: dict[str, str],
+        sorted_keys: tuple[str, ...],
+        max_key_len: int,
+    ) -> None:
         encoding = message_encoding(response)
         raw = response.raw_content
+        if _should_offload_response(raw, encoding):
+            restored = await asyncio.to_thread(
+                _restore_response_body, raw, encoding, mime, mapping, sorted_keys, max_key_len,
+            )
+        else:
+            restored = _restore_response_body(raw, encoding, mime, mapping, sorted_keys, max_key_len)
+        response.headers.pop("content-encoding", None)
+        response.content = restored
+
+    async def _restore_flow_response(
+        self, response: http.Response, flow_mapping: dict[str, str],
+    ) -> None:
+        mime = content_type(response)
+        mapping: dict[str, str] = {}
         try:
-            if _should_offload_response(raw, encoding):
-                restored = await asyncio.to_thread(_restore_response_body, raw, encoding, mime, mapping)
-            else:
-                restored = _restore_response_body(raw, encoding, mime, mapping)
-            response.headers.pop("content-encoding", None)
-            response.content = restored
+            if not _is_restorable_mime(mime):
+                return
+            mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping)
+            if not mapping:
+                return
+            await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
         except (ValueError, TypeError, RecursionError, zlib.error, zstd_codec.ZstdError):
             LOG.warning("DLP could not decode the response")
         finally:
+            flow_mapping.clear()
             mapping.clear()
+
+    async def response(self, flow: http.HTTPFlow) -> None:
+        flow_mapping = self.mappings.pop(flow.id, None)
+        if flow_mapping is None:
+            return
+        response = flow.response
+        if response is None or response.stream:
+            _clear_stream_mapping(response)
+            flow_mapping.clear()
+            return
+        await self._restore_flow_response(response, flow_mapping)
 
     def error(self, flow: http.HTTPFlow) -> None:
         mapping = self.mappings.pop(flow.id, None)
         if mapping is not None:
             mapping.clear()
+        _clear_stream_mapping(flow.response)
 
 
 addons = [DLP()]

@@ -1,6 +1,6 @@
 # System Architecture
 
-`agent-dlp-proxy` is a local, loopback-only DLP and token-compression proxy for CLI coding agents (`codex`, `claude`). Its core invariant is **DLP-before-compression**: sensitive values in supported HTTPS JSON requests are replaced with per-request placeholders inside `mitmdump` before the request ever reaches Headroom or an upstream model provider, and restored locally on the way back.
+`agent-dlp-proxy` is a local, loopback-only DLP and token-compression proxy for CLI coding agents (`codex`, `claude`). Its core invariant is **DLP-before-compression**: sensitive values in supported HTTPS JSON requests are replaced with ephemeral-keyed, session-scoped deterministic placeholders inside `mitmdump` (within the running `Scanner` process) before the request ever reaches Headroom or an upstream model provider, and restored locally on the way back.
 
 For security assumptions and verified invariant evidence, see [threat-model.md](threat-model.md) and [p0-requirements.md](qualification/p0-requirements.md).
 
@@ -91,7 +91,7 @@ Operators can extend routes and agent names via declarative TOML route packs (`p
 
 Default scanning runs strictly on the Python 3.12+ standard library for instant startup and zero ML dependencies.
 
-1. **JSON walker (`dlp/engine.py`)**: Recursively traverses request JSON string values, including `tools`, `function_call`, `reasoning`, `client_metadata`, and nested tool payloads. It skips only known scalar protocol-metadata leaf fields at explicit envelope/schema positions (never skipping nested `dict`/`list` subtrees or user payload keys inside tool inputs/outputs). Nonempty string values directly under recognized secret keys (`SECRET_KEYS`, e.g., `password`, `api_key`, `x-api-key`, `api-key`, `client_secret`, `authorization`) are masked in full; nested values use the regular detectors unless their own keys match. On inbound responses, `restore_json()` (`dlp/sse.py`) traverses all JSON strings across every key to restore active per-request placeholders.
+1. **JSON walker (`dlp/engine.py`)**: Recursively traverses request JSON string values, including `tools`, `function_call`, `reasoning`, `client_metadata`, and nested tool payloads. It skips only known scalar protocol-metadata leaf fields at explicit envelope/schema positions (never skipping nested `dict`/`list` subtrees or user payload keys inside tool inputs/outputs). Nonempty string values directly under recognized secret keys (`SECRET_KEYS`, e.g., `password`, `api_key`, `x-api-key`, `api-key`, `client_secret`, `authorization`) are masked in full; nested values use the regular detectors unless their own keys match. On inbound responses, `restore_json()` (`dlp/sse.py`) traverses all JSON strings across every key to restore active session placeholders from the per-response restoration snapshot.
 2. **Detection layers (single-pass span resolution)**:
    - **Literal guard**: Existing `[REDACTED_...]` tokens in user text are tagged `LITERAL` (`PRIO_LITERAL`) so they are never confused with synthetic placeholders.
    - **Layer 1 (`dlp/secrets.py`)**: Deterministic secret patterns (API keys, tokens, PEM blocks, credentials).
@@ -99,7 +99,7 @@ Default scanning runs strictly on the Python 3.12+ standard library for instant 
    - **Layer 3 (`dlp/policy.py`)**: User policy (`dlp-policy.toml`) deny patterns, deny domains, and allowlisted terms.
    - **Layer 4 (`dlp/prose.py`)**: Optional prose NER, excluded from the initial qualified release (`STAB-04`).
 3. **Offset-only cache**: `Scanner.sanitize_cache` is an LRU (`MAX_CACHE = 1024`) keyed by SHA-256 digest of input text, storing only `(start, end, kind)` tuples — never raw secret values.
-4. **Per-request placeholder isolation**: Each request generates a fresh 96-bit random prefix (`secrets.randbits(96)`), producing `[REDACTED_<KIND>_<PREFIX><INDEX>]` placeholders up to `MAX_MAPPINGS = 8192` per request. Mappings live only in memory under `flow.id`.
+4. **Session-scoped deterministic placeholders & bounded vault**: `SessionVault` generates an ephemeral in-memory 256-bit CSPRNG `_hmac_key` at `Scanner` startup (never persisted to disk and rotated on stack stop/restart) and derives 96-bit HMAC-SHA256 tags (`_HMAC_BYTES = 12`, formatted as `[REDACTED_<KIND>_<29d_hmac>]` with deterministic linear collision probing) so identical sensitive strings keep stable placeholders across stateful turns and prompt caches (see [ADR-005](adr/ADR-005-deterministic-session-placeholders.md)). Active bidirectional mappings live in memory in a thread-safe bounded LRU (`MAX_SESSION_MAPPINGS = 16384`), while each request remains capped at `MAX_MAPPINGS = 8192`.
 
 ---
 
@@ -107,11 +107,11 @@ Default scanning runs strictly on the Python 3.12+ standard library for instant 
 
 ```mermaid
 sequenceDiagram
-    participant Agent as Agent CLI
-    participant Addon as mitmdump DLP Addon
-    participant Scan as dlp.Scanner (worker thread)
-    participant HR as Headroom (combined mode)
-    participant API as Upstream Provider
+    participant Agent as "Agent CLI"
+    participant Addon as "mitmdump DLP Addon"
+    participant Scan as "dlp.Scanner + SessionVault (worker thread)"
+    participant HR as "Headroom (combined mode)"
+    participant API as "Upstream Provider"
 
     Agent->>Addon: HTTPS POST (JSON)
     Addon->>Addon: classify_request()
@@ -122,7 +122,7 @@ sequenceDiagram
     else Scanner not ready (protected mode)
         Addon-->>Agent: 503 Service Unavailable
     else Protected request
-        Addon->>Scan: _scan_request() in asyncio.to_thread()
+        Addon->>Scan: _scan_request() calls sanitize(..., commit=False) in asyncio.to_thread()
         Note over Addon,Scan: Cancelled hook attaches _discard_scan() callback
         alt Body > 8 MiB (raw or sanitized)
             Addon-->>Agent: 413 Payload Too Large
@@ -130,7 +130,8 @@ sequenceDiagram
             Addon-->>Agent: 422 Unprocessable Entity
         else Sanitized OK
             Scan-->>Addon: (sanitized_bytes, flow_mapping)
-            Addon->>Addon: Store mappings[flow.id], record stats (counts only)
+            Addon->>Addon: Prepare forward(); call scanner.commit_mappings(flow_mapping)
+            Addon->>Addon: Store mappings[flow.id] (even when empty), record stats (counts only)
             alt combined mode
                 Addon->>HR: Forward sanitized JSON to 127.0.0.1:<backend_port>
                 HR->>API: Compressed HTTPS request
@@ -141,22 +142,23 @@ sequenceDiagram
                 API-->>Addon: JSON or SSE response
             end
             alt SSE stream (text/event-stream, identity)
-                Addon->>Addon: responseheaders() attaches SSE(mapping) filter
+                Addon->>Scan: _restoration_snapshot(mappings[flow.id])
+                Addon->>Addon: responseheaders() attaches SSE(mapping, sorted_keys, max_key_len)
                 loop Each TCP/SSE chunk
                     Addon-->>Agent: Incrementally restored SSE chunk
                 end
             else Buffered JSON / non-streamed SSE
-                Addon->>Addon: response() restores payload via restore_json() / SSE()
+                Addon->>Addon: response() builds _restoration_snapshot(mappings[flow.id]) and restores
                 Addon-->>Agent: Restored response
             end
-            Addon->>Addon: Pop & clear mappings[flow.id] (response / error hook)
+            Addon->>Addon: Pop & clear mappings[flow.id] and per-response snapshot copy (response / error hook)
         end
     end
 ```
 
 ### Fail-closed error handling
 
-`DLP._protect()` initializes `flow.response` to `422` before scanning and only clears it to allow forwarding once sanitization and `prepare_forwarding` / `prepare_origin` succeed. Any exception or cancellation clears the per-flow mapping in `finally`.
+`DLP._protect()` initializes `flow.response` to `422` before scanning uncommitted (`commit=False`) in worker threads, and only calls `scanner.commit_mappings(mapping)`, stores `self.mappings[flow.id]`, and clears `flow.response` once sanitization and `prepare_forwarding` / `prepare_origin` succeed. Any exception, `413`/`422` rejection, or cancellation leaves `SessionVault` untouched and clears the per-flow mapping in `finally`. On response completion or transport error (`response()` / `error()`), `mappings[flow.id]` and per-response `SSE` / snapshot `mapping` copies are popped and cleared without mutating `SessionVault`, while `responseheaders()` and `response()` still restore prior-turn placeholders via `_restoration_snapshot(flow_mapping)` even when `flow_mapping == {}`.
 
 | Status | Trigger |
 | --- | --- |

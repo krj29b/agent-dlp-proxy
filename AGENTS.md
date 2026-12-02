@@ -26,7 +26,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - **Modern stdlib idioms**: Prefer `@dataclass(frozen=True)` for immutable value objects, `pathlib.Path` over `os.path`, `tomllib` for TOML, and `match`/structural patterns only when clearer than simple dispatch.
 - **Zero-ML default path**: Keep default scanning layers (`dlp/` excluding `dlp/prose.py`) strictly on the Python 3.12+ standard library so startup stays instant and dependency-free.
 - **Simplicity & structure**: Keep every function/method at cyclomatic complexity `CC <= 10` (decompose into small, cohesive helpers) and leave zero dead code (`unref`).
-- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration strictly scoped to per-request mappings, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `test_dlp.py`.
+- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/adr/ADR-005-deterministic-session-placeholders.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `test_dlp.py`.
 
 ## Workflow & testing
 
