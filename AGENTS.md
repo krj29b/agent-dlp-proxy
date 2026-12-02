@@ -66,11 +66,11 @@ On Windows, use `.quality-venv/Scripts/python.exe` in the installation and run c
 
 ## Exception register
 
-Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in this section. Update the corresponding entry in the same commit that adds, changes, or removes an exception. This applies to comments in code, configuration exclusions, and exceptions in `quality_gate.py`. For each exception, record the tool, the rule or threshold, the file and symbol or other exact scope, and the rationale. Before committing, verify that the register matches the code and configuration (`quality_gate.py` enforces this automatically).
+Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in this section. Update the corresponding entry in the same commit that adds, changes, or removes an exception. This applies to comments in code, configuration exclusions, and exceptions in `quality_gate.py`. For each exception, record the tool, the rule or threshold, the file and symbol or other exact scope, and the rationale (multiple identical inline occurrences in one file may be listed as separate rows or annotated with `(Nx)` in the Scope column). Before committing, verify that the register matches the code and configuration (`quality_gate.py` enforces this automatically).
 
 | Tool | Rule or threshold | Scope | Rationale |
 | --- | --- | --- | --- |
-| ruff | `E402` | `dlp_headroom_addon.py`, module imports | Ensures repository root is on `sys.path` before importing `dlp.*` when launched via `mitmdump -s` from another cwd. |
+| ruff | `E402` | `dlp_headroom_addon.py`, module imports (5x) | Ensures repository root is on `sys.path` before importing `dlp.*` when launched via `mitmdump -s` from another cwd. |
 | ruff | `S603` | `quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
 | ruff | `S603` | `stack.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
 | ruff | `S603` | `agent_dlp.py`, `_run_agent` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |

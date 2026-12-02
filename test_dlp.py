@@ -1,10 +1,11 @@
 import argparse
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+from datetime import date, timedelta
 import gzip
 from io import StringIO
 import json
@@ -1052,6 +1053,60 @@ class LifecycleTests(unittest.TestCase):
             with redirect_stdout(probe_txt := StringIO()):
                 diagnostics._emit_text(Mode.COMBINED, [diagnostics.Diagnostic("PROBE_FIXTURE", "pass", 1)], [result])
             self.assertIn("openai.responses (json)", probe_txt.getvalue())
+
+    def test_components_preserves_named_records_on_mode_mismatch_and_supports_legacy_unnamed(self) -> None:
+        dlp_cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY)
+        combined_records = [
+            {"pid": 1, "created": 10.0, "name": "anthropic", "port": dlp_cfg.anthropic_port},
+            {"pid": 2, "created": 10.0, "name": "openai", "port": dlp_cfg.openai_port},
+            {"pid": 3, "created": 10.0, "name": "google", "port": dlp_cfg.google_port},
+            {"pid": 42, "created": 10.0, "name": "mitmdump", "port": dlp_cfg.proxy_port},
+        ]
+        combined_state = StackState(processes=combined_records, mode=Mode.COMBINED, phase=Phase.READY)
+        mitm_owner = cast(psutil.Process, Mock())
+        owners: dict[int, psutil.Process] = {
+            1: cast(psutil.Process, Mock()),
+            2: cast(psutil.Process, Mock()),
+            3: cast(psutil.Process, Mock()),
+            42: mitm_owner,
+        }
+        with (
+            patch.object(stack, "_has_listener", side_effect=lambda owner, port: owner is mitm_owner and port == dlp_cfg.proxy_port),
+            patch.object(stack, "ready", return_value=True),
+        ):
+            components = stack._components(dlp_cfg, combined_state, owners, probe=True)
+        self.assertEqual(components, [{"name": "mitmdump", "port": dlp_cfg.proxy_port, "state": "ready"}])
+
+        combined_cfg = replace(DEFAULT_CONFIG, mode=Mode.COMBINED)
+        partial_state = StackState(
+            processes=[{"pid": 42, "created": 10.0, "name": "mitmdump", "port": combined_cfg.proxy_port}],
+            mode=Mode.COMBINED,
+            phase=Phase.READY,
+        )
+        with (
+            patch.object(stack, "_has_listener", return_value=True),
+            patch.object(stack, "ready", return_value=True),
+            patch.object(stack, "listening", return_value=False),
+        ):
+            partial = stack._components(combined_cfg, partial_state, {42: mitm_owner}, probe=True)
+        self.assertEqual(
+            partial,
+            [
+                {"name": "anthropic", "port": combined_cfg.anthropic_port, "state": "stopped"},
+                {"name": "openai", "port": combined_cfg.openai_port, "state": "stopped"},
+                {"name": "google", "port": combined_cfg.google_port, "state": "stopped"},
+                {"name": "mitmdump", "port": combined_cfg.proxy_port, "state": "ready"},
+            ],
+        )
+
+        legacy_state = StackState(processes=[{"pid": 10, "created": 10.5}], phase=Phase.READY)
+        legacy_owner = cast(psutil.Process, Mock())
+        with (
+            patch.object(stack, "_has_listener", side_effect=lambda owner, port: owner is legacy_owner and port == dlp_cfg.proxy_port),
+            patch.object(stack, "ready", return_value=True),
+        ):
+            legacy = stack._components(dlp_cfg, legacy_state, {10: legacy_owner}, probe=True)
+        self.assertEqual(legacy, [{"name": "mitmdump", "port": dlp_cfg.proxy_port, "state": "ready"}])
 
 
 class FakeMessage:
@@ -3412,6 +3467,95 @@ class QualityGateTests(unittest.TestCase):
             ):
                 self.assertFalse(quality_gate._check_branch_scope(Path("python"), {}, "Core DLP and addon", 85, json_path))
             self.assertIn("branch coverage data unavailable", missing_err.getvalue())
+
+    def test_exception_register_catches_bare_noqa_file_noqa_pyright_and_duplicates(self) -> None:
+        norm = "sample.py"
+        cases = (
+            ("x = 1  # noqa\n", Counter({("ruff", "noqa", norm): 1})),
+            ("x = 1  # NOQA\n", Counter({("ruff", "noqa", norm): 1})),
+            ("x = 1  # noqa F401\n", Counter({("ruff", "noqa", norm): 1})),
+            ("x = 1  # noqa: S603, E402\n", Counter({("ruff", "S603", norm): 1, ("ruff", "E402", norm): 1})),
+            ("x = 1  # note  # noqa: S603\n", Counter({("ruff", "S603", norm): 1})),
+            ("# ruff: noqa\nx = 1\n", Counter({("ruff", "ruff:noqa", norm): 1})),
+            ("# flake8: noqa\nx = 1\n", Counter({("ruff", "ruff:noqa", norm): 1})),
+            ("# ruff: noqa: E402, F401\nx = 1\n", Counter({("ruff", "ruff:noqa:E402", norm): 1, ("ruff", "ruff:noqa:F401", norm): 1})),
+            ("# flake8: noqa: E402\nx = 1\n", Counter({("ruff", "ruff:noqa:E402", norm): 1})),
+            ("x = 1  # pyright: ignore\n", Counter({("pyright", "pyright-ignore", norm): 1})),
+            (
+                "x = 1  # pyright: ignore[reportGeneralTypeIssues, reportUnknownMemberType]\n",
+                Counter({("pyright", "reportGeneralTypeIssues", norm): 1, ("pyright", "reportUnknownMemberType", norm): 1}),
+            ),
+            (
+                "# pyright: reportPrivateUsage=false, reportUnknownMemberType=none\nx = 1\n",
+                Counter({("pyright", "pyright:reportPrivateUsage=false", norm): 1, ("pyright", "pyright:reportUnknownMemberType=none", norm): 1}),
+            ),
+            ("# pyright: basic\nx = 1\n", Counter({("pyright", "pyright:basic", norm): 1})),
+            ("# pyright: off\nx = 1\n", Counter({("pyright", "pyright:off", norm): 1})),
+            ("x = 1  # type: ignore\n", Counter({("pyright", "type-ignore", norm): 1})),
+            ("x = 1  # type: ignore[arg-type]\n", Counter({("pyright", "arg-type", norm): 1})),
+            ("def f():  # unref: ignore\n    pass\n", Counter({("unref", "unref-ignore", norm): 1})),
+            ("def f():  # unref: ignore[unused-method]\n    pass\n", Counter({("unref", "unused-method", norm): 1})),
+        )
+        for snippet, expected in cases:
+            with self.subTest(snippet=snippet):
+                self.assertEqual(quality_gate._extract_inline(snippet, norm), expected)
+
+        ignored_cases = (
+            'text = "# noqa: S603"\n',
+            'text = "# pyright: ignore[reportGeneralTypeIssues]"\n',
+            "# do not use noqa here\n",
+            "# pyright: strict\n",
+        )
+        for snippet in ignored_cases:
+            with self.subTest(ignored=snippet):
+                self.assertEqual(quality_gate._extract_inline(snippet, norm), Counter())
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "sample.py").write_text("a = 1  # noqa: S603\nb = 2  # noqa: S603\n", encoding="utf-8")
+            agents = root / "AGENTS.md"
+            agents.write_text(
+                "## Exception register\n\n"
+                "| Tool | Rule or threshold | Scope | Rationale |\n"
+                "| --- | --- | --- | --- |\n"
+                "| ruff | `S603` | `sample.py`, calls | Fixture |\n",
+                encoding="utf-8",
+            )
+            with redirect_stdout(dup_out := StringIO()):
+                self.assertFalse(quality_gate.check_exception_register(["sample.py"], root=root, per_file_ignores={}))
+            self.assertIn("MISSING in AGENTS.md: ruff S603 in sample.py", dup_out.getvalue())
+
+            agents.write_text(
+                "## Exception register\n\n"
+                "| Tool | Rule or threshold | Scope | Rationale |\n"
+                "| --- | --- | --- | --- |\n"
+                "| ruff | `S603` | `sample.py`, calls (2x) | Fixture |\n",
+                encoding="utf-8",
+            )
+            with redirect_stdout(ok_out := StringIO()):
+                self.assertTrue(quality_gate.check_exception_register(["sample.py"], root=root, per_file_ignores={}))
+            self.assertIn("PASS: 2 active exception(s) match AGENTS.md", ok_out.getvalue())
+
+            (root / "sample.py").write_text("a = 1  # noqa: S603\n", encoding="utf-8")
+            with redirect_stdout(stale_out := StringIO()):
+                self.assertFalse(quality_gate.check_exception_register(["sample.py"], root=root, per_file_ignores={}))
+            self.assertIn("STALE in AGENTS.md: ruff S603 in sample.py", stale_out.getvalue())
+
+        entry = quality_gate.GATE_CONFIG["audit_exceptions"][0]
+        expires = date.fromisoformat(str(entry["expires"]))
+        expected_ids = [str(item) for item in entry["ids"]]
+        with redirect_stderr(active_err := StringIO()):
+            self.assertEqual(quality_gate._active_audit_ignores(".venv", today=expires - timedelta(days=30)), expected_ids)
+        self.assertEqual(active_err.getvalue(), "")
+
+        with redirect_stderr(warn_err := StringIO()):
+            self.assertEqual(quality_gate._active_audit_ignores(".venv", today=expires - timedelta(days=7)), expected_ids)
+        self.assertIn("WARN: pip-audit exception for .venv", warn_err.getvalue())
+        self.assertIn("7 day(s) left", warn_err.getvalue())
+
+        with redirect_stderr(exp_err := StringIO()):
+            self.assertIsNone(quality_gate._active_audit_ignores(".venv", today=expires + timedelta(days=1)))
+        self.assertIn("FAIL: expired pip-audit exception for .venv", exp_err.getvalue())
 
 
 class ProseNerTests(unittest.TestCase):

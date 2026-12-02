@@ -4,7 +4,7 @@ CI installs and audits the supported runtime profiles from PyPI on Linux. Each a
 
 | Profile | Runtime | Lock file | Status |
 | --- | --- | --- | --- |
-| Default DLP and mitmdump | `.venv`, Python 3.12 | `constraints/dlp.txt` | Supported (time-bounded exception for unreachable Tornado `6.5.10` CVEs; expires `2026-12-31`) |
+| Default DLP and mitmdump | `.venv`, Python 3.12 | `constraints/dlp.txt` | Supported (time-bounded exception for unreachable Tornado `6.5.10` CVEs; expires `2027-03-31`) |
 | Headroom proxy | `.headroom-venv`, Python 3.11 | `constraints/headroom.txt` | Supported (`0` findings) |
 | Quality and audit tools | `.quality-venv`, Python 3.12 | `constraints/quality.txt` | Development and CI |
 | DLP with prose NER (`prose` extra) | — | — | **Excluded** from the first qualified release |
@@ -52,9 +52,10 @@ Any accepted high or critical finding requires explicit maintainer approval and 
 
 ## Approved exceptions and excluded profiles
 
-- **`dlp` profile (approved time-bounded exception, expires `2026-12-31`):** Resolves Tornado 6.5.10 through `mitmproxy==12.3.1` (`tornado<=6.5.10,>=6.5.0`). The DLP audit reported `CVE-2026-116577`, `CVE-2026-115927`, `CVE-2026-116578`, and `CVE-2026-126347` (fixed in Tornado `6.6` / `6.6.1`).
+- **`dlp` profile (approved time-bounded exception, expires `2027-03-31`):** Resolves Tornado 6.5.10 through `mitmproxy==12.3.1` (`tornado<=6.5.10,>=6.5.0`). The DLP audit reported `CVE-2026-116577`, `CVE-2026-115927`, `CVE-2026-116578`, and `CVE-2026-126347` (fixed in Tornado `6.6` / `6.6.1`).
   - **Owner:** Maintainer (approved `2026-11-28`)
   - **Exposure & mitigation:** `agent-dlp-proxy` launches `mitmdump` only (never `mitmweb`, which is the component that uses Tornado); Tornado is not imported at runtime.
-  - **Expiry & reevaluation trigger:** Expires `2026-12-31` (enforced by `quality_gate.py`), or earlier upon any `mitmproxy` release supporting `tornado>=6.6.1`. [mitmproxy release metadata](https://pypi.org/project/mitmproxy/12.3.1/)
+  - **Expiry & reevaluation trigger:** Expires `2027-03-31` (enforced by `quality_gate.py`), or earlier upon any `mitmproxy` release supporting `tornado>=6.6.1`. [mitmproxy release metadata](https://pypi.org/project/mitmproxy/12.3.1/)
   - **P3-01 reevaluation (2026-11-30):** The newest published mitmproxy version was still 12.3.1 and its upstream project metadata capped Tornado at 6.5.10. The DLP lock therefore retains Tornado 6.5.10 with the existing expiry. Before expiry, verify a compatible release or obtain a new maintainer decision. [PyPI release history](https://pypi.org/project/mitmproxy/#history) [Upstream dependency declaration](https://github.com/mitmproxy/mitmproxy/blob/v12.3.1/pyproject.toml)
+  - **D8 reevaluation & renewal (2026-12-02):** Verified against PyPI JSON metadata that `mitmproxy==12.3.1` remains the latest release and continues to cap `tornado<=6.5.10,>=6.5.0`, and `pip-audit` still reports the same four unreachable CVEs (`CVE-2026-116577`, `CVE-2026-115927`, `CVE-2026-116578`, `CVE-2026-126347`). Renewed the time-bounded exception by 90 days to `2027-03-31` (still removed early upon any `mitmproxy` release supporting `tornado>=6.6.1`).
 - **`prose` profile (excluded from first qualified release):** The previously pinned `prose` extra resolved Transformers 4.57.6 (due to `optimum-onnx==0.1.0` requiring `transformers<4.58`), which triggered nine audit records across six IDs (PYSEC-2025-217, PYSEC-2026-2288, PYSEC-2026-2289, PYSEC-2026-2290, PYSEC-2026-3929, and PYSEC-2026-4174). Per `STAB-04`, the `prose` extra, `constraints/prose.txt`, `./install.sh --with-prose`, and the CI `prose` audit job are removed/disabled for the initial qualified release. [Optimum ONNX release](https://pypi.org/project/optimum-onnx/0.1.0/), [Transformers advisory](https://osv.dev/vulnerability/PYSEC-2026-4174)
