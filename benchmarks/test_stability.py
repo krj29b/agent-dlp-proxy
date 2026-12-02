@@ -46,6 +46,9 @@ class StabilitySuiteTests(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertEqual(result["requests"], 40)
         self.assertLessEqual(result["final_cache_entries"], result["max_cache_entries"])
+        self.assertEqual(result["max_vault_entries"], stability.MAX_SESSION_MAPPINGS)
+        self.assertGreater(result["final_vault_entries"], 0)
+        self.assertLessEqual(result["final_vault_entries"], result["max_vault_entries"])
         self.assertEqual(len(result["memory_trend"]), 4)
 
     def test_addon_faults_log_churn_and_lifecycle_cycles_pass(self) -> None:

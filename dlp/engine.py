@@ -1,8 +1,9 @@
 """Orchestrator combining Layers 1-4 with single-pass masking and offset-only caching."""
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import hashlib
+import hmac
 import secrets
 from threading import Lock
 from typing import Any, Literal
@@ -58,6 +59,123 @@ SECRET_KEYS = frozenset({
 })
 MAX_CACHE = 1024
 MAX_MAPPINGS = 8192
+MAX_SESSION_MAPPINGS = 16384
+_HMAC_BYTES = 12
+
+
+def _token_kind(placeholder: str) -> str:
+    return placeholder.removeprefix("[REDACTED_").rsplit("_", 1)[0]
+
+
+def _derive_placeholder(key: bytes, kind: str, original: str, counter: int) -> str:
+    digest = hmac.digest(key, f"{kind}\0{counter}\0{original}".encode(), "sha256")
+    tag = int.from_bytes(digest[:_HMAC_BYTES], "big")
+    return f"[REDACTED_{kind}_{tag:029d}]"
+
+
+class SessionVault:
+    """Thread-safe bounded LRU vault for deterministic session-scoped DLP placeholders."""
+
+    def __init__(self, max_entries: int = MAX_SESSION_MAPPINGS, key: bytes | None = None) -> None:
+        self.max_entries = max(1, max_entries)
+        self._hmac_key = secrets.token_bytes(32) if key is None else bytes(key)
+        self._lock = Lock()
+        self._by_placeholder: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._by_value: dict[tuple[str, str], str] = {}
+        self._snapshot_cache: tuple[dict[str, str], tuple[str, ...], int] | None = None
+
+    def _has_collision(
+        self,
+        candidate: str,
+        pair: tuple[str, str],
+        local_reverse: Mapping[str, tuple[str, str]],
+    ) -> bool:
+        committed = self._by_placeholder.get(candidate)
+        if committed is not None and committed != pair:
+            return True
+        inflight = local_reverse.get(candidate)
+        return inflight is not None and inflight != pair
+
+    def resolve(
+        self,
+        kind: str,
+        original: str,
+        local_reverse: Mapping[str, tuple[str, str]],
+    ) -> str:
+        pair = (kind, original)
+        with self._lock:
+            existing = self._by_value.get(pair)
+            if existing is not None:
+                return existing
+            counter = 0
+            while True:
+                candidate = _derive_placeholder(self._hmac_key, kind, original, counter)
+                if not self._has_collision(candidate, pair, local_reverse):
+                    return candidate
+                counter += 1
+
+    def _upsert_entry(self, placeholder: str, original: str) -> bool:
+        pair = (_token_kind(placeholder), original)
+        if self._by_placeholder.get(placeholder) == pair:
+            self._by_placeholder.move_to_end(placeholder)
+            return False
+        self._by_placeholder[placeholder] = pair
+        self._by_value[pair] = placeholder
+        return True
+
+    def _evict_overflow(self) -> bool:
+        evicted = False
+        while len(self._by_placeholder) > self.max_entries:
+            _, evicted_pair = self._by_placeholder.popitem(last=False)
+            self._by_value.pop(evicted_pair, None)
+            evicted = True
+        return evicted
+
+    def commit(self, mapping: Mapping[str, str]) -> None:
+        if not mapping:
+            return
+        with self._lock:
+            changed = False
+            for placeholder, original in mapping.items():
+                if self._upsert_entry(placeholder, original):
+                    changed = True
+            if self._evict_overflow():
+                changed = True
+            if changed:
+                self._snapshot_cache = None
+
+    def _ensure_cache(self) -> tuple[dict[str, str], tuple[str, ...], int]:
+        if self._snapshot_cache is None:
+            base_map = {tok: orig for tok, (_, orig) in self._by_placeholder.items()}
+            sorted_keys = tuple(sorted(base_map))
+            max_key_len = max((len(key) for key in sorted_keys), default=0)
+            self._snapshot_cache = (base_map, sorted_keys, max_key_len)
+        return self._snapshot_cache
+
+    def snapshot(
+        self, extra: Mapping[str, str] | None = None,
+    ) -> tuple[dict[str, str], tuple[str, ...], int]:
+        with self._lock:
+            base_map, sorted_keys, max_key_len = self._ensure_cache()
+            out = base_map.copy()
+        if not extra:
+            return out, sorted_keys, max_key_len
+        has_unseen = any(key not in out for key in extra)
+        out.update(extra)
+        if not has_unseen:
+            return out, sorted_keys, max_key_len
+        merged_keys = tuple(sorted(out))
+        return out, merged_keys, max((len(key) for key in merged_keys), default=0)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._by_placeholder.clear()
+            self._by_value.clear()
+            self._snapshot_cache = None
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._by_placeholder)
 
 
 def _root_child_context(key: str, value: Any) -> WalkContext:
@@ -143,9 +261,10 @@ def walk(value: Any, transform: Callable[[str, str], str]) -> Any:
 class Scanner:
     """Code-first DLP scanner with deterministic Layers 1-3 and opt-in Layer 4 prose NER."""
 
-    def __init__(self, policy: Policy | None = None):
+    def __init__(self, policy: Policy | None = None) -> None:
         self.policy = policy if policy is not None else load_policy()
         self.lock = Lock()
+        self.vault = SessionVault()
         self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str], ...]] = OrderedDict()
         self._deny_patterns, self._domain_pattern = compile_policy_patterns(self.policy)
         self.prose_ner = None
@@ -153,6 +272,17 @@ class Scanner:
             from dlp.prose import ProseNerScanner
 
             self.prose_ner = ProseNerScanner(self.policy.prose_ner)
+
+    def commit_mappings(self, mapping: Mapping[str, str]) -> None:
+        self.vault.commit(mapping)
+
+    def restoration_snapshot(
+        self, extra: Mapping[str, str] | None = None,
+    ) -> tuple[dict[str, str], tuple[str, ...], int]:
+        return self.vault.snapshot(extra)
+
+    def clear_vault(self) -> None:
+        self.vault.clear()
 
     def _remember(self, digest: bytes, spans: list[Span]) -> None:
         compact = tuple((span.start, span.end, span.kind) for span in spans)
@@ -186,19 +316,20 @@ class Scanner:
             self._remember(digest, resolved)
         return resolved
 
-    def sanitize(self, payload: Any) -> tuple[Any, dict[str, str]]:
+    def sanitize(self, payload: Any, *, commit: bool = True) -> tuple[Any, dict[str, str]]:
         """Sanitize a JSON payload, returning (sanitized_payload, mapping)."""
-        prefix = secrets.randbits(96)
         mapping: dict[str, str] = {}
         by_value: dict[tuple[str, str], str] = {}
+        local_reverse: dict[str, tuple[str, str]] = {}
 
         def mask(kind: str, original: str) -> str:
             key = (kind, original)
             if key not in by_value:
                 if len(mapping) >= MAX_MAPPINGS:
                     raise ValueError("Too many DLP mappings")
-                placeholder = f"[REDACTED_{kind}_{prefix}{len(mapping):05d}]"
+                placeholder = self.vault.resolve(kind, original, local_reverse)
                 by_value[key] = placeholder
+                local_reverse[placeholder] = key
                 mapping[placeholder] = original
             return by_value[key]
 
@@ -210,4 +341,7 @@ class Scanner:
             spans = self._resolve_cached(text)
             return apply_spans(text, spans, mask)
 
-        return walk(payload, sanitize_text), mapping
+        sanitized = walk(payload, sanitize_text)
+        if commit:
+            self.vault.commit(mapping)
+        return sanitized, mapping

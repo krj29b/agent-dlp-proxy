@@ -537,12 +537,16 @@ class SSE:
         self,
         mapping: dict[str, str],
         *,
+        sorted_keys: tuple[str, ...] | None = None,
+        max_key_len: int | None = None,
         max_pending_channels: int = MAX_PENDING_CHANNELS,
         max_pending_bytes: int = MAX_PENDING_BYTES,
     ) -> None:
         self.mapping = mapping
-        self._sorted_keys: tuple[str, ...] = tuple(sorted(mapping))
-        self.max_key_len = max((len(key) for key in self._sorted_keys), default=0)
+        self._sorted_keys: tuple[str, ...] = tuple(sorted(mapping)) if sorted_keys is None else sorted_keys
+        self.max_key_len = (
+            max((len(key) for key in self._sorted_keys), default=0) if max_key_len is None else max_key_len
+        )
         self.max_pending_channels = max_pending_channels
         self.max_pending_bytes = max_pending_bytes
         self.buffer = bytearray()

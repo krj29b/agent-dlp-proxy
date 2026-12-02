@@ -4,7 +4,7 @@ Local code-first DLP and token-compression proxy stack for CLI coding agents (`c
 
 ```text
 CLI agent → mitmproxy (dlp/ code-first DLP) → Headroom → provider
-CLI agent ← mitmproxy (per-request map)     ← Headroom ← provider
+CLI agent ← mitmproxy (session map)         ← Headroom ← provider
 ```
 
 | Port on `127.0.0.1` | Service | Supported model routes |
@@ -31,7 +31,7 @@ Headroom disables telemetry and the Kompress model while keeping its other optim
 
 ## Protection boundary
 
-Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON API requests (`api.anthropic.com`, `api.openai.com`, and `generativelanguage.googleapis.com`). DLP scans eligible JSON string values before forwarding and restores matching placeholders in supported response fields for the corresponding request. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Consumer subscription OAuth routes (`chatgpt.com/backend-api/`) and Antigravity / Cloud Code Assist (`agy` / `v1internal`) are excluded from the built-in release; operators can attach custom gateways or external route packs explicitly via `paths.routes_files` (`DLP_ROUTES_FILES` / `--routes-files`). Detection depends on the enabled rules and can miss sensitive data or redact benign text.
+Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON API requests (`api.anthropic.com`, `api.openai.com`, and `generativelanguage.googleapis.com`). DLP scans eligible JSON string values before forwarding using deterministic placeholders keyed to the active stack session (`SessionVault` in RAM), and restores matching placeholders in supported response fields across single and multi-turn stateful conversations. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Consumer subscription OAuth routes (`chatgpt.com/backend-api/`) and Antigravity / Cloud Code Assist (`agy` / `v1internal`) are excluded from the built-in release; operators can attach custom gateways or external route packs explicitly via `paths.routes_files` (`DLP_ROUTES_FILES` / `--routes-files`). Detection depends on the enabled rules and can miss sensitive data or redact benign text.
 
 Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/threat-model.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
 
@@ -116,7 +116,7 @@ agent-dlp status --json
 agent-dlp restart
 ```
 
-`start` leaves a ready stack running when it already matches the selected configuration. `stop` can be repeated. `restart` stops owned services and starts the selected configuration. Stop and restart warn before interrupting an owned stack. Finish active agent sessions before either command, including sessions launched through the legacy wrappers. Launches and health checks never stop a degraded stack automatically.
+`start` leaves a ready stack running when it already matches the selected configuration. `stop` can be repeated. `restart` stops owned services and starts the selected configuration. Stopping or restarting rotates the in-memory placeholder HMAC key and clears active session mappings, so placeholders from earlier turns cannot be restored after a restart. Stop and restart warn before interrupting an owned stack. Finish active agent sessions before either command, including sessions launched through the legacy wrappers. Launches and health checks never stop a degraded stack automatically.
 
 Status reports the lifecycle state, running or last-recorded mode when known, configured mode, and protection separately. It lists each configured component and its readiness or port conflict. JSON output uses schema version 1 and includes a fixed reason code and remediation when available. A status report can be read successfully even when the stack is degraded or failed.
 

@@ -18,7 +18,7 @@ from typing import Any, Literal, cast
 
 from mitmproxy.http import Headers, HTTPFlow, Request, Response
 
-from dlp.engine import MAX_CACHE, Scanner
+from dlp.engine import MAX_CACHE, MAX_SESSION_MAPPINGS, Scanner
 from dlp.policy import Policy
 from dlp.sse import MAX_BODY, SSE, dump, restore_json
 from dlp_headroom_addon import DLP, MAX_RECENT_EVENTS
@@ -138,7 +138,8 @@ def run_concurrent_soak(config: StabilityConfig) -> dict[str, Any]:
             tracemalloc.stop()
     duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
     cache_bounded = len(scanner.sanitize_cache) <= MAX_CACHE
-    passed = failures == 0 and contamination == 0 and cache_bounded
+    vault_bounded = len(scanner.vault) <= MAX_SESSION_MAPPINGS
+    passed = failures == 0 and contamination == 0 and cache_bounded and vault_bounded
     return {
         "passed": passed,
         "requests": total_requests,
@@ -148,6 +149,8 @@ def run_concurrent_soak(config: StabilityConfig) -> dict[str, Any]:
         "cross_session_contamination": contamination,
         "final_cache_entries": len(scanner.sanitize_cache),
         "max_cache_entries": MAX_CACHE,
+        "final_vault_entries": len(scanner.vault),
+        "max_vault_entries": MAX_SESSION_MAPPINGS,
         "memory_trend": trend,
     }
 
@@ -399,7 +402,8 @@ def render_stability_markdown(report: Mapping[str, Any]) -> str:
         "| --- | --- | --- |",
         f"| `concurrent_soak` | `{'pass' if soak['passed'] else 'fail'}` | "
         f"{soak['requests']} reqs, {soak['workers']} workers, contamination={soak['cross_session_contamination']}, "
-        f"cache={soak['final_cache_entries']}/{soak['max_cache_entries']} |",
+        f"cache={soak['final_cache_entries']}/{soak['max_cache_entries']}, "
+        f"vault={soak['final_vault_entries']}/{soak['max_vault_entries']} |",
         f"| `sse_churn` | `{'pass' if sse['passed'] else 'fail'}` | "
         f"{sse['streams']} streams ({sse['early_disconnects']} early disconnects), failures={sse['failures']} |",
         f"| `addon_faults` | `{'pass' if faults['passed'] else 'fail'}` | "

@@ -648,7 +648,41 @@ class FullStackTests(unittest.TestCase):
             self.assertEqual(status, 422)
             received = json.dumps(services.provider.requests())
             self.assertNotIn(CANARY, received)
-            self.assertEqual(len(PLACEHOLDER.findall(received)), len(cases) + 1)
+            placeholders = PLACEHOLDER.findall(received)
+            self.assertEqual(len(placeholders), len(cases) + 1)
+            self.assertEqual(len(set(placeholders)), 1)
+            self._assert_stateful_multi_turn_restoration(services, placeholders[0])
+
+    def _assert_stateful_multi_turn_restoration(self, services: RunningStack, expected_placeholder: str) -> None:
+        turn1 = provider_cases(CANARY)[0]
+        status1, resp1 = services.request(turn1)
+        self.assertEqual(status1, 200, resp1)
+        self.assertIn(CANARY.encode(), resp1)
+        (turn1_placeholder,) = PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1]))
+        self.assertEqual(turn1_placeholder, expected_placeholder)
+
+        def echo_turn1(path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+            if body.get("stream"):
+                return "text/event-stream", fixture_sse(turn1_placeholder)
+            return "application/json", json.dumps(fixture_response(path, turn1_placeholder)).encode()
+
+        services.provider.responder = echo_turn1
+        try:
+            clean_json = provider_cases("Clean follow-up delta with zero sensitive values")[0]
+            status_json, body_json = services.request(clean_json)
+            self.assertEqual(status_json, 200, body_json)
+            self.assertIn(CANARY.encode(), body_json)
+            self.assertNotIn(b"[REDACTED_SECRET_", body_json)
+            self.assertEqual(PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1])), [])
+
+            clean_sse = provider_cases("Clean streaming follow-up delta")[0]
+            clean_sse.body["stream"] = True
+            status_sse, body_sse = services.request(clean_sse)
+            self.assertEqual(status_sse, 200, body_sse)
+            self._assert_stream(body_sse, CANARY)
+            self.assertEqual(PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1])), [])
+        finally:
+            services.provider.responder = None
 
     def test_dlp_only_rejects_untrusted_upstream_certificate(self) -> None:
         with running_stack(mode=Mode.DLP_ONLY, trusted_upstream=False) as services:
