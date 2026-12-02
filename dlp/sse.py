@@ -1,6 +1,7 @@
 """JSON restoration and cross-event SSE delta placeholder restoration."""
 
-from collections.abc import Callable
+from bisect import bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import json
 import logging
@@ -14,6 +15,10 @@ LOG = logging.getLogger("ai-dlp")
 MAX_BODY = 8 * 1024 * 1024
 MAX_PENDING_CHANNELS = 64
 MAX_PENDING_BYTES = 64 * 1024
+_MASK_PREFIX = "[REDACTED_"
+_MASK_PREFIX_BYTES = b"[REDACTED_"
+_MASK_PREFIXES = frozenset(_MASK_PREFIX[:i] for i in range(1, len(_MASK_PREFIX) + 1))
+_PARTIAL_MASK_TAIL = re.compile(rb'\[(?:R(?:E(?:D(?:A(?:C(?:T(?:E(?:D)?)?)?)?)?)?)?)?"')
 
 ChannelKey = tuple[str, ...]
 
@@ -75,6 +80,8 @@ class FlushTemplate:
                 meta["choice_idx"],
                 {"tool_calls": [{"index": meta["tool_index"], "function": {"arguments": flushed}}]},
             )
+        if self.protocol == "openai_chat_function":
+            return _chat_chunk_envelope(meta, meta["choice_idx"], {"function_call": {"arguments": flushed}})
         body: dict[str, Any] = {
             "candidates": [{"index": meta["choice_idx"], "content": {"role": "model", "parts": [{"text": flushed}]}}],
         }
@@ -85,10 +92,14 @@ class FlushTemplate:
 class DeltaSlot:
     channel: ChannelKey
     text: str
-    set_text: Callable[[str], None]
+    target: dict[str, Any]
+    field: str
     flush_template: FlushTemplate
     json_escaped: bool
     flush_after: bool = False
+
+    def set_text(self, value: str) -> None:
+        self.target[self.field] = value
 
 
 @dataclass
@@ -117,7 +128,7 @@ def dump(payload: Any) -> bytes:
 
 
 def restore(text: str, mapping: dict[str, str], *, json_escaped: bool = False) -> str:
-    if "[REDACTED_" not in text:
+    if _MASK_PREFIX not in text:
         return text
     if not json_escaped:
         return TOKEN.sub(lambda match: mapping.get(match[0], match[0]), text)
@@ -131,25 +142,46 @@ def restore(text: str, mapping: dict[str, str], *, json_escaped: bool = False) -
     return TOKEN.sub(replace_escaped, text)
 
 
-def _walk_all(value: Any, transform: Callable[[str, str], str]) -> Any:
+def _walk_dict(
+    value: dict[str, Any],
+    transform: Callable[[str, str], str],
+    skip_fields: frozenset[tuple[int, str]],
+) -> dict[str, Any]:
+    obj_id = id(value)
+    out: dict[str, Any] = {}
+    for key, item in value.items():
+        if isinstance(item, str):
+            out[key] = item if (obj_id, key) in skip_fields else transform(item, key)
+        else:
+            out[key] = _walk_all(item, transform, skip_fields)
+    return out
+
+
+def _walk_all(
+    value: Any,
+    transform: Callable[[str, str], str],
+    skip_fields: frozenset[tuple[int, str]] = frozenset(),
+) -> Any:
     if isinstance(value, str):
         return transform(value, "")
     if isinstance(value, list):
-        return [_walk_all(item, transform) for item in value]
+        return [_walk_all(item, transform, skip_fields) for item in value]
     if isinstance(value, dict):
-        return {
-            key: transform(item, key) if isinstance(item, str) else _walk_all(item, transform)
-            for key, item in value.items()
-        }
+        return _walk_dict(value, transform, skip_fields)
     return value
 
 
-def restore_json(payload: Any, mapping: dict[str, str]) -> Any:
+def restore_json(
+    payload: Any,
+    mapping: dict[str, str],
+    *,
+    skip_fields: frozenset[tuple[int, str]] = frozenset(),
+) -> Any:
     if not mapping:
         return payload
 
     def transform(text: str, key: str) -> str:
-        if "[REDACTED_" not in text or TOKEN.search(text) is None:
+        if _MASK_PREFIX not in text or TOKEN.search(text) is None:
             return text
         if key in {"arguments", "input"} and text.lstrip().startswith(("{", "[")):
             try:
@@ -160,7 +192,39 @@ def restore_json(payload: Any, mapping: dict[str, str]) -> Any:
             return text if restored == decoded else dump(restored).decode()
         return restore(text, mapping)
 
-    return _walk_all(payload, transform)
+    return _walk_all(payload, transform, skip_fields)
+
+
+def _restore_non_slot_payload(
+    payload: dict[str, Any],
+    slots: list[DeltaSlot],
+    mapping: dict[str, str],
+    raw: bytes,
+) -> Any:
+    if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
+        return payload
+    skip_fields = frozenset((id(slot.target), slot.field) for slot in slots)
+    return restore_json(payload, mapping, skip_fields=skip_fields)
+
+
+def _has_sorted_prefix(sorted_keys: Sequence[str], tail: str) -> bool:
+    pos = bisect_right(sorted_keys, tail)
+    return pos < len(sorted_keys) and sorted_keys[pos].startswith(tail)
+
+
+def _is_key_prefix(
+    tail: str,
+    mapping: dict[str, str],
+    sorted_keys: Sequence[str] | None,
+) -> bool:
+    if len(tail) <= len(_MASK_PREFIX):
+        if tail not in _MASK_PREFIXES:
+            return False
+    elif not tail.startswith(_MASK_PREFIX):
+        return False
+    if sorted_keys is not None:
+        return _has_sorted_prefix(sorted_keys, tail)
+    return any(len(tail) < len(key) and key.startswith(tail) for key in mapping)
 
 
 def split_safe_and_hold(
@@ -169,6 +233,7 @@ def split_safe_and_hold(
     max_key_len: int,
     *,
     json_escaped: bool = False,
+    sorted_keys: Sequence[str] | None = None,
 ) -> tuple[str, str]:
     """Split text into a safe restored prefix and any trailing proper prefix of a mapping key."""
     if not text or not mapping:
@@ -177,8 +242,7 @@ def split_safe_and_hold(
     hold_at = -1
     idx = text.find("[", scan_start)
     while idx != -1:
-        tail = text[idx:]
-        if any(len(tail) < len(key) and key.startswith(tail) for key in mapping):
+        if _is_key_prefix(text[idx:], mapping, sorted_keys):
             hold_at = idx
             break
         idx = text.find("[", idx + 1)
@@ -205,12 +269,8 @@ def _extract_anthropic(payload: dict[str, Any]) -> list[DeltaSlot]:
         return []
     index = _scalar_value(payload.get("index", 0), 0)
     channel = ("anthropic", str(index), str(delta_type))
-
-    def set_text(new_val: str) -> None:
-        delta[field] = new_val
-
     template = FlushTemplate("anthropic", (("index", index), ("delta_type", delta_type), ("field", field)))
-    return [DeltaSlot(channel, value, set_text, template, json_escaped)]
+    return [DeltaSlot(channel, value, delta, field, template, json_escaped)]
 
 
 def _extract_openai_responses(payload: dict[str, Any]) -> list[DeltaSlot]:
@@ -229,12 +289,8 @@ def _extract_openai_responses(payload: dict[str, Any]) -> list[DeltaSlot]:
         for key in _OPENAI_RESP_META_KEYS
         if key in payload
     )
-
-    def set_text(new_val: str) -> None:
-        payload["delta"] = new_val
-
     template = FlushTemplate("openai_resp", fields)
-    return [DeltaSlot(channel, value, set_text, template, OPENAI_RESP_DELTA_TYPES[event_type])]
+    return [DeltaSlot(channel, value, payload, "delta", template, OPENAI_RESP_DELTA_TYPES[event_type])]
 
 
 def _chat_chunk_envelope(payload: dict[str, Any], choice_idx: Any, delta_body: dict[str, Any]) -> dict[str, Any]:
@@ -258,15 +314,59 @@ def _extract_chat_tool_slots(payload: dict[str, Any], choice_idx: Any, tool_call
             continue
         tc_idx = _scalar_value(item.get("index", pos), pos)
         channel = ("openai_chat", str(choice_idx), "tool", str(tc_idx))
-
-        def _setter(new_val: str, target: dict[str, Any] = fn) -> None:
-            target["arguments"] = new_val
-
         template = FlushTemplate(
             "openai_chat_tool",
             (("id", msg_id), ("object", obj_type), ("choice_idx", c_idx), ("tool_index", tc_idx)),
         )
-        slots.append(DeltaSlot(channel, fn["arguments"], _setter, template, True, finish))
+        slots.append(DeltaSlot(channel, fn["arguments"], fn, "arguments", template, True, finish))
+    return slots
+
+
+def _extract_chat_function_slot(
+    payload: dict[str, Any], c_idx: str | int, delta: dict[str, Any], finish: bool,
+) -> DeltaSlot | None:
+    fn_call = delta.get("function_call")
+    if not isinstance(fn_call, dict):
+        return None
+    arguments = fn_call.get("arguments")
+    if not isinstance(arguments, str):
+        return None
+    msg_id = str(payload.get("id", ""))
+    obj_type = str(payload.get("object", "chat.completion.chunk"))
+    channel = ("openai_chat", str(c_idx), "function_call")
+    template = FlushTemplate(
+        "openai_chat_function",
+        (("id", msg_id), ("object", obj_type), ("choice_idx", c_idx)),
+    )
+    return DeltaSlot(channel, arguments, fn_call, "arguments", template, True, finish)
+
+
+def _extract_chat_choice_slots(
+    payload: dict[str, Any], pos: int, choice: dict[str, Any],
+) -> list[DeltaSlot]:
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return []
+    slots: list[DeltaSlot] = []
+    msg_id = str(payload.get("id", ""))
+    obj_type = str(payload.get("object", "chat.completion.chunk"))
+    c_idx = _scalar_value(choice.get("index", pos), pos)
+    finish = choice.get("finish_reason") is not None
+    for field in ("content", "refusal", "reasoning_content", "reasoning"):
+        value = delta.get(field)
+        if isinstance(value, str):
+            channel = ("openai_chat", str(c_idx), field)
+            template = FlushTemplate(
+                "openai_chat",
+                (("id", msg_id), ("object", obj_type), ("choice_idx", c_idx), ("field", field)),
+            )
+            slots.append(DeltaSlot(channel, value, delta, field, template, False, finish))
+    tool_calls = delta.get("tool_calls")
+    if isinstance(tool_calls, list):
+        slots.extend(_extract_chat_tool_slots(payload, c_idx, tool_calls, finish))
+    fn_slot = _extract_chat_function_slot(payload, c_idx, delta, finish)
+    if fn_slot is not None:
+        slots.append(fn_slot)
     return slots
 
 
@@ -275,32 +375,9 @@ def _extract_openai_chat(payload: dict[str, Any]) -> list[DeltaSlot]:
     if not isinstance(choices, list):
         return []
     slots: list[DeltaSlot] = []
-    msg_id = str(payload.get("id", ""))
-    obj_type = str(payload.get("object", "chat.completion.chunk"))
     for pos, choice in enumerate(choices):
-        if not isinstance(choice, dict):
-            continue
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        c_idx = _scalar_value(choice.get("index", pos), pos)
-        finish = choice.get("finish_reason") is not None
-        for field in ("content", "refusal", "reasoning_content", "reasoning"):
-            value = delta.get(field)
-            if isinstance(value, str):
-                channel = ("openai_chat", str(c_idx), field)
-
-                def _setter(new_val: str, target: dict[str, Any] = delta, key: str = field) -> None:
-                    target[key] = new_val
-
-                template = FlushTemplate(
-                    "openai_chat",
-                    (("id", msg_id), ("object", obj_type), ("choice_idx", c_idx), ("field", field)),
-                )
-                slots.append(DeltaSlot(channel, value, _setter, template, False, finish))
-        tool_calls = delta.get("tool_calls")
-        if isinstance(tool_calls, list):
-            slots.extend(_extract_chat_tool_slots(payload, c_idx, tool_calls, finish))
+        if isinstance(choice, dict):
+            slots.extend(_extract_chat_choice_slots(payload, pos, choice))
     return slots
 
 
@@ -331,12 +408,8 @@ def _extract_gemini(payload: dict[str, Any]) -> list[DeltaSlot]:
             if not isinstance(part, dict) or not isinstance(part.get("text"), str):
                 continue
             channel = ("gemini", str(c_idx), str(p_idx))
-
-            def _setter(new_val: str, target: dict[str, Any] = part) -> None:
-                target["text"] = new_val
-
             template = FlushTemplate("gemini", (("choice_idx", c_idx), ("wrapped", wrapped)))
-            slots.append(DeltaSlot(channel, part["text"], _setter, template, False, finish))
+            slots.append(DeltaSlot(channel, part["text"], part, "text", template, False, finish))
     return slots
 
 
@@ -468,7 +541,8 @@ class SSE:
         max_pending_bytes: int = MAX_PENDING_BYTES,
     ) -> None:
         self.mapping = mapping
-        self.max_key_len = max((len(key) for key in mapping), default=0)
+        self._sorted_keys: tuple[str, ...] = tuple(sorted(mapping))
+        self.max_key_len = max((len(key) for key in self._sorted_keys), default=0)
         self.max_pending_channels = max_pending_channels
         self.max_pending_bytes = max_pending_bytes
         self.buffer = bytearray()
@@ -503,6 +577,7 @@ class SSE:
             self.buffer.clear()
             self._clear_pending()
             self.mapping.clear()
+            self._sorted_keys = ()
         return b"".join(events)
 
     def abort(self, reason: str = "DLP stopped processing an oversized SSE event") -> bytes:
@@ -510,6 +585,7 @@ class SSE:
         self.buffer.clear()
         self._clear_pending()
         self.mapping.clear()
+        self._sorted_keys = ()
         LOG.warning(reason)
         return b""
 
@@ -553,7 +629,11 @@ class SSE:
             prev = self._pop_pending(slot.channel)
             combined = (prev.held if prev is not None else "") + slot.text
             safe, held = split_safe_and_hold(
-                combined, self.mapping, self.max_key_len, json_escaped=slot.json_escaped,
+                combined,
+                self.mapping,
+                self.max_key_len,
+                json_escaped=slot.json_escaped,
+                sorted_keys=self._sorted_keys,
             )
             if slot.flush_after and held:
                 safe += restore(held, self.mapping, json_escaped=slot.json_escaped)
@@ -564,8 +644,16 @@ class SSE:
                 return False
         return True
 
+    def _can_bypass(self, event: bytes) -> bool:
+        return (
+            not self.pending
+            and _MASK_PREFIX_BYTES not in event
+            and b"\\u" not in event
+            and _PARTIAL_MASK_TAIL.search(event) is None
+        )
+
     def event(self, event: bytes, sep: bytes = b"\n\n") -> bytes:
-        if not self.mapping:
+        if not self.mapping or self._can_bypass(event):
             return event
         lines = re.split(rb"(\r?\n)", event)
         data = _extract_data_lines(lines)
@@ -574,8 +662,6 @@ class SSE:
         raw = b"\n".join(value for _, value in data)
         if raw.strip() == b"[DONE]":
             return b"".join(self._flush_channels(list(self.pending), sep)) + event
-        if not self.pending and b"[" not in raw and b"\\u" not in raw:
-            return event
         return self._transform_json_event(event, lines, data, raw, sep)
 
     def _transform_slot_event(
@@ -583,13 +669,16 @@ class SSE:
         payload: dict[str, Any],
         lines: list[bytes],
         slots: list[DeltaSlot],
+        raw: bytes,
         sep: bytes,
     ) -> tuple[bytes, bytes] | None:
         if not self._process_slots(slots, _extract_event_header(lines)):
             return None
         handled = {slot.channel for slot in slots}
         remaining = [ch for ch in _flush_channels_for_payload(payload, list(self.pending)) if ch not in handled]
-        return b"".join(self._flush_channels(remaining, sep)), dump(payload)
+        prefix_bytes = b"".join(self._flush_channels(remaining, sep))
+        restored_payload = _restore_non_slot_payload(payload, slots, self.mapping, raw)
+        return prefix_bytes, dump(restored_payload)
 
     def _transform_json_event(
         self,
@@ -605,13 +694,13 @@ class SSE:
             return event
         slots = extract_delta_slots(payload)
         if slots:
-            result = self._transform_slot_event(payload, lines, slots, sep)
+            result = self._transform_slot_event(payload, lines, slots, raw, sep)
             if result is None:
                 return b""
             prefix_bytes, transformed = result
         else:
             prefix_bytes = b"".join(self._flush_channels(_flush_channels_for_payload(payload, list(self.pending)), sep))
-            if b"REDACTED" not in raw and b"\\u" not in raw:
+            if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
                 return prefix_bytes + event
             try:
                 transformed = dump(restore_json(payload, self.mapping))

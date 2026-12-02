@@ -45,6 +45,8 @@ from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
 from dlp.prose import extract_prose_segments
+import dlp.sse as sse_module
+from dlp.sse import split_safe_and_hold
 from dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, is_allowed, resolve_spans
 from dlp_headroom_addon import (
     DLP,
@@ -2598,6 +2600,196 @@ class CrossEventSseTests(unittest.TestCase):
         self.assertEqual(done_stream.pending, {})
         done_stream(b"")
         self.assertEqual(done_stream.mapping, {})
+
+    def test_gemini_mixed_text_and_non_text_parts_restore_without_double_processing(self) -> None:
+        tok_user = "[REDACTED_USERNAME_44500001]"
+        tok_lit = "[REDACTED_LITERAL_44500002]"
+        tok_sec = "[REDACTED_SECRET_44500003]"
+        mapping = {tok_user: "alice_dev", tok_lit: tok_user, tok_sec: "s3cr3t-code"}
+
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped):
+                mixed = {
+                    "candidates": [{
+                        "index": 0,
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": f"Keep literal {tok_lit}"},
+                                {
+                                    "functionCall": {
+                                        "name": "read_file",
+                                        "args": {"include": f"/Users/{tok_user}/secret.py"},
+                                    },
+                                },
+                            ],
+                        },
+                        "finishReason": "STOP",
+                    }],
+                }
+                wire = self._encode_sse([(None, {"response": mixed} if wrapped else mixed)])
+                stream = SSE(mapping.copy())
+                events = self._parse_sse_events(stream(wire) + stream(b""))
+                parts = (events[0]["response"] if wrapped else events[0])["candidates"][0]["content"]["parts"]
+                self.assertEqual(parts[0]["text"], f"Keep literal {tok_user}")
+                self.assertEqual(parts[1]["functionCall"]["args"]["include"], "/Users/alice_dev/secret.py")
+
+        split_payloads: list[tuple[str | None, Any]] = [
+            (None, {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": f"Run {tok_sec[:8]}"}]}}]}),
+            (None, {"candidates": [{
+                "index": 0,
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": tok_sec[8:]},
+                        {"executableCode": {"language": "PYTHON", "code": f"print('{tok_user}')"}},
+                    ],
+                },
+                "finishReason": "STOP",
+            }]}),
+        ]
+        stream = SSE(mapping.copy())
+        split_events = self._parse_sse_events(stream(self._encode_sse(split_payloads)) + stream(b""))
+        rebuilt = "".join(
+            part["text"]
+            for ev in split_events
+            for part in ev["candidates"][0]["content"]["parts"]
+            if "text" in part
+        )
+        self.assertEqual(rebuilt, "Run s3cr3t-code")
+        self.assertEqual(split_events[1]["candidates"][0]["content"]["parts"][1]["executableCode"]["code"], "print('alice_dev')")
+
+        escaped_wire = (
+            b'data: {"candidates":[{"index":0,"content":{"role":"model","parts":'
+            b'[{"text":"ok"},{"functionCall":{"name":"read","args":{"path":"\\u005bREDACTED_USERNAME_44500001]"}}}]'
+            b'},"finishReason":"STOP"}]}\n\n'
+        )
+        esc_stream = SSE(mapping.copy())
+        esc_events = self._parse_sse_events(esc_stream(escaped_wire) + esc_stream(b""))
+        self.assertEqual(
+            esc_events[0]["candidates"][0]["content"]["parts"][1]["functionCall"]["args"]["path"],
+            "alice_dev",
+        )
+
+    def test_openai_chat_legacy_function_call_and_mixed_non_slot_fields(self) -> None:
+        tok_sec = "[REDACTED_SECRET_44600001]"
+        tok_user = "[REDACTED_USERNAME_44600002]"
+        secret = 'pw="a\\b"'
+        mapping = {tok_sec: secret, tok_user: "alice_dev"}
+        full_args = f'{{"pw":"{tok_sec}"}} [RED'
+        cut = len(full_args) // 2
+        payloads: list[tuple[str | None, Any]] = [
+            (None, {"id": "fc1", "choices": [{"index": 0, "delta": {"content": "", "function_call": {"name": "run", "arguments": full_args[:cut]}}, "finish_reason": None}]}),
+            (None, {"id": "fc1", "choices": [{"index": 0, "delta": {"content": "", "function_call": {"arguments": full_args[cut:]}}, "finish_reason": "function_call"}]}),
+            (None, {"id": "fc1", "choices": [{"index": 0, "delta": {"content": "ok", "audio": {"transcript": f"say {tok_user}"}}, "finish_reason": "stop"}]}),
+            (None, "[DONE]"),
+        ]
+        stream = SSE(mapping.copy())
+        events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
+        fn_args = "".join(
+            ev["choices"][0]["delta"]["function_call"]["arguments"]
+            for ev in events
+            if isinstance(ev, dict) and "function_call" in ev["choices"][0]["delta"]
+        )
+        self.assertEqual(fn_args, f'{{"pw":{json.dumps(secret)}}} [RED')
+        self.assertEqual(events[2]["choices"][0]["delta"]["audio"]["transcript"], "say alice_dev")
+
+    def test_openai_responses_flush_omits_duplicate_sequence_number(self) -> None:
+        tok = "[REDACTED_SECRET_44700001]"
+        mapping = {tok: "secret-val"}
+        payloads: list[tuple[str | None, Any]] = [
+            ("response.output_text.delta", {
+                "type": "response.output_text.delta",
+                "item_id": "m1",
+                "output_index": 0,
+                "content_index": 0,
+                "sequence_number": 1,
+                "delta": "Hi [RED",
+            }),
+            ("response.output_text.done", {
+                "type": "response.output_text.done",
+                "item_id": "m1",
+                "output_index": 0,
+                "content_index": 0,
+                "sequence_number": 2,
+                "text": "Hi [RED",
+            }),
+        ]
+        stream = SSE(mapping.copy())
+        events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
+        self.assertEqual(len(events), 3)
+        flushed_ev = events[1]
+        self.assertEqual(flushed_ev["delta"], "[RED")
+        self.assertNotIn("sequence_number", flushed_ev)
+        seq_nums = [ev["sequence_number"] for ev in events if "sequence_number" in ev]
+        self.assertEqual(seq_nums, [1, 2])
+
+    def test_split_safe_and_hold_prefix_index_and_large_mapping_speed(self) -> None:
+        mapping = {
+            f"[REDACTED_IP_ADDRESS_12345678901234567890123456789{i:05d}]": f"10.0.{i // 256}.{i % 256}"
+            for i in range(4096)
+        }
+        sorted_keys = tuple(sorted(mapping))
+        max_len = max(len(key) for key in sorted_keys)
+        sample_key = sorted_keys[0]
+        cases = (
+            ("items[0] = arr[idx]", "items[0] = arr[idx]", ""),
+            ("lead [", "lead ", "["),
+            ("lead [RED", "lead ", "[RED"),
+            ("lead [REDACTED_", "lead ", "[REDACTED_"),
+            (f"lead {sample_key[:24]}", "lead ", sample_key[:24]),
+            ("lead [REDACTED_FAKE_999", "lead [REDACTED_FAKE_999", ""),
+            (f"lead {sample_key}", "lead 10.0.0.0", ""),
+        )
+        for text, exp_safe, exp_held in cases:
+            self.assertEqual(split_safe_and_hold(text, mapping, max_len), (exp_safe, exp_held))
+            self.assertEqual(split_safe_and_hold(text, mapping, max_len, sorted_keys=sorted_keys), (exp_safe, exp_held))
+
+        deltas = [f"items[{i}][idx] = values[{i % 7}] + list[str]" for i in range(500)]
+        adv_deltas = [f"text [REDACTED_FAKE_{i:05d}" for i in range(500)]
+        start = time.perf_counter()
+        for delta in deltas + adv_deltas:
+            split_safe_and_hold(delta, mapping, max_len, sorted_keys=sorted_keys)
+        self.assertLess(time.perf_counter() - start, 0.5)
+
+    def test_sse_fast_path_bypass_for_chat_and_gemini_streams(self) -> None:
+        tok = "[REDACTED_SECRET_44800001]"
+        mapping = {tok: "top-secret"}
+        chat_chunk = self._encode_sse([(
+            None,
+            {"id": "c1", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "items[0] = arr[1]"}, "finish_reason": None}]},
+        )])
+        gemini_chunk = self._encode_sse([(
+            None,
+            {"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": "list[str]"}]}}]},
+        )])
+        with patch.object(sse_module.json, "loads", wraps=json.loads) as mock_loads:
+            stream = SSE(mapping.copy())
+            start = time.perf_counter()
+            out = stream(chat_chunk * 1000 + gemini_chunk * 1000) + stream(b"")
+            elapsed = time.perf_counter() - start
+            self.assertEqual(mock_loads.call_count, 0)
+            self.assertEqual(out, chat_chunk * 1000 + gemini_chunk * 1000)
+            self.assertLess(elapsed, 0.5)
+
+        for cut in (1, 2, 4, 9, 10):
+            prefix, rest = tok[:cut], tok[cut:]
+            wire = self._encode_sse([
+                (None, {"id": "c1", "choices": [{"index": 0, "delta": {"content": f"v={prefix}"}, "finish_reason": None}]}),
+                (None, {"id": "c1", "choices": [{"index": 0, "delta": {"content": rest}, "finish_reason": "stop"}]}),
+            ])
+            s = SSE(mapping.copy())
+            with self.subTest(cut=cut):
+                with patch.object(sse_module.json, "loads", wraps=json.loads) as mock_loads:
+                    out = s(wire) + s(b"")
+                    self.assertEqual(mock_loads.call_count, 2)
+                events = self._parse_sse_events(out)
+                self.assertEqual("".join(ev["choices"][0]["delta"]["content"] for ev in events), "v=top-secret")
+
+        esc_wire = b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"\\u005bREDACTED_SECRET_44800001]"},"finish_reason":"stop"}]}\n\n'
+        self.assertEqual(self._parse_sse_events(SSE(mapping.copy())(esc_wire))[0]["choices"][0]["delta"]["content"], "top-secret")
+        bad_redacted = b"data: {not-json-[REDACTED_SECRET_44800001]\n\n"
+        self.assertEqual(SSE(mapping.copy())(bad_redacted), bad_redacted)
 
 
 class PolicyLoadingTests(unittest.TestCase):
