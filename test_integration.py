@@ -31,10 +31,13 @@ from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
 from benchmarks.token_metrics import prompt_units, shared_prefix
 from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, encode_stream, stream_contract
+import agent_dlp
+from dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
 from dlp_headroom_addon import DLP, ENDPOINTS, route
 from route_registry import load_route_registry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
 import stack
+from stack_state import Phase
 
 
 SOURCE = Path(__file__).resolve()
@@ -55,13 +58,19 @@ def restrict_network(event: str, args: tuple[Any, ...]) -> None:
         raise OSError(f"Integration subprocess attempted non-loopback networking ({event}, {host})")
 
 
-HEADROOM_ENTRY = "from typing import Any\nimport sys\n" + getsource(restrict_network) + """
+HEADROOM_ENTRY = "from typing import Any\nimport json, os, sys\n" + getsource(restrict_network) + """
 sys.addaudithook(restrict_network)
 import httpx
 from headroom.cli.main import main
 
+_HOST_MAP = json.loads(os.environ.get("DLP_TEST_HOST_MAP", "{}"))
 send = httpx.AsyncClient.send
 async def send_to_fixture(client, request, **kwargs):
+    orig_host = request.url.host
+    if orig_host in _HOST_MAP:
+        if "host" not in request.headers:
+            request.headers["host"] = orig_host
+        request.url = request.url.copy_with(scheme="http", host="127.0.0.1", port=_HOST_MAP[orig_host])
     try:
         return await send(client, request, **kwargs)
     except httpx.ReadTimeout:
@@ -92,8 +101,10 @@ class IntegrationDLP(DLP):
         target = data.server.address
         if self.config.mode == Mode.DLP_ONLY and target and target[0] in self.routes.hosts() and target[1] == 443:
             # Keep the original TLS server name and Host while routing the test socket locally.
+            host_map = json.loads(os.environ.get("DLP_TEST_HOST_MAP", "{}"))
+            port = host_map.get(target[0], int(os.environ["DLP_TEST_PROVIDER_PORT"]))
             data.server.sni = target[0]
-            data.server.address = (LOOPBACK, int(os.environ["DLP_TEST_PROVIDER_PORT"]))
+            data.server.address = (LOOPBACK, port)
 
     def _observe(self, phase: str, flow: mitm_http.HTTPFlow, **fields: object) -> None:
         with self.events_path.open("a", encoding="utf-8") as events:
@@ -317,21 +328,30 @@ def free_ports(count: int) -> list[int]:
 
 def child_environment(
     folder: Path, config: RuntimeConfig, provider_port: int, upstream_timeout_seconds: int | None,
+    *, policy_file: Path | None = None, host_map: dict[str, int] | None = None,
 ) -> dict[str, str]:
-    policy = folder / "policy.toml"
-    policy.touch()
+    policy = policy_file if policy_file is not None else folder / "policy.toml"
+    if not policy.exists():
+        policy.touch()
+    policy_fp = load_policy(policy).fingerprint() if config.mode.dlp_enabled else None
     allowed = {
         "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "PYTHONUTF8",
         "HEADROOM_OFFLINE", "HEADROOM_TELEMETRY", "HEADROOM_DISABLE_KOMPRESS", "HEADROOM_KOMPRESS_WARMUP",
-        "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "TRANSFORMERS_OFFLINE", "OMP_NUM_THREADS", SNAPSHOT_ENV,
+        "HEADROOM_ALLOWED_BASE_URLS", "HF_HUB_OFFLINE", "HF_HUB_DISABLE_TELEMETRY", "TRANSFORMERS_OFFLINE",
+        "OMP_NUM_THREADS", SNAPSHOT_ENV, POLICY_FINGERPRINT_ENV,
     }
-    env = {key: value for key, value in stack.service_environment(config).items() if key in allowed}
+    env = {
+        key: value for key, value in stack.service_environment(config, policy_fingerprint=policy_fp).items()
+        if key in allowed
+    }
     env.update(
         PYTHONPATH=str(SOURCE.parent), DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
         DLP_TEST_PROVIDER_PORT=str(provider_port), DLP_POLICY_FILE=str(policy),
         HEADROOM_WORKSPACE_DIR=str(folder / "headroom"), HEADROOM_CONFIG_DIR=str(folder / "headroom-config"),
         HF_HOME=str(folder / "models"),
     )
+    if host_map:
+        env["DLP_TEST_HOST_MAP"] = json.dumps(host_map)
     if upstream_timeout_seconds is not None:
         env["HEADROOM_REQUEST_TIMEOUT"] = str(upstream_timeout_seconds)
     return env
@@ -416,12 +436,30 @@ def wait_for_fixture(processes: list[tuple[str, int, Popen[bytes]]], config: Run
         raise RuntimeError(f"{exc}\n{diagnostics}") from exc
 
 
+def _prepare_upstream_tls(
+    folder: Path,
+    config: RuntimeConfig,
+    provider: MockProvider,
+    extra_provider: tuple[MockProvider, Sequence[str]] | None,
+) -> Path | None:
+    if config.mode != Mode.DLP_ONLY:
+        return None
+    upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts())
+    if extra_provider is not None:
+        extra_folder = folder / "extra-tls"
+        extra_folder.mkdir()
+        extra_ca_path = enable_provider_tls(extra_provider[0], extra_folder, extra_provider[1])
+        upstream_ca.write_bytes(upstream_ca.read_bytes() + b"\n" + extra_ca_path.read_bytes())
+    return upstream_ca
+
+
 @contextmanager
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
     mode: Mode = Mode.COMBINED, trusted_upstream: bool = True, protocol_probe: bool = False,
     routes_file: Path | None = None, token_fixture: bool = False,
     responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
+    extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
 ) -> Iterator[RunningStack]:
     quiet = protocol_probe or token_fixture or responder is not None
     with (
@@ -430,14 +468,15 @@ def running_stack(
     ):
         folder = Path(temp)
         config = fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file)
-        upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts()) if mode == Mode.DLP_ONLY else None
+        host_map = dict.fromkeys(extra_provider[1], extra_provider[0].server_port) if extra_provider else None
+        upstream_ca = _prepare_upstream_tls(folder, config, provider, extra_provider)
         commands = local_services(config, provider.server_port, upstream_ca if trusted_upstream else None)
         thread = Thread(target=provider.serve_forever, daemon=True)
         thread.start()
         with patch.object(stack, "STATE", config.state_dir / "processes.json"):
             processes: list[tuple[str, int, Popen[bytes]]] = []
             try:
-                env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds)
+                env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds, host_map=host_map)
                 configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
                 processes = stack.launch_services(
@@ -791,6 +830,176 @@ class FullStackTests(unittest.TestCase):
                 self.assertEqual(len(observed), 1)
                 self.assertEqual(observed[0][0], case.path)
                 self.assertNotIn(CANARY, json.dumps(observed[0][1]))
+
+    def test_policy_edit_blocks_launch_until_explicit_restart(self) -> None:
+        import argparse
+
+        synthetic_term = "SyntheticAuditDenyTerm"
+        with (
+            tempfile.TemporaryDirectory(prefix="dlp-policy-reload-") as temp,
+            MockProvider(
+                responder=lambda path, body: ("application/json", json.dumps(fixture_response(path, body["input"])).encode()),
+            ) as provider,
+        ):
+            folder = Path(temp)
+            config = fixture_config(folder, Mode.DLP_ONLY, stats_unavailable=False)
+            policy_file = folder / "policy.toml"
+            policy_file.write_text('[deny_terms]\nPROJECT = ["InitialTerm"]\n', encoding="utf-8")
+            upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts())
+            thread = Thread(target=provider.serve_forever, daemon=True)
+            thread.start()
+            orig_service_env = stack.service_environment
+            orig_service_cmds = stack.service_commands
+
+            def build_env(cfg: RuntimeConfig, *_args: object, **kwargs: object) -> dict[str, str]:
+                fp = kwargs.get("policy_fingerprint")
+                base = orig_service_env(cfg, policy_fingerprint=str(fp) if fp is not None else None)
+                base.update(
+                    PYTHONPATH=str(SOURCE.parent), DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
+                    DLP_TEST_PROVIDER_PORT=str(provider.server_port), DLP_POLICY_FILE=str(policy_file),
+                )
+                return base
+
+            def build_commands(cfg: RuntimeConfig) -> list[tuple[str, int, list[str]]]:
+                commands = orig_service_cmds(cfg)
+                for name, _port, cmd in commands:
+                    if name == "mitmdump":
+                        cmd[2] = str(SOURCE)
+                        cmd.extend(["--set", f"ssl_verify_upstream_trusted_ca={upstream_ca}"])
+                return commands
+
+            try:
+                with (
+                    patch.object(stack, "STATE", config.state_dir / "processes.json"),
+                    patch.object(stack, "service_environment", side_effect=build_env),
+                    patch.object(stack, "service_commands", side_effect=build_commands),
+                    patch.dict(os.environ, {"DLP_POLICY_FILE": str(policy_file)}),
+                    redirect_stdout(StringIO()),
+                    redirect_stderr(StringIO()),
+                ):
+                    try:
+                        with stack.stack_lock():
+                            stack.start(config)
+                        self.assertEqual(stack.status(config)["state"], Phase.READY)
+
+                        policy_file.write_text(
+                            f'[deny_terms]\nPROJECT = ["InitialTerm", "{synthetic_term}"]\n',
+                            encoding="utf-8",
+                        )
+                        mismatch = stack.status(config)
+                        self.assertEqual((mismatch["state"], mismatch["reason"]), (Phase.DEGRADED, "CONFIG_MISMATCH"))
+                        with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH"):
+                            stack.ensure(config)
+                        with (
+                            patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
+                            patch.object(agent_dlp.subprocess, "run") as launch,
+                        ):
+                            rc = agent_dlp.main([
+                                "--mode", "dlp-only", "--state-dir", str(config.state_dir),
+                                "--ca-dir", str(config.ca_dir), "--proxy-port", str(config.proxy_port),
+                                "run", "codex",
+                            ])
+                            self.assertEqual(rc, 1)
+                            launch.assert_not_called()
+                        with self.assertRaisesRegex(RuntimeError, "unready"):
+                            stack._legacy_action(argparse.Namespace(action="agent-env", agent_env="text"), config)
+
+                        with stack.stack_lock():
+                            stack.restart(config)
+                        self.assertEqual(stack.status(config)["state"], Phase.READY)
+
+                        services = RunningStack(folder, config.proxy_port, provider, {})
+                        case = ProviderCase("api.openai.com", "/v1/responses", {"model": "gpt-4o", "input": synthetic_term})
+                        status, body = services.request(case)
+                        self.assertEqual(status, 200)
+                        upstream_input = provider.requests()[-1][1]["input"]
+                        self.assertNotEqual(upstream_input, synthetic_term)
+                        self.assertRegex(upstream_input, r"^\[REDACTED_PROJECT_\d+\]$")
+                        self.assertEqual(json.loads(body)["output"][0]["content"][0]["text"], synthetic_term)
+                    finally:
+                        with stack.stack_lock():
+                            stack.stop(config)
+            finally:
+                provider.shutdown()
+                thread.join()
+
+    def test_custom_gateway_routes_to_gateway_not_default_provider_in_all_modes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dlp-gateway-routing-") as temp:
+            root = Path(temp)
+            omitted_pack = root / "gateway-omitted.toml"
+            omitted_pack.write_text(
+                'schema_version = 1\n'
+                '[[routes]]\nhost = "gateway.internal.example"\n'
+                'path_pattern = "/v1/chat/completions"\n'
+                'backend = "openai"\n',
+                encoding="utf-8",
+            )
+            gateway_case = ProviderCase(
+                "gateway.internal.example",
+                "/v1/chat/completions",
+                {"model": "glm-4", "messages": [{"role": "user", "content": f"token={CANARY}"}]},
+            )
+            openai_case = ProviderCase(
+                "api.openai.com",
+                "/v1/chat/completions",
+                {"model": "gpt-4o", "messages": [{"role": "user", "content": f"token={CANARY}"}]},
+            )
+            for mode in Mode:
+                with self.subTest(mode=mode), MockProvider() as gateway_provider:
+                    gw_thread = Thread(target=gateway_provider.serve_forever, daemon=True)
+                    gw_thread.start()
+                    try:
+                        with running_stack(
+                            mode=mode,
+                            routes_file=omitted_pack,
+                            extra_provider=(gateway_provider, ("gateway.internal.example",)),
+                        ) as services:
+                            status, response = services.request(gateway_case)
+                            self.assertEqual(status, 200, response)
+                            self.assertEqual(json.loads(response)["choices"][0]["message"]["content"], CANARY)
+                            self.assertEqual(len(gateway_provider.requests()), 1)
+                            self.assertEqual(len(services.provider.requests()), 0)
+                            gw_payload = json.dumps(gateway_provider.requests()[0][1])
+                            self.assertEqual(CANARY in gw_payload, not mode.dlp_enabled)
+                            if mode.dlp_enabled:
+                                self.assertRegex(gw_payload, PLACEHOLDER)
+
+                            status2, response2 = services.request(openai_case)
+                            self.assertEqual(status2, 200, response2)
+                            self.assertEqual(json.loads(response2)["choices"][0]["message"]["content"], CANARY)
+                            self.assertEqual(len(services.provider.requests()), 1)
+                            self.assertEqual(len(gateway_provider.requests()), 1)
+                    finally:
+                        gateway_provider.shutdown()
+                        gw_thread.join()
+
+            override_pack = root / "gateway-override.toml"
+            override_pack.write_text(
+                'schema_version = 1\n'
+                '[[routes]]\nhost = "gateway.internal.example"\n'
+                'path_pattern = "/v1/chat/completions"\n'
+                'backend = "openai"\n'
+                'forward_base_url = "https://override.internal.example"\n',
+                encoding="utf-8",
+            )
+            for mode in (Mode.COMBINED, Mode.COMPRESSION_ONLY):
+                with self.subTest(override_mode=mode), MockProvider() as override_provider:
+                    ov_thread = Thread(target=override_provider.serve_forever, daemon=True)
+                    ov_thread.start()
+                    try:
+                        with running_stack(
+                            mode=mode,
+                            routes_file=override_pack,
+                            extra_provider=(override_provider, ("override.internal.example",)),
+                        ) as services:
+                            status, response = services.request(gateway_case)
+                            self.assertEqual(status, 200, response)
+                            self.assertEqual(json.loads(response)["choices"][0]["message"]["content"], CANARY)
+                            self.assertEqual(len(override_provider.requests()), 1)
+                            self.assertEqual(len(services.provider.requests()), 0)
+                    finally:
+                        override_provider.shutdown()
+                        ov_thread.join()
 
 
 if __name__ == "__main__":

@@ -13,6 +13,8 @@ from dlp.types import TOKEN
 
 LOG = logging.getLogger("ai-dlp")
 MAX_BODY = 8 * 1024 * 1024
+MAX_PENDING_CHANNELS = 64
+MAX_PENDING_BYTES = 64 * 1024
 
 ChannelKey = tuple[str, ...]
 
@@ -27,16 +29,57 @@ OPENAI_RESP_DELTA_TYPES = {
     "response.function_call_arguments.delta": True,
     "response.reasoning_summary_text.delta": False,
 }
-OPENAI_RESP_FLUSH_TYPES = frozenset({
-    "response.output_text.done",
-    "response.refusal.done",
-    "response.function_call_arguments.done",
+OPENAI_RESP_DELTA_DONE_MAP = {
+    "response.output_text.done": "response.output_text.delta",
+    "response.refusal.done": "response.refusal.delta",
+    "response.function_call_arguments.done": "response.function_call_arguments.delta",
+    "response.reasoning_summary_text.done": "response.reasoning_summary_text.delta",
+}
+OPENAI_RESP_PART_DONE_TYPES = frozenset({
     "response.content_part.done",
-    "response.output_item.done",
+    "response.reasoning_summary_part.done",
+})
+OPENAI_RESP_STREAM_FLUSH_TYPES = frozenset({
     "response.completed",
     "response.incomplete",
     "response.failed",
 })
+_OPENAI_RESP_META_KEYS = ("type", "item_id", "output_index", "content_index", "summary_index")
+
+
+def _scalar_value(value: object, default: str | int) -> str | int:
+    if isinstance(value, str | int) and not isinstance(value, bool):
+        return value
+    return default
+
+
+@dataclass(frozen=True)
+class FlushTemplate:
+    protocol: str
+    fields: tuple[tuple[str, str | int | bool], ...]
+
+    def build_payload(self, flushed: str) -> dict[str, Any]:
+        meta = dict(self.fields)
+        if self.protocol == "anthropic":
+            return {
+                "type": "content_block_delta",
+                "index": meta["index"],
+                "delta": {"type": meta["delta_type"], str(meta["field"]): flushed},
+            }
+        if self.protocol == "openai_resp":
+            return {**meta, "delta": flushed}
+        if self.protocol == "openai_chat":
+            return _chat_chunk_envelope(meta, meta["choice_idx"], {str(meta["field"]): flushed})
+        if self.protocol == "openai_chat_tool":
+            return _chat_chunk_envelope(
+                meta,
+                meta["choice_idx"],
+                {"tool_calls": [{"index": meta["tool_index"], "function": {"arguments": flushed}}]},
+            )
+        body: dict[str, Any] = {
+            "candidates": [{"index": meta["choice_idx"], "content": {"role": "model", "parts": [{"text": flushed}]}}],
+        }
+        return {"response": body} if meta["wrapped"] else body
 
 
 @dataclass(frozen=True)
@@ -44,7 +87,7 @@ class DeltaSlot:
     channel: ChannelKey
     text: str
     set_text: Callable[[str], None]
-    make_flush_payload: Callable[[str], dict[str, Any]]
+    flush_template: FlushTemplate
     json_escaped: bool
     flush_after: bool = False
 
@@ -52,9 +95,22 @@ class DeltaSlot:
 @dataclass
 class PendingBuffer:
     held: str
-    make_flush_payload: Callable[[str], dict[str, Any]]
+    flush_template: FlushTemplate
     event_header: bytes
     json_escaped: bool
+    size_bytes: int
+
+
+def _pending_entry_bytes(
+    channel: ChannelKey,
+    held: str,
+    template: FlushTemplate,
+    event_header: bytes,
+) -> int:
+    total = len(held.encode("utf-8")) + len(event_header) + len(template.protocol.encode("utf-8"))
+    total += sum(len(part.encode("utf-8")) for part in channel)
+    total += sum(len(k.encode("utf-8")) + len(str(v).encode("utf-8")) for k, v in template.fields)
+    return total
 
 
 def dump(payload: Any) -> bytes:
@@ -124,23 +180,23 @@ def _extract_anthropic(payload: dict[str, Any]) -> list[DeltaSlot]:
     if not isinstance(delta, dict):
         return []
     delta_type = delta.get("type")
-    spec = ANTHROPIC_DELTA_FIELDS.get(delta_type) if isinstance(delta_type, str) else None
+    if not isinstance(delta_type, str):
+        return []
+    spec = ANTHROPIC_DELTA_FIELDS.get(delta_type)
     if spec is None:
         return []
     field, json_escaped = spec
     value = delta.get(field)
     if not isinstance(value, str):
         return []
-    index = payload.get("index", 0)
+    index = _scalar_value(payload.get("index", 0), 0)
     channel = ("anthropic", str(index), str(delta_type))
 
     def set_text(new_val: str) -> None:
         delta[field] = new_val
 
-    def make_flush(flushed: str) -> dict[str, Any]:
-        return {"type": "content_block_delta", "index": index, "delta": {"type": delta_type, field: flushed}}
-
-    return [DeltaSlot(channel, value, set_text, make_flush, json_escaped)]
+    template = FlushTemplate("anthropic", (("index", index), ("delta_type", delta_type), ("field", field)))
+    return [DeltaSlot(channel, value, set_text, template, json_escaped)]
 
 
 def _extract_openai_responses(payload: dict[str, Any]) -> list[DeltaSlot]:
@@ -152,17 +208,19 @@ def _extract_openai_responses(payload: dict[str, Any]) -> list[DeltaSlot]:
         return []
     item_id = payload.get("item_id", "")
     output_idx = payload.get("output_index", 0)
-    content_idx = payload.get("content_index", 0)
-    channel = ("openai_resp", str(item_id), str(output_idx), str(content_idx), event_type)
-    base_fields = {k: v for k, v in payload.items() if k != "delta"}
+    part_idx = payload.get("content_index", payload.get("summary_index", 0))
+    channel = ("openai_resp", str(item_id), str(output_idx), str(part_idx), event_type)
+    fields = tuple(
+        (key, _scalar_value(payload[key], str(payload[key])))
+        for key in _OPENAI_RESP_META_KEYS
+        if key in payload
+    )
 
     def set_text(new_val: str) -> None:
         payload["delta"] = new_val
 
-    def make_flush(flushed: str) -> dict[str, Any]:
-        return {**base_fields, "delta": flushed}
-
-    return [DeltaSlot(channel, value, set_text, make_flush, OPENAI_RESP_DELTA_TYPES[event_type])]
+    template = FlushTemplate("openai_resp", fields)
+    return [DeltaSlot(channel, value, set_text, template, OPENAI_RESP_DELTA_TYPES[event_type])]
 
 
 def _chat_chunk_envelope(payload: dict[str, Any], choice_idx: Any, delta_body: dict[str, Any]) -> dict[str, Any]:
@@ -175,22 +233,26 @@ def _chat_chunk_envelope(payload: dict[str, Any], choice_idx: Any, delta_body: d
 
 def _extract_chat_tool_slots(payload: dict[str, Any], choice_idx: Any, tool_calls: list[Any], finish: bool) -> list[DeltaSlot]:
     slots: list[DeltaSlot] = []
+    msg_id = str(payload.get("id", ""))
+    obj_type = str(payload.get("object", "chat.completion.chunk"))
+    c_idx = _scalar_value(choice_idx, 0)
     for pos, item in enumerate(tool_calls):
         if not isinstance(item, dict):
             continue
         fn = item.get("function")
         if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
             continue
-        tc_idx = item.get("index", pos)
+        tc_idx = _scalar_value(item.get("index", pos), pos)
         channel = ("openai_chat", str(choice_idx), "tool", str(tc_idx))
 
         def _setter(new_val: str, target: dict[str, Any] = fn) -> None:
             target["arguments"] = new_val
 
-        def _flusher(flushed: str, idx: Any = tc_idx) -> dict[str, Any]:
-            return _chat_chunk_envelope(payload, choice_idx, {"tool_calls": [{"index": idx, "function": {"arguments": flushed}}]})
-
-        slots.append(DeltaSlot(channel, fn["arguments"], _setter, _flusher, True, finish))
+        template = FlushTemplate(
+            "openai_chat_tool",
+            (("id", msg_id), ("object", obj_type), ("choice_idx", c_idx), ("tool_index", tc_idx)),
+        )
+        slots.append(DeltaSlot(channel, fn["arguments"], _setter, template, True, finish))
     return slots
 
 
@@ -199,13 +261,15 @@ def _extract_openai_chat(payload: dict[str, Any]) -> list[DeltaSlot]:
     if not isinstance(choices, list):
         return []
     slots: list[DeltaSlot] = []
+    msg_id = str(payload.get("id", ""))
+    obj_type = str(payload.get("object", "chat.completion.chunk"))
     for pos, choice in enumerate(choices):
         if not isinstance(choice, dict):
             continue
         delta = choice.get("delta")
         if not isinstance(delta, dict):
             continue
-        c_idx = choice.get("index", pos)
+        c_idx = _scalar_value(choice.get("index", pos), pos)
         finish = choice.get("finish_reason") is not None
         for field in ("content", "refusal", "reasoning_content", "reasoning"):
             value = delta.get(field)
@@ -215,10 +279,11 @@ def _extract_openai_chat(payload: dict[str, Any]) -> list[DeltaSlot]:
                 def _setter(new_val: str, target: dict[str, Any] = delta, key: str = field) -> None:
                     target[key] = new_val
 
-                def _flusher(flushed: str, idx: Any = c_idx, key: str = field) -> dict[str, Any]:
-                    return _chat_chunk_envelope(payload, idx, {key: flushed})
-
-                slots.append(DeltaSlot(channel, value, _setter, _flusher, False, finish))
+                template = FlushTemplate(
+                    "openai_chat",
+                    (("id", msg_id), ("object", obj_type), ("choice_idx", c_idx), ("field", field)),
+                )
+                slots.append(DeltaSlot(channel, value, _setter, template, False, finish))
         tool_calls = delta.get("tool_calls")
         if isinstance(tool_calls, list):
             slots.extend(_extract_chat_tool_slots(payload, c_idx, tool_calls, finish))
@@ -246,7 +311,7 @@ def _extract_gemini(payload: dict[str, Any]) -> list[DeltaSlot]:
         parts = content.get("parts") if isinstance(content, dict) else None
         if not isinstance(parts, list):
             continue
-        c_idx = cand.get("index", c_pos)
+        c_idx = _scalar_value(cand.get("index", c_pos), c_pos)
         finish = bool(cand.get("finishReason"))
         for p_idx, part in enumerate(parts):
             if not isinstance(part, dict) or not isinstance(part.get("text"), str):
@@ -256,11 +321,8 @@ def _extract_gemini(payload: dict[str, Any]) -> list[DeltaSlot]:
             def _setter(new_val: str, target: dict[str, Any] = part) -> None:
                 target["text"] = new_val
 
-            def _flusher(flushed: str, idx: Any = c_idx, is_wrapped: bool = wrapped) -> dict[str, Any]:
-                body: dict[str, Any] = {"candidates": [{"index": idx, "content": {"role": "model", "parts": [{"text": flushed}]}}]}
-                return {"response": body} if is_wrapped else body
-
-            slots.append(DeltaSlot(channel, part["text"], _setter, _flusher, False, finish))
+            template = FlushTemplate("gemini", (("choice_idx", c_idx), ("wrapped", wrapped)))
+            slots.append(DeltaSlot(channel, part["text"], _setter, template, False, finish))
     return slots
 
 
@@ -299,15 +361,63 @@ def _flush_gemini_channels(payload: dict[str, Any], active_channels: list[Channe
     return [ch for ch in active_channels if len(ch) >= 2 and ch[0] == "gemini" and ch[1] in finished]
 
 
+def _matches_resp_channel(ch: ChannelKey, checks: tuple[tuple[int, object], ...]) -> bool:
+    if len(ch) != 5 or ch[0] != "openai_resp":
+        return False
+    return all(expected is None or ch[idx] == str(expected) for idx, expected in checks)
+
+
+def _resp_part_index(payload: dict[str, Any]) -> object:
+    return payload.get("content_index", payload.get("summary_index"))
+
+
+def _resp_item_id(payload: dict[str, Any]) -> object:
+    if "item_id" in payload:
+        return payload["item_id"]
+    item = payload.get("item")
+    return item.get("id") if isinstance(item, dict) else None
+
+
+def _flush_openai_resp_channels(
+    payload: dict[str, Any], event_type: str, active_channels: list[ChannelKey],
+) -> list[ChannelKey]:
+    if event_type in OPENAI_RESP_STREAM_FLUSH_TYPES:
+        return list(active_channels)
+    if event_type in OPENAI_RESP_DELTA_DONE_MAP:
+        checks: tuple[tuple[int, object], ...] = (
+            (4, OPENAI_RESP_DELTA_DONE_MAP[event_type]),
+            (1, payload.get("item_id")),
+            (2, payload.get("output_index")),
+            (3, _resp_part_index(payload)),
+        )
+    elif event_type in OPENAI_RESP_PART_DONE_TYPES:
+        checks = (
+            (1, payload.get("item_id")),
+            (2, payload.get("output_index")),
+            (3, _resp_part_index(payload)),
+        )
+    elif event_type == "response.output_item.done":
+        checks = ((1, _resp_item_id(payload)), (2, payload.get("output_index")))
+    else:
+        return []
+    return [ch for ch in active_channels if _matches_resp_channel(ch, checks)]
+
+
+def _flush_anthropic_channels(payload: dict[str, Any], active_channels: list[ChannelKey]) -> list[ChannelKey]:
+    idx = str(payload.get("index", 0))
+    return [ch for ch in active_channels if len(ch) >= 2 and ch[0] == "anthropic" and ch[1] == idx]
+
+
 def _flush_channels_for_payload(payload: Any, active_channels: list[ChannelKey]) -> list[ChannelKey]:
     if not isinstance(payload, dict) or not active_channels:
         return []
     event_type = payload.get("type")
     if event_type == "content_block_stop":
-        idx = str(payload.get("index", 0))
-        return [ch for ch in active_channels if len(ch) >= 2 and ch[0] == "anthropic" and ch[1] == idx]
-    if event_type in {"message_delta", "message_stop"} or event_type in OPENAI_RESP_FLUSH_TYPES:
+        return _flush_anthropic_channels(payload, active_channels)
+    if event_type in {"message_delta", "message_stop"}:
         return list(active_channels)
+    if isinstance(event_type, str) and event_type.startswith("response."):
+        return _flush_openai_resp_channels(payload, event_type, active_channels)
     return _flush_chat_channels(payload, active_channels) + _flush_gemini_channels(payload, active_channels)
 
 
@@ -336,13 +446,22 @@ class SSE:
 
     delimiter = re.compile(rb"(?:\r\n|\n)(?:\r\n|\n)")
 
-    def __init__(self, mapping: dict[str, str]):
+    def __init__(
+        self,
+        mapping: dict[str, str],
+        *,
+        max_pending_channels: int = MAX_PENDING_CHANNELS,
+        max_pending_bytes: int = MAX_PENDING_BYTES,
+    ) -> None:
         self.mapping = mapping
         self.max_key_len = max((len(key) for key in mapping), default=0)
+        self.max_pending_channels = max_pending_channels
+        self.max_pending_bytes = max_pending_bytes
         self.buffer = bytearray()
         self.search_from = 0
         self.failed = False
         self.pending: dict[ChannelKey, PendingBuffer] = {}
+        self.pending_bytes = 0
         self.last_sep = b"\n\n"
 
     def __call__(self, chunk: bytes) -> bytes:
@@ -356,6 +475,8 @@ class SSE:
                 return self.abort()
             self.last_sep = match[0]
             events.append(self.event(bytes(self.buffer[start:match.start()]), match[0]))
+            if self.failed:
+                return b""
             events.append(match[0])
             start = self.search_from = match.end()
         del self.buffer[:start]
@@ -366,32 +487,56 @@ class SSE:
             events.extend(self._flush_channels(list(self.pending), self.last_sep))
             events.append(bytes(self.buffer))
             self.buffer.clear()
-            self.pending.clear()
+            self._clear_pending()
             self.mapping.clear()
         return b"".join(events)
 
-    def abort(self) -> bytes:
+    def abort(self, reason: str = "DLP stopped processing an oversized SSE event") -> bytes:
         self.failed = True
         self.buffer.clear()
-        self.pending.clear()
+        self._clear_pending()
         self.mapping.clear()
-        LOG.warning("DLP stopped processing an oversized SSE event")
+        LOG.warning(reason)
         return b""
+
+    def _pop_pending(self, channel: ChannelKey) -> PendingBuffer | None:
+        pending = self.pending.pop(channel, None)
+        if pending is not None:
+            self.pending_bytes -= pending.size_bytes
+        return pending
+
+    def _clear_pending(self) -> None:
+        self.pending.clear()
+        self.pending_bytes = 0
+
+    def _store_pending(self, slot: DeltaSlot, held: str, event_header: bytes) -> bool:
+        size = _pending_entry_bytes(slot.channel, held, slot.flush_template, event_header)
+        if len(self.pending) >= self.max_pending_channels or self.pending_bytes + size > self.max_pending_bytes:
+            return False
+        self.pending[slot.channel] = PendingBuffer(
+            held=held,
+            flush_template=slot.flush_template,
+            event_header=event_header,
+            json_escaped=slot.json_escaped,
+            size_bytes=size,
+        )
+        self.pending_bytes += size
+        return True
 
     def _flush_channels(self, channels: list[ChannelKey], sep: bytes) -> list[bytes]:
         flushed: list[bytes] = []
         for channel in channels:
-            pending = self.pending.pop(channel, None)
+            pending = self._pop_pending(channel)
             if pending is None or not pending.held:
                 continue
             restored = restore(pending.held, self.mapping, json_escaped=pending.json_escaped)
-            payload = pending.make_flush_payload(restored)
+            payload = pending.flush_template.build_payload(restored)
             flushed.append(pending.event_header + b"data: " + dump(payload) + sep)
         return flushed
 
-    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes) -> None:
+    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes) -> bool:
         for slot in slots:
-            prev = self.pending.pop(slot.channel, None)
+            prev = self._pop_pending(slot.channel)
             combined = (prev.held if prev is not None else "") + slot.text
             safe, held = split_safe_and_hold(
                 combined, self.mapping, self.max_key_len, json_escaped=slot.json_escaped,
@@ -400,13 +545,10 @@ class SSE:
                 safe += restore(held, self.mapping, json_escaped=slot.json_escaped)
                 held = ""
             slot.set_text(safe)
-            if held:
-                self.pending[slot.channel] = PendingBuffer(
-                    held=held,
-                    make_flush_payload=slot.make_flush_payload,
-                    event_header=event_header,
-                    json_escaped=slot.json_escaped,
-                )
+            if held and not self._store_pending(slot, held, event_header):
+                self.abort("DLP stopped processing an SSE stream that exceeded pending buffer limits")
+                return False
+        return True
 
     def event(self, event: bytes, sep: bytes = b"\n\n") -> bytes:
         if not self.mapping:
@@ -422,6 +564,19 @@ class SSE:
             return event
         return self._transform_json_event(event, lines, data, raw, sep)
 
+    def _transform_slot_event(
+        self,
+        payload: dict[str, Any],
+        lines: list[bytes],
+        slots: list[DeltaSlot],
+        sep: bytes,
+    ) -> tuple[bytes, bytes] | None:
+        if not self._process_slots(slots, _extract_event_header(lines)):
+            return None
+        handled = {slot.channel for slot in slots}
+        remaining = [ch for ch in _flush_channels_for_payload(payload, list(self.pending)) if ch not in handled]
+        return b"".join(self._flush_channels(remaining, sep)), dump(payload)
+
     def _transform_json_event(
         self,
         event: bytes,
@@ -435,13 +590,11 @@ class SSE:
         except (ValueError, RecursionError):
             return event
         slots = extract_delta_slots(payload)
-        prefix_bytes = b""
         if slots:
-            self._process_slots(slots, _extract_event_header(lines))
-            handled = {slot.channel for slot in slots}
-            remaining = [ch for ch in _flush_channels_for_payload(payload, list(self.pending)) if ch not in handled]
-            prefix_bytes = b"".join(self._flush_channels(remaining, sep))
-            transformed = dump(payload)
+            result = self._transform_slot_event(payload, lines, slots, sep)
+            if result is None:
+                return b""
+            prefix_bytes, transformed = result
         else:
             prefix_bytes = b"".join(self._flush_channels(_flush_channels_for_payload(payload, list(self.pending)), sep))
             if b"REDACTED" not in raw and b"\\u" not in raw:

@@ -29,6 +29,7 @@ class StateError(RuntimeError):
 class StackState:
     processes: list[dict[str, Any]] = field(default_factory=list)
     config: str | None = None
+    policy: str | None = None
     phase: Phase | None = None
     mode: Mode | None = None
     operator: dict[str, Any] | None = None
@@ -82,6 +83,18 @@ def read_state(path: Path) -> StackState:
         raise StateError("Invalid stack process state. Check the local process registry.") from None
 
 
+def _decode_policy(value: dict[str, Any]) -> str | None:
+    raw_policy = value.get("policy")
+    if raw_policy is not None and not isinstance(raw_policy, str):
+        raise StateError("Invalid stack policy fingerprint.")
+    return raw_policy
+
+
+def _decode_failure(value: dict[str, Any]) -> str | None:
+    failure = value.get("failure")
+    return failure if failure in ("START_FAILED", "STOP_FAILED", "PORT_IN_USE") else None
+
+
 def _decode(value: object) -> StackState:
     if isinstance(value, list):
         return StackState(processes=_process_records(value))
@@ -93,10 +106,11 @@ def _decode(value: object) -> StackState:
     return StackState(
         processes=_process_records(value.get("processes")),
         config=value.get("config") if isinstance(value.get("config"), str) else None,
+        policy=_decode_policy(value),
         phase=None if value.get("phase") is None else Phase(value["phase"]),
         mode=None if value.get("mode") is None else Mode(value["mode"]),
         operator=operator,
-        failure=value.get("failure") if value.get("failure") in ("START_FAILED", "STOP_FAILED", "PORT_IN_USE") else None,
+        failure=_decode_failure(value),
     )
 
 
@@ -105,7 +119,7 @@ def write_state(path: Path, state: StackState) -> None:
     temporary = path.with_suffix(".tmp")
     try:
         temporary.write_text(json.dumps({
-            "processes": state.processes, "config": state.config,
+            "processes": state.processes, "config": state.config, "policy": state.policy,
             "phase": state.phase, "mode": state.mode, "operator": state.operator, "failure": state.failure,
         }), encoding="utf-8")
         _replace_state(temporary, path)

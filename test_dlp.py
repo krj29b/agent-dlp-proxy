@@ -29,6 +29,7 @@ from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 import psutil
 
 import agent_dlp
+import quality_gate
 from benchmarks import accuracy
 from benchmarks.corpus import build_corpus, corpus_manifest
 from benchmarks.coding_fidelity import parse_tool, run_task, summarize
@@ -40,7 +41,7 @@ from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_cont
 from benchmarks.regression import assess_timing, run_smoke, smoke_result
 import diagnostics
 from dlp.engine import walk
-from dlp.policy import MAX_POLICY_BYTES, Policy, PolicyError, ProseNerConfig, load_policy
+from dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
 from dlp.prose import extract_prose_segments
 from dlp.types import PRIO_PII, PRIO_SECRET, Span, is_allowed, resolve_spans
@@ -519,6 +520,143 @@ class RouteRegistryTests(unittest.TestCase):
             self.assertEqual(route("chatgpt.com", "/backend-api/codex/responses", client_cfg), client_cfg.openai_port)
             self.assertIn("agy", client_cfg.routes.agent_names())
 
+    def test_custom_route_resolves_effective_upstream_and_validates_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            pack = root / "gateway.toml"
+            pack.write_text(
+                'schema_version = 1\n'
+                '[[routes]]\nhost = "gateway.internal.example"\n'
+                'path_pattern = "/v1/chat/completions"\n'
+                'backend = "openai"\n',
+                encoding="utf-8",
+            )
+            combined_cfg = load_runtime_config(environ={}, overrides={"routes_files": str(pack)})
+            custom_spec = combined_cfg.routes.match("gateway.internal.example", "/v1/chat/completions")
+            assert custom_spec is not None
+            self.assertEqual(custom_spec.forward_base_url, "https://gateway.internal.example")
+            self.assertEqual(custom_spec.upstream_override, "https://gateway.internal.example")
+            self.assertIn("https://gateway.internal.example", stack.service_environment(combined_cfg)["HEADROOM_ALLOWED_BASE_URLS"])
+            with patch.dict(os.environ, {SNAPSHOT_ENV: combined_cfg.snapshot()}, clear=True):
+                self.assertEqual(child_runtime_config(), combined_cfg)
+
+            addon = DLP(root / "dlp-stats.json", routes=combined_cfg.routes)
+            for mode in (Mode.COMBINED, Mode.COMPRESSION_ONLY):
+                cfg = replace(combined_cfg, mode=mode)
+                with patch.dict(os.environ, {SNAPSHOT_ENV: cfg.snapshot()}):
+                    addon.running()
+                req = FakeRequest(
+                    host="gateway.internal.example",
+                    path="/v1/chat/completions",
+                    content=b'{"messages":[{"role":"user","content":"hello"}]}',
+                    headers={"content-type": "application/json", "x-headroom-base-url": "https://evil.example"},
+                )
+                asyncio.run(addon.request(cast(HTTPFlow, FakeFlow(flow_id=f"gw-{mode.value}", request=req))))
+                self.assertEqual(req.headers["x-headroom-base-url"], "https://gateway.internal.example")
+                self.assertEqual(req.port, cfg.openai_port)
+
+            self.assertNotIn("HEADROOM_ALLOWED_BASE_URLS", stack.service_environment(DEFAULT_CONFIG))
+            builtin_req = FakeRequest(
+                host="api.openai.com",
+                path="/v1/chat/completions",
+                content=b'{"messages":[{"role":"user","content":"hello"}]}',
+                headers={"content-type": "application/json", "x-headroom-base-url": "https://evil.example"},
+            )
+            with patch.dict(os.environ, {SNAPSHOT_ENV: DEFAULT_CONFIG.snapshot()}):
+                addon = DLP(root / "dlp-stats.json")
+                addon.running()
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow(flow_id="builtin", request=builtin_req))))
+            self.assertNotIn("x-headroom-base-url", builtin_req.headers)
+
+            override_pack = root / "override.toml"
+            override_pack.write_text(
+                'schema_version = 1\n'
+                '[[routes]]\nhost = "gateway.internal.example"\n'
+                'path_pattern = "/v1/chat/completions"\n'
+                'backend = "openai"\n'
+                'forward_base_url = "https://upstream.internal.example"\n',
+                encoding="utf-8",
+            )
+            override_cfg = load_runtime_config(environ={}, overrides={"routes_files": str(override_pack)})
+            self.assertIn("https://upstream.internal.example", stack.service_environment(override_cfg)["HEADROOM_ALLOWED_BASE_URLS"])
+            with self.assertRaisesRegex(ConfigError, "dlp-only"):
+                load_runtime_config(environ={}, overrides={"mode": "dlp-only", "routes_files": str(override_pack)})
+
+            for backend, path_pattern in (
+                ("openai", "/v1/responses(?:/compact)?"),
+                ("anthropic", "/v1/messages/batches"),
+                ("google", "/v1internal:streamGenerateContent"),
+            ):
+                bad_pack = root / f"bad-{backend}.toml"
+                bad_pack.write_text(
+                    f'schema_version = 1\n[[routes]]\nhost = "gw.{backend}.internal"\n'
+                    f'path_pattern = "{path_pattern}"\nbackend = "{backend}"\n',
+                    encoding="utf-8",
+                )
+                for mode_name in ("combined", "compression-only"):
+                    with self.subTest(backend=backend, mode=mode_name), self.assertRaisesRegex(ConfigError, "Headroom path"):
+                        load_runtime_config(environ={}, overrides={"mode": mode_name, "routes_files": str(bad_pack)})
+                dlp_cfg = load_runtime_config(environ={}, overrides={"mode": "dlp-only", "routes_files": str(bad_pack)})
+                self.assertEqual(dlp_cfg.mode, Mode.DLP_ONLY)
+
+    def test_custom_route_telemetry_uses_fixed_metadata_and_never_copies_path(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            pack = root / "telemetry-routes.toml"
+            pack.write_text(
+                'schema_version = 1\n'
+                '[[routes]]\nhost = "gateway.internal.example"\n'
+                'path_pattern = "/v1/projects/[a-z0-9-]+/chat/completions"\n'
+                'backend = "openai"\n'
+                'label_mode = "exact"\n'
+                '[[routes]]\nhost = "tagged.internal.example"\n'
+                'path_pattern = "/v1/tenants/[a-z0-9-]+/messages"\n'
+                'backend = "anthropic"\n'
+                'label = "tagged.internal/messages"\n',
+                encoding="utf-8",
+            )
+            cfg = load_runtime_config(environ={}, overrides={"routes_files": str(pack), "state_dir": str(root)})
+            addon = DLP(root / "dlp-stats.json", routes=cfg.routes)
+            with patch.dict(os.environ, {SNAPSHOT_ENV: cfg.snapshot()}):
+                addon.running()
+
+            secret = "sk-test1234567890abcdefghij"
+            for proj, tenant in (("project-alpha-99", "tenant-one"), ("project-beta-88", "tenant-two")):
+                req = FakeRequest(
+                    host="gateway.internal.example",
+                    path=f"/v1/projects/{proj}/chat/completions?tenant={tenant}",
+                    content=json.dumps({"messages": [{"role": "user", "content": secret}]}).encode(),
+                )
+                asyncio.run(addon.request(cast(HTTPFlow, FakeFlow(flow_id=f"f-{proj}", request=req))))
+
+            tagged_req = FakeRequest(
+                host="tagged.internal.example",
+                path="/v1/tenants/secret-org-77/messages?key=k1",
+                content=json.dumps({"messages": [{"role": "user", "content": secret}]}).encode(),
+            )
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow(flow_id="f-tagged", request=tagged_req))))
+
+            raw_stats = (root / "dlp-stats.json").read_text(encoding="utf-8")
+            for dynamic in ("project-alpha-99", "project-beta-88", "tenant-one", "tenant-two", "secret-org-77", "k1", secret):
+                self.assertNotIn(dynamic, raw_stats)
+            recent = json.loads(raw_stats)["recent"]
+            self.assertEqual(len(recent), 3)
+            self.assertEqual(recent[0]["endpoint"], "gateway.internal.example/openai")
+            self.assertEqual(recent[1]["endpoint"], "gateway.internal.example/openai")
+            self.assertEqual(recent[2]["endpoint"], "tagged.internal/messages")
+            self.assertEqual([ev["total"] for ev in recent], [1, 1, 1])
+
+            self.assertEqual(cfg.routes.format_label("unknown.example", "/secret/path?x=1"), "unmapped")
+            for host, path, expected_label in (
+                ("api.openai.com", "/v1/responses?foo=1", "api.openai.com/v1/responses"),
+                ("api.openai.com", "/v1/chat/completions", "api.openai.com/v1/chat/completions"),
+                ("api.anthropic.com", "/v1/messages", "api.anthropic.com/v1/messages"),
+                ("api.anthropic.com", "/v1/messages/count_tokens", "api.anthropic.com/v1/messages/count_tokens"),
+                ("generativelanguage.googleapis.com", "/v1beta/models/private:generateContent?key=x",
+                 "generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"),
+            ):
+                self.assertEqual(DEFAULT_ROUTES.format_label(host, path), expected_label)
+
 
 class LifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -532,7 +670,13 @@ class LifecycleTests(unittest.TestCase):
         self.addCleanup(state_patch.stop)
 
     def _state(self, phase: Phase) -> StackState:
-        return StackState(processes=[self.record], config=self.config.fingerprint(), mode=self.config.mode, phase=phase)
+        return StackState(
+            processes=[self.record],
+            config=self.config.fingerprint(),
+            policy=Policy().fingerprint(),
+            mode=self.config.mode,
+            phase=phase,
+        )
 
     def test_status_reports_transitions_and_interrupted_operation(self) -> None:
         for phase in (Phase.STARTING, Phase.STOPPING):
@@ -632,6 +776,200 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(log.read_bytes(), b"tail")
         self.assertEqual(log.with_suffix(".log.1").stat().st_size, 8192)
 
+    def test_stack_helpers_stats_snapshots_and_legacy_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg = replace(DEFAULT_CONFIG, state_dir=root)
+            self.assertFalse(stack.listening(1))
+            with patch.object(stack.socket, "create_connection", return_value=nullcontext()):
+                self.assertTrue(stack.listening(cfg.proxy_port))
+            with patch.object(stack, "listening", return_value=False):
+                self.assertFalse(stack.ready(cfg.proxy_port, cfg))
+            (root / "mitmdump.log").write_text(cfg.mode.proxy_ready_message, encoding="utf-8")
+            with patch.object(stack, "listening", return_value=True):
+                self.assertTrue(stack.ready(cfg.proxy_port, cfg))
+            fake_resp = SimpleNamespace(status=200)
+            with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(fake_resp)))):
+                self.assertTrue(stack.ready(cfg.openai_port, cfg))
+            with patch.object(stack, "build_opener", side_effect=OSError):
+                self.assertFalse(stack.ready(cfg.openai_port, cfg))
+
+            with patch.object(psutil, "Process", side_effect=psutil.NoSuchProcess(1)):
+                self.assertIsNone(stack._owned_process({"pid": 1, "created": 1.0}))
+            with patch.object(psutil, "Process", side_effect=psutil.AccessDenied(1)), self.assertRaises(stack.StateError):
+                stack._owned_process({"pid": 1, "created": 1.0})
+
+            conn = SimpleNamespace(laddr=(runtime_config.LOOPBACK, cfg.proxy_port), status=psutil.CONN_LISTEN)
+            owner = Mock(children=Mock(return_value=[]), net_connections=Mock(return_value=[conn]))
+            self.assertTrue(stack._has_listener(owner, cfg.proxy_port))
+            self.assertFalse(stack._has_listener(Mock(children=Mock(side_effect=psutil.AccessDenied(1))), cfg.proxy_port))
+            with self.assertRaises(FileNotFoundError):
+                stack._bounded_command("mitmdump", [str(root / "missing.exe")], root / "m.log")
+
+            stats_payload = json.dumps({
+                "summary": {
+                    "api_requests": 2,
+                    "compression": {"requests_compressed": 1, "total_tokens_before": 100, "total_tokens_saved_all_layers": 25},
+                    "cost": {"total_saved_usd": 0.5},
+                },
+            }).encode("utf-8")
+            with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: stats_payload))))):
+                live = stack.headroom_live_stats(cfg.openai_port)
+            assert live is not None
+            self.assertEqual((live["source"], live["tokens_before"], live["tokens_saved"]), ("live", 100, 25))
+            with patch.object(stack, "build_opener", side_effect=OSError):
+                self.assertIsNone(stack.headroom_live_stats(cfg.openai_port))
+
+            (root / "openai.log.1").write_text("PERF tok_before=40 total_saved=10\nignored\n", encoding="utf-8")
+            (root / "openai.log").write_text("PERF tok_before=60 total_saved=0\n", encoding="utf-8")
+            from_logs = stack.headroom_log_stats("openai", cfg)
+            assert from_logs is not None
+            self.assertEqual((from_logs["requests"], from_logs["compressed"], from_logs["tokens_before"], from_logs["tokens_saved"]), (2, 1, 100, 10))
+            self.assertIn("offline", "\n".join(format_headroom_stats([("openai", 8782, None)])))
+            self.assertIn("No stats file", "\n".join(format_dlp_stats(root / "missing-stats.json")))
+
+            with patch.object(stack, "headroom_live_stats", return_value=None):
+                snapshot = stack.format_stats_snapshot(config=cfg)
+            self.assertIn("Headroom", snapshot)
+            self.assertIn("DLP", snapshot)
+
+            with patch.object(stack, "stats") as stats_mock:
+                stack._legacy_action(argparse.Namespace(action="stats", watch=None, recent=0, agent_env=None), cfg)
+                stats_mock.assert_called_once()
+            with patch.object(stack, "stack_lock", return_value=nullcontext()), patch.object(stack, "stop") as stop_mock:
+                stack._legacy_action(argparse.Namespace(action="stop", agent_env=None), cfg)
+                stop_mock.assert_called_once()
+            with (
+                patch.object(stack, "stack_lock", return_value=nullcontext()),
+                patch.object(stack, "is_ready", return_value=True),
+                redirect_stdout(out := StringIO()),
+            ):
+                stack._legacy_action(argparse.Namespace(action="agent-env", agent_env="json"), cfg)
+                self.assertEqual(json.loads(out.getvalue())["proxy"], cfg.proxy_url)
+
+    def test_stack_state_validation_and_agent_cli_diagnostics_branches(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            state_file = root / "processes.json"
+            state_file.write_text("x" * 9000, encoding="utf-8")
+            with self.assertRaises(stack.StateError):
+                read_state(state_file)
+            for bad in (
+                json.dumps({"processes": []}),
+                json.dumps({"config": "c", "processes": [{"pid": 1, "created": 1.0, "name": "bad"}]}),
+                json.dumps({"config": "c", "processes": [{"pid": 1, "created": 1.0, "port": 99999}]}),
+                json.dumps({"config": "c", "processes": [], "operator": {"pid": 0, "created": 1.0}}),
+                json.dumps({"config": "c", "processes": [], "policy": 123}),
+            ):
+                state_file.write_text(bad, encoding="utf-8")
+                with self.assertRaises(stack.StateError):
+                    read_state(state_file)
+            with patch.object(Path, "replace", side_effect=[PermissionError, None]), patch("stack_state.time.sleep"):
+                write_state(state_file, StackState(config="ok"))
+
+            self.assertEqual(agent_dlp._npm_command(root / "missing.cmd"), [])
+            bad_shim = root / "bad.cmd"
+            bad_shim.write_text('"%_prog%" "%dp0%\\node_modules\\..\\evil.js" %*', encoding="utf-8")
+            self.assertEqual(agent_dlp._npm_command(bad_shim), [])
+
+            with (
+                redirect_stdout(out := StringIO()),
+                patch.object(stack, "status", return_value={
+                    "state": Phase.DEGRADED, "mode": Mode.COMBINED, "configured_mode": Mode.COMBINED,
+                    "protection": "unverified", "reason": "CONFIG_MISMATCH",
+                    "remediation": "Restart", "components": [{"name": "mitmdump", "port": 8080, "state": "unready"}],
+                }),
+            ):
+                self.assertEqual(agent_dlp.main(["status"]), 0)
+            self.assertIn("CONFIG_MISMATCH. Restart", out.getvalue())
+
+            with redirect_stdout(cfg_out := StringIO()):
+                self.assertEqual(agent_dlp.main(["config", "show"]), 0)
+            self.assertIn("proxy_port =", cfg_out.getvalue())
+
+            for exc, code in ((FileNotFoundError(), 3), (OSError(), 1)):
+                with (
+                    redirect_stderr(StringIO()),
+                    patch.object(agent_dlp, "_dispatch", side_effect=exc),
+                ):
+                    self.assertEqual(agent_dlp.main(["status"]), code)
+
+            # Diagnostics unit branches (preflight, text formatting, probe helpers).
+            with redirect_stdout(doc_out := StringIO()):
+                rc = diagnostics.doctor(
+                    config_file=None, overrides={"mode": "invalid"}, protocol_probe=False, json_output=False,
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("CONFIG_INVALID fail", doc_out.getvalue())
+
+            comp_cfg = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY)
+            self.assertEqual(diagnostics._policy(comp_cfg).status, "not_applicable")
+            with patch.object(diagnostics, "load_policy", side_effect=PolicyError("bad")):
+                self.assertEqual(diagnostics._policy(DEFAULT_CONFIG).status, "fail")
+            with patch.object(diagnostics, "find_spec", side_effect=ImportError):
+                self.assertEqual(diagnostics._runtime(DEFAULT_CONFIG).status, "fail")
+
+            sse_ok = (
+                b'data: {"type":"response.output_text.delta","delta":"hello"}\n\n'
+                b'data: {"type":"response.function_call_arguments.delta","delta":"{\\"value\\":\\"world\\"}"}\n\n'
+                b'data: [DONE]\n\n'
+            )
+            self.assertEqual(diagnostics._stream_echo(sse_ok), ("hello", "world"))
+            with self.assertRaises(ValueError):
+                diagnostics._stream_echo(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
+            with self.assertRaises(ValueError):
+                diagnostics._stream_echo(b'data: {"type":"response.output_text.delta","delta":""}\n\n'
+                                         b'data: {"type":"response.function_call_arguments.delta","delta":"{\\"value\\":\\"w\\"}"}\n\n'
+                                         b'data: [DONE]\n\n')
+
+            class FakeHttpResp:
+                def __init__(self, status: int, mime: str, body: bytes) -> None:
+                    self.status = status
+                    self._mime = mime
+                    self._body = body
+                    self.length = 0
+
+                def getheader(self, _name: str, default: str = "") -> str:
+                    return self._mime or default
+
+                def read(self, _n: int = -1) -> bytes:
+                    return self._body
+
+                def __enter__(self) -> "FakeHttpResp":
+                    return self
+
+                def __exit__(self, *_args: object) -> None:
+                    return None
+
+            json_body = json.dumps({"output": [{"content": [{"text": "CANARY"}]}]}).encode()
+            mock_services = Mock(
+                response=Mock(side_effect=[
+                    FakeHttpResp(200, "application/json", json_body),
+                    FakeHttpResp(200, "text/event-stream", sse_ok),
+                    FakeHttpResp(500, "application/json", b"{}"),
+                    FakeHttpResp(200, "application/json", b"x" * (65 * 1024)),
+                    FakeHttpResp(200, "application/json", json_body),
+                ]),
+                events=Mock(return_value=[{"recognized": True, "accepted": True}]),
+                provider=Mock(requests=Mock(return_value=[("/v1/responses", {"input": "[REDACTED_SECRET_123]"})])),
+            )
+            case = SimpleNamespace(host="api.openai.com", path="/v1/responses?probe=1", body={"input": "x", "metadata": {}})
+            self.assertEqual(diagnostics._response_echo(mock_services, cast(Any, case), "json"), ("CANARY",))
+            self.assertEqual(diagnostics._response_echo(mock_services, cast(Any, case), "sse"), ("hello", "world"))
+            self.assertIsNone(diagnostics._response_echo(mock_services, cast(Any, case), "json"))
+            self.assertIsNone(diagnostics._response_echo(mock_services, cast(Any, case), "json"))
+            with patch("test_integration.CANARY", "CANARY"):
+                self.assertEqual(diagnostics._forwarded(mock_services, "/v1/responses", 0, Mode.COMBINED), (True, 1))
+                self.assertEqual(diagnostics._forwarded(mock_services, "/other", 0, Mode.COMBINED), (False, 1))
+                self.assertEqual(diagnostics._restoration(Mode.COMPRESSION_ONLY, True, ("CANARY",)).status, "not_applicable")
+                self.assertEqual(diagnostics._restoration(Mode.COMBINED, False, None).status, "not_run")
+                self.assertEqual(diagnostics._restoration(Mode.COMBINED, True, ("CANARY",)).status, "pass")
+                result = diagnostics.probe_route(mock_services, cast(Any, case), "json", Mode.COMBINED)
+                self.assertEqual(result.route, diagnostics.ROUTE_LABEL)
+            with redirect_stdout(probe_txt := StringIO()):
+                diagnostics._emit_text(Mode.COMBINED, [diagnostics.Diagnostic("PROBE_FIXTURE", "pass", 1)], [result])
+            self.assertIn("openai.responses (json)", probe_txt.getvalue())
+
 
 class FakeMessage:
     def __init__(self, content: bytes | None = b"", headers=None):
@@ -665,6 +1003,7 @@ class FakeFlow:
         self.id = flow_id
         self.request = request or FakeRequest()
         self.response: Any = response
+        self.metadata: dict[str, Any] = {}
 
 
 class TransportTests(unittest.TestCase):
@@ -1246,6 +1585,54 @@ class DlpHookTests(unittest.TestCase):
             self.assertNotIn("f-sse", addon.mappings)
             self.assertFalse(mapping)
 
+    def test_compress_mode_limits_and_buffered_sse_response_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            addon = DLP(root / "dlp-stats.json")
+            comp_cfg = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY, state_dir=root)
+            with patch.dict(os.environ, {SNAPSHOT_ENV: comp_cfg.snapshot()}):
+                addon.running()
+
+            oversized = FakeFlow(flow_id="comp-big", request=FakeRequest(content=b"x" * (MAX_BODY + 1)))
+            asyncio.run(addon.request(cast(HTTPFlow, oversized)))
+            self.assertEqual(oversized.response.status_code, 413)
+
+            invalid = FakeFlow(flow_id="comp-bad", request=FakeRequest(content=b"{not-json"))
+            asyncio.run(addon.request(cast(HTTPFlow, invalid)))
+            self.assertEqual(invalid.response.status_code, 422)
+
+            stream_flow = FakeFlow(
+                flow_id="comp-sse",
+                request=FakeRequest(content=b'{"input":"ok"}'),
+            )
+            asyncio.run(addon.request(cast(HTTPFlow, stream_flow)))
+            self.assertTrue(stream_flow.metadata.get("agent_dlp_compression_only"))
+            stream_flow.response = FakeMessage(headers={"content-type": "text/event-stream"})
+            addon.responseheaders(cast(HTTPFlow, stream_flow))
+            self.assertIs(stream_flow.response.stream, True)
+
+            # Buffered SSE response restoration & malformed response warning paths.
+            dlp_addon = self._make_addon(folder)
+            secret = "sk-test1234567890abcdefghij"
+            tok = "[REDACTED_SECRET_12345]"
+            dlp_addon.mappings["buf-sse"] = {tok: secret}
+            sse_body = f'data: {{"text":"{tok}"}}\n\ndata: [DONE]\n\n'.encode()
+            buf_flow = FakeFlow(
+                flow_id="buf-sse",
+                response=FakeMessage(content=sse_body, headers={"content-type": "text/event-stream"}),
+            )
+            dlp_addon.response(cast(HTTPFlow, buf_flow))
+            self.assertIn(secret.encode(), buf_flow.response.content)
+
+            dlp_addon.mappings["missing-sse"] = {tok: secret}
+            missing_flow = FakeFlow(
+                flow_id="missing-sse",
+                response=FakeMessage(content=None, headers={"content-type": "text/event-stream"}),
+            )
+            with self.assertLogs("ai-dlp", level="WARNING"):
+                dlp_addon.response(cast(HTTPFlow, missing_flow))
+            self.assertNotIn("missing-sse", dlp_addon.mappings)
+
 
 class CodeFirstScannerTests(unittest.TestCase):
     def setUp(self):
@@ -1710,6 +2097,153 @@ class CrossEventSseTests(unittest.TestCase):
         self.assertEqual("".join(ev["delta"] for ev in events), "[" * 5000)
         self.assertLess(elapsed, 0.5)
 
+    def test_openai_responses_scoped_completion_preserves_interleaved_pending_channels(self) -> None:
+        tok_text = "[REDACTED_SECRET_77700001]"
+        tok_args = "[REDACTED_SECRET_77700002]"
+        secret_text = "alpha-secret"
+        secret_args = 'arg"with\\slash'
+        mapping = {tok_text: secret_text, tok_args: secret_args}
+        full_text = f"Lead {tok_text} tail"
+        full_args = json.dumps({"pw": tok_args}, separators=(",", ":"))
+
+        text_done_first: list[tuple[str | None, Any]] = [
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": full_text[:12]}),
+            ("response.function_call_arguments.delta", {"type": "response.function_call_arguments.delta", "item_id": "f1", "output_index": 1, "delta": full_args[:14]}),
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": full_text[12:]}),
+            ("response.output_text.done", {"type": "response.output_text.done", "item_id": "m1", "output_index": 0, "content_index": 0, "text": full_text}),
+            ("response.content_part.done", {"type": "response.content_part.done", "item_id": "m1", "output_index": 0, "content_index": 0}),
+            ("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": {"id": "m1"}}),
+            ("response.function_call_arguments.delta", {"type": "response.function_call_arguments.delta", "item_id": "f1", "output_index": 1, "delta": full_args[14:]}),
+            ("response.function_call_arguments.done", {"type": "response.function_call_arguments.done", "item_id": "f1", "output_index": 1, "arguments": full_args}),
+            ("response.output_item.done", {"type": "response.output_item.done", "output_index": 1, "item": {"id": "f1"}}),
+            ("response.completed", {"type": "response.completed", "response": {"id": "r1", "status": "completed"}}),
+        ]
+        wire = self._encode_sse(text_done_first)
+        for step in (1, 3, 7, 19, len(wire)):
+            with self.subTest(step=step):
+                stream = SSE(mapping.copy())
+                out = b"".join(stream(wire[i:i + step]) for i in range(0, len(wire), step)) + stream(b"")
+                events = self._parse_sse_events(out)
+                self._assert_responses_reconstructed(events, secret_text, secret_args)
+
+    def _assert_responses_reconstructed(self, events: list[Any], secret_text: str, secret_args: str) -> None:
+        delta_text = "".join(ev["delta"] for ev in events if ev.get("type") == "response.output_text.delta")
+        delta_args = "".join(ev["delta"] for ev in events if ev.get("type") == "response.function_call_arguments.delta")
+        self.assertEqual(delta_text, f"Lead {secret_text} tail")
+        self.assertEqual(json.loads(delta_args), {"pw": secret_args})
+        self.assertEqual(next(ev["text"] for ev in events if ev.get("type") == "response.output_text.done"), delta_text)
+        self.assertEqual(
+            json.loads(next(ev["arguments"] for ev in events if ev.get("type") == "response.function_call_arguments.done")),
+            {"pw": secret_args},
+        )
+
+    def test_openai_responses_part_done_and_terminal_stream_flushing(self) -> None:
+        tok_text = "[REDACTED_SECRET_77700001]"
+        secret_text = "alpha-secret"
+        mapping = {tok_text: secret_text}
+        full_text = f"Lead {tok_text} tail"
+
+        # Same item with two content parts: content_part.done on part 0 must not flush part 1.
+        part_payloads: list[tuple[str | None, Any]] = [
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": "part0"}),
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 1, "delta": full_text[:12]}),
+            ("response.content_part.done", {"type": "response.content_part.done", "item_id": "m1", "output_index": 0, "content_index": 0}),
+            ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 1, "delta": full_text[12:]}),
+            ("response.completed", {"type": "response.completed"}),
+        ]
+        part_stream = SSE(mapping.copy())
+        part_events = self._parse_sse_events(part_stream(self._encode_sse(part_payloads)) + part_stream(b""))
+        part1_text = "".join(
+            ev["delta"] for ev in part_events
+            if ev.get("type") == "response.output_text.delta" and ev.get("content_index") == 1
+        )
+        self.assertEqual(part1_text, f"Lead {secret_text} tail")
+
+        # Terminal stream events drain remaining partial prefixes exactly once.
+        for term_type in ("response.completed", "response.incomplete", "response.failed"):
+            with self.subTest(term_type=term_type):
+                term_stream = SSE(mapping.copy())
+                partial = self._encode_sse([
+                    ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "output_index": 0, "content_index": 0, "delta": "Hi [RED"}),
+                    (term_type, {"type": term_type}),
+                ])
+                out = term_stream(partial)
+                eof_out = term_stream(b"")
+                self.assertEqual(eof_out, b"")
+                term_events = self._parse_sse_events(out)
+                self.assertEqual(
+                    "".join(ev["delta"] for ev in term_events if ev.get("type") == "response.output_text.delta"),
+                    "Hi [RED",
+                )
+                self.assertEqual(term_stream.pending_bytes, 0)
+
+    def test_sse_pending_channel_and_byte_limits_and_cleanup(self) -> None:
+        tok = "[REDACTED_SECRET_99900001]"
+        mapping = {tok: "secret-val"}
+
+        def delta_wire(item_id: str, delta: str) -> bytes:
+            return self._encode_sse([
+                ("response.output_text.delta", {
+                    "type": "response.output_text.delta", "item_id": item_id, "output_index": 0, "content_index": 0, "delta": delta,
+                }),
+            ])
+
+        # Channel count boundary: 2 allowed, 3rd aborts stream and isolates concurrent stream.
+        limited_channels = SSE(mapping.copy(), max_pending_channels=2, max_pending_bytes=4096)
+        concurrent = SSE(mapping.copy(), max_pending_channels=2, max_pending_bytes=4096)
+        self.assertTrue(limited_channels(delta_wire("c1", tok[:6])))
+        self.assertTrue(limited_channels(delta_wire("c2", tok[:6])))
+        self.assertEqual(len(limited_channels.pending), 2)
+        self.assertTrue(concurrent(delta_wire("ok1", tok[:8])))
+        with self.assertLogs("ai-dlp", level="WARNING") as logs:
+            overflow_out = limited_channels(delta_wire("c3", tok[:6]))
+        self.assertEqual(overflow_out, b"")
+        self.assertTrue(limited_channels.failed)
+        self.assertEqual(limited_channels.pending, {})
+        self.assertEqual(limited_channels.pending_bytes, 0)
+        self.assertEqual(limited_channels.mapping, {})
+        self.assertEqual(limited_channels.buffer, bytearray())
+        self.assertNotIn("c3", logs.output[0])
+        self.assertNotIn("secret-val", logs.output[0])
+        self.assertEqual(limited_channels(delta_wire("c4", "ignored")), b"")
+
+        # Concurrent stream still completes normally.
+        concurrent_out = concurrent(delta_wire("ok1", tok[8:])) + concurrent(b"")
+        self.assertEqual(self._parse_sse_events(concurrent_out)[0]["delta"], "secret-val")
+        self.assertEqual(concurrent.pending_bytes, 0)
+
+        # Replacing or completing a pending channel returns its exact budget.
+        budget_probe = SSE(mapping.copy())
+        budget_probe(delta_wire("b1", tok[:6]))
+        one_entry_bytes = budget_probe.pending_bytes
+        self.assertGreater(one_entry_bytes, 0)
+        budget_probe(delta_wire("b1", tok[6:]))
+        self.assertEqual(budget_probe.pending_bytes, 0)
+
+        # Byte limit boundary: exact capacity passes, +1 byte aborts.
+        exact_bytes = SSE(mapping.copy(), max_pending_channels=10, max_pending_bytes=one_entry_bytes)
+        self.assertTrue(exact_bytes(delta_wire("b1", tok[:6])))
+        self.assertEqual(exact_bytes.pending_bytes, one_entry_bytes)
+        self.assertTrue(exact_bytes(delta_wire("b1", tok[6:])))
+        self.assertEqual(exact_bytes.pending_bytes, 0)
+        self.assertTrue(exact_bytes(delta_wire("b1", tok[:6])))
+        exact_bytes(b"")
+        self.assertEqual(exact_bytes.pending_bytes, 0)
+
+        too_small = SSE(mapping.copy(), max_pending_channels=10, max_pending_bytes=one_entry_bytes - 1)
+        with self.assertLogs("ai-dlp", level="WARNING"):
+            self.assertEqual(too_small(delta_wire("b1", tok[:6])), b"")
+        self.assertTrue(too_small.failed)
+        self.assertEqual(too_small.pending_bytes, 0)
+
+        # [DONE] + EOF terminal path also releases all pending state.
+        done_stream = SSE(mapping.copy())
+        done_stream(delta_wire("d1", tok[:6]) + b"data: [DONE]\n\n")
+        self.assertEqual(done_stream.pending_bytes, 0)
+        self.assertEqual(done_stream.pending, {})
+        done_stream(b"")
+        self.assertEqual(done_stream.mapping, {})
+
 
 class PolicyLoadingTests(unittest.TestCase):
     def test_optional_default_and_explicit_path_precedence(self) -> None:
@@ -1804,6 +2338,138 @@ class PolicyLoadingTests(unittest.TestCase):
                         addon.running()
                     output.assert_not_called()
                 self.assertIsNone(addon.scanner)
+
+    def test_policy_fingerprint_equivalence_and_change_sensitivity(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True):
+            root = Path(folder)
+            p1 = root / "p1.toml"
+            p2 = root / "p2.toml"
+            p1.write_text(
+                '# comment\n'
+                'allow_terms = ["React", "Postgres"]\n'
+                'internal_domains = [".corp.internal", "dev.internal", "corp.internal"]\n'
+                '[deny_terms]\n'
+                'PROJECT = ["Apollo", "Zeus", "Apollo"]\n'
+                'ORG = ["SecretBank"]\n'
+                '[prose_ner]\n'
+                'threshold = 1\n',
+                encoding="utf-8",
+            )
+            p2.write_text(
+                'internal_domains = ["dev.internal", "corp.internal"]\n'
+                'allow_terms = ["postgres", "react"]\n'
+                '[prose_ner]\n'
+                'threshold = 1.0\n'
+                '[deny_terms]\n'
+                'ORG = ["SecretBank"]\n'
+                'PROJECT = ["Zeus", "Apollo"]\n',
+                encoding="utf-8",
+            )
+            fp1 = load_policy(p1).fingerprint()
+            self.assertEqual(fp1, load_policy(p2).fingerprint())
+            self.assertNotIn("Apollo", fp1)
+            self.assertNotIn("SecretBank", fp1)
+
+            p2.write_text(p2.read_text(encoding="utf-8").replace("Zeus", "Hera"), encoding="utf-8")
+            self.assertNotEqual(fp1, load_policy(p2).fingerprint())
+
+            with patch.dict(os.environ, {"DLP_POLICY_FILE": str(p1)}, clear=True):
+                env_fp = load_policy().fingerprint()
+                self.assertEqual(env_fp, fp1)
+            with patch.dict(os.environ, {"DLP_POLICY_FILE": str(p2)}, clear=True):
+                self.assertNotEqual(load_policy().fingerprint(), env_fp)
+
+            for key, value in (
+                ("DLP_PROSE_NER", "1"),
+                ("DLP_ONNX", "0"),
+                ("DLP_PROSE_EN_MODEL", "custom-en"),
+                ("DLP_PROSE_PL_MODEL", "custom-pl"),
+            ):
+                with patch.dict(os.environ, {"DLP_POLICY_FILE": str(p1), key: value}, clear=True):
+                    self.assertNotEqual(load_policy().fingerprint(), fp1)
+
+    def test_policy_change_legacy_record_and_invalid_policy_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            policy_path = root / "policy.toml"
+            policy_path.write_text('[deny_terms]\nPROJECT = ["Apollo"]\n', encoding="utf-8")
+            state_path = root / "processes.json"
+            config = replace(DEFAULT_CONFIG, state_dir=root, mode=Mode.DLP_ONLY)
+            record = {"pid": 42, "created": 100.0, "name": "mitmdump", "port": config.proxy_port}
+            config.ca_bundle.touch()
+
+            with (
+                patch.object(stack, "STATE", state_path),
+                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
+                patch.object(stack, "_has_listener", return_value=True),
+                patch.object(stack, "ready", return_value=True),
+                patch.dict(os.environ, {"DLP_POLICY_FILE": str(policy_path)}),
+            ):
+                initial_fp = load_policy().fingerprint()
+                write_state(state_path, StackState(
+                    processes=[record], config=config.fingerprint(), policy=initial_fp, mode=config.mode, phase=Phase.READY,
+                ))
+                self.assertEqual(stack.status(config)["state"], Phase.READY)
+
+                # Equivalent rewrite stays READY.
+                policy_path.write_text('  [deny_terms]\nPROJECT = ["Apollo", "Apollo"]\n', encoding="utf-8")
+                self.assertEqual(stack.status(config)["state"], Phase.READY)
+
+                # Adding a deny term triggers CONFIG_MISMATCH and blocks launch + legacy wrapper.
+                policy_path.write_text('[deny_terms]\nPROJECT = ["Apollo", "Athena"]\n', encoding="utf-8")
+                report = stack.status(config)
+                self.assertEqual((report["state"], report["reason"]), (Phase.DEGRADED, "CONFIG_MISMATCH"))
+                with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH"):
+                    stack.ensure(config)
+                with (
+                    redirect_stderr(StringIO()),
+                    patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
+                    patch.object(agent_dlp.subprocess, "run") as launch,
+                ):
+                    self.assertEqual(agent_dlp.main(["--mode", "dlp-only", "--state-dir", str(root), "run", "codex"]), 1)
+                    launch.assert_not_called()
+                for action in ("ensure", "agent-env"):
+                    with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH|unready"):
+                        stack._legacy_action(argparse.Namespace(action=action, agent_env="text"), config)
+
+                # Legacy state record lacking policy identity requires restart.
+                write_state(state_path, StackState(
+                    processes=[record], config=config.fingerprint(), policy=None, mode=config.mode, phase=Phase.READY,
+                ))
+                legacy_report = stack.status(config)
+                self.assertEqual((legacy_report["state"], legacy_report["reason"]), (Phase.DEGRADED, "CONFIG_MISMATCH"))
+                with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH"):
+                    stack.ensure(config)
+
+                # Invalid policy reports POLICY_INVALID in status without crashing and fails ensure().
+                policy_path.write_text("unknown_setting = true\n", encoding="utf-8")
+                invalid_report = stack.status(config)
+                self.assertEqual((invalid_report["state"], invalid_report["reason"]), (Phase.DEGRADED, "POLICY_INVALID"))
+                with self.assertRaises(PolicyError):
+                    stack.ensure(config)
+
+                # Compression-only mode has no policy dependency.
+                comp_cfg = replace(config, mode=Mode.COMPRESSION_ONLY)
+                comp_records = [
+                    {"pid": 1, "created": 100.0, "name": "anthropic", "port": comp_cfg.anthropic_port},
+                    {"pid": 2, "created": 100.0, "name": "openai", "port": comp_cfg.openai_port},
+                    {"pid": 3, "created": 100.0, "name": "google", "port": comp_cfg.google_port},
+                    {"pid": 42, "created": 100.0, "name": "mitmdump", "port": comp_cfg.proxy_port},
+                ]
+                write_state(state_path, StackState(
+                    processes=comp_records, config=comp_cfg.fingerprint(), policy=None, mode=Mode.COMPRESSION_ONLY, phase=Phase.READY,
+                ))
+                with patch.object(stack, "_owned_processes", return_value={1: Mock(), 2: Mock(), 3: Mock(), 42: Mock()}):
+                    self.assertEqual(stack.status(comp_cfg)["state"], Phase.READY)
+
+                # TOCTOU startup guard in DLP.running(): mismatch between expected and loaded policy fails closed.
+                policy_path.write_text('[deny_terms]\nPROJECT = ["Apollo"]\n', encoding="utf-8")
+                addon = DLP(root / "dlp-stats.json")
+                with patch.dict(os.environ, {SNAPSHOT_ENV: config.snapshot(), POLICY_FINGERPRINT_ENV: "0" * 64}):
+                    with patch("builtins.print") as output, self.assertRaisesRegex(PolicyError, "changed during stack startup"):
+                        addon.running()
+                    output.assert_not_called()
+                    self.assertIsNone(addon.scanner)
 
 
 class RegressionGateTests(unittest.TestCase):
@@ -2075,6 +2741,127 @@ class DetectorAccuracyTests(unittest.TestCase):
         self.assertIn("Overlapping spans", markdown)
 
 
+class QualityGateTests(unittest.TestCase):
+    def test_repo_hygiene_fails_closed_on_inventory_errors_and_forbidden_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Exported source archive (no .git) passes with explicit unavailable-inventory note.
+            (root / ".gitignore").write_text("\n".join(quality_gate.REQUIRED_GITIGNORE) + "\n", encoding="utf-8")
+            with redirect_stdout(archive_out := StringIO()):
+                self.assertTrue(quality_gate.check_repo_hygiene(root))
+            self.assertIn("unavailable outside a Git checkout", archive_out.getvalue())
+
+            # Regular .git directory and linked worktree (.git file) must both be treated as checkouts.
+            for setup_git in (lambda p: (p / ".git").mkdir(exist_ok=True), lambda p: ((p / ".git").rmdir(), (p / ".git").write_text("gitdir: ../real\n", encoding="utf-8"))):
+                setup_git(root)
+                with (
+                    patch.object(quality_gate.shutil, "which", return_value="git"),
+                    patch.object(quality_gate, "run", return_value=SimpleNamespace(returncode=0, stdout="README.md\0dlp/engine.py\0")),
+                    redirect_stdout(clean_out := StringIO()),
+                ):
+                    self.assertTrue(quality_gate.check_repo_hygiene(root))
+                self.assertIn("2 tracked files checked", clean_out.getvalue())
+
+                for forbidden in ("dlp-policy.toml", "sub/secret.key", "ca-bundle.pem"):
+                    with (
+                        patch.object(quality_gate.shutil, "which", return_value="git"),
+                        patch.object(quality_gate, "run", return_value=SimpleNamespace(returncode=0, stdout=f"README.md\0{forbidden}\0")),
+                        redirect_stdout(bad_out := StringIO()),
+                    ):
+                        self.assertFalse(quality_gate.check_repo_hygiene(root))
+                    self.assertIn(f"FORBIDDEN tracked file: {forbidden}", bad_out.getvalue())
+
+                with (
+                    patch.object(quality_gate.shutil, "which", return_value=None),
+                    redirect_stderr(no_git_err := StringIO()),
+                ):
+                    self.assertFalse(quality_gate.check_repo_hygiene(root))
+                self.assertIn("Git executable not found", no_git_err.getvalue())
+
+                with (
+                    patch.object(quality_gate.shutil, "which", return_value="git"),
+                    patch.object(quality_gate, "run", return_value=None),
+                    redirect_stderr(launch_err := StringIO()),
+                ):
+                    self.assertFalse(quality_gate.check_repo_hygiene(root))
+                self.assertIn("Could not launch git", launch_err.getvalue())
+
+                with (
+                    patch.object(quality_gate.shutil, "which", return_value="git"),
+                    patch.object(quality_gate, "run", return_value=SimpleNamespace(returncode=128, stdout="")),
+                    redirect_stderr(fail_err := StringIO()),
+                ):
+                    self.assertFalse(quality_gate.check_repo_hygiene(root))
+                self.assertIn("git ls-files failed (exit 128)", fail_err.getvalue())
+
+        # A hygiene failure must cause quality_gate.main() to exit non-zero.
+        with (
+            patch.object(quality_gate, "_resolve_tools", return_value=({"unref": "u", "ruff": "r", "pyright": "p", "shellcheck": "s"}, Mock(), Mock())),
+            patch.object(quality_gate, "discover_files", return_value=["stack.py"]),
+            patch.object(quality_gate, "run", return_value=SimpleNamespace(returncode=0)),
+            patch.object(quality_gate, "_run_ruff", return_value=True),
+            patch.object(quality_gate, "check_complexity", return_value=True),
+            patch.object(quality_gate, "_run_pyright", return_value=True),
+            patch.object(quality_gate, "_run_shellcheck", return_value=True),
+            patch.object(quality_gate, "_run_branch_coverage", return_value=True),
+            patch.object(quality_gate, "check_import_boundaries", return_value=True),
+            patch.object(quality_gate, "check_doc_links", return_value=True),
+            patch.object(quality_gate, "check_exception_register", return_value=True),
+            patch.object(quality_gate, "check_repo_hygiene", return_value=False),
+            patch.object(sys, "argv", ["quality_gate.py"]),
+            redirect_stdout(StringIO()),
+        ):
+            self.assertEqual(quality_gate.main(), 1)
+
+    def test_branch_coverage_gate_uses_exact_branch_counts_not_statement_blend(self) -> None:
+        # High statement coverage (99%) must not mask below-target branch coverage (79/100 < 80%).
+        high_stmt_low_branch = {"totals": {"percent_covered": 95.0, "covered_lines": 99, "num_statements": 100, "covered_branches": 79, "num_branches": 100}}
+        res_fail = quality_gate._evaluate_branch_totals("All configured sources", high_stmt_low_branch, 80)
+        assert res_fail is not None
+        self.assertFalse(res_fail.passed)
+
+        # Just below threshold that rounds up on display (654/818 = 79.95% < 80%, 799/1000 = 79.90% < 80%) must FAIL.
+        for covered, total, target in ((654, 818, 80), (799, 1000, 80), (849, 1000, 85)):
+            below = quality_gate._evaluate_branch_totals("scope", {"totals": {"covered_branches": covered, "num_branches": total}}, target)
+            assert below is not None
+            self.assertFalse(below.passed, f"{covered}/{total} should fail {target}%")
+
+        # Exact threshold (80/100, 85/100) must PASS.
+        for covered, total, target in ((80, 100, 80), (85, 100, 85)):
+            exact = quality_gate._evaluate_branch_totals("scope", {"totals": {"covered_branches": covered, "num_branches": total}}, target)
+            assert exact is not None
+            self.assertTrue(exact.passed, f"{covered}/{total} should pass {target}%")
+
+        # Invalid or missing branch data returns None.
+        for bad in (None, {}, {"totals": {}}, {"totals": {"covered_branches": True, "num_branches": 10}}, {"totals": {"covered_branches": 1, "num_branches": 0}}, {"totals": {"covered_branches": 11, "num_branches": 10}}):
+            self.assertIsNone(quality_gate._evaluate_branch_totals("scope", bad, 80))
+
+        with tempfile.TemporaryDirectory() as folder:
+            json_path = Path(folder) / "cov.json"
+            json_path.write_text(json.dumps(high_stmt_low_branch), encoding="utf-8")
+            with (
+                patch.object(quality_gate, "run", return_value=SimpleNamespace(returncode=0)),
+                redirect_stdout(out := StringIO()),
+            ):
+                self.assertFalse(quality_gate._check_branch_scope(Path("python"), {}, "All configured sources", 80, json_path))
+            self.assertIn("FAIL: All configured sources branch coverage 79/100 (79.00% < 80%)", out.getvalue())
+
+            json_path.write_text(json.dumps({"totals": {"covered_branches": 85, "num_branches": 100}}), encoding="utf-8")
+            with (
+                patch.object(quality_gate, "run", return_value=SimpleNamespace(returncode=0)),
+                redirect_stdout(pass_out := StringIO()),
+            ):
+                self.assertTrue(quality_gate._check_branch_scope(Path("python"), {}, "Core DLP and addon", 85, json_path, include="dlp/*"))
+            self.assertIn("PASS: Core DLP and addon branch coverage 85/100 (85.00% >= 85%)", pass_out.getvalue())
+
+            with (
+                patch.object(quality_gate, "run", return_value=SimpleNamespace(returncode=1)),
+                redirect_stderr(missing_err := StringIO()),
+            ):
+                self.assertFalse(quality_gate._check_branch_scope(Path("python"), {}, "Core DLP and addon", 85, json_path))
+            self.assertIn("branch coverage data unavailable", missing_err.getvalue())
+
+
 class ProseNerTests(unittest.TestCase):
     def test_prose_ner_masks_names_in_prose_but_skips_code(self):
         policy = Policy(prose_ner=ProseNerConfig(enabled=True, threshold=0.80))
@@ -2118,9 +2905,13 @@ if __name__ == "__main__":
         tests.addTests(loader.loadTestsFromTestCase(TokenMetricTests))
         tests.addTests(loader.loadTestsFromTestCase(CodingFidelityTests))
         tests.addTests(loader.loadTestsFromTestCase(DetectorAccuracyTests))
+        tests.addTests(loader.loadTestsFromTestCase(QualityGateTests))
     if args.with_prose_ner:
         tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
-    operational_keys = {*ENV_KEYS.values(), "DLP_CONFIG_FILE", SNAPSHOT_ENV}
+    operational_keys = {
+        *ENV_KEYS.values(), "DLP_CONFIG_FILE", SNAPSHOT_ENV, POLICY_FINGERPRINT_ENV,
+        "DLP_POLICY_FILE", "DLP_PROSE_NER", "DLP_ONNX", "DLP_PROSE_EN_MODEL", "DLP_PROSE_PL_MODEL",
+    }
     env = {key: value for key, value in os.environ.items() if key not in operational_keys}
     with (
         tempfile.TemporaryDirectory() as folder,

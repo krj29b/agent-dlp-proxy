@@ -167,13 +167,13 @@ sequenceDiagram
 
 ### Cross-event SSE restoration (`dlp/sse.py`)
 
-Streaming responses can split a single `[REDACTED_...]` placeholder across arbitrary TCP chunks or JSON `delta` events (including escaped JSON strings inside tool-call arguments). `SSE` buffers only the bounded pending suffix needed to complete a potential placeholder match, flushes non-matching text immediately, and flushes all remaining buffered text on `finish_reason` / stream EOF.
+Streaming responses can split a single `[REDACTED_...]` placeholder across arbitrary TCP chunks or JSON `delta` events (including escaped JSON strings inside tool-call arguments). `SSE` buffers only the bounded pending suffix needed to complete a potential placeholder match, flushes non-matching text immediately, scopes delta/part/item completion events to their protocol identifiers, caps per-stream pending state at 64 channels and 64 KiB, and flushes remaining buffered channels on response termination or stream EOF.
 
 ---
 
 ## 5. Configuration Propagation and Stack Lifecycle
 
-Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [runtime_config.py](../runtime_config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records its SHA-256 fingerprint in the stack state file so config drift is detected.
+Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [runtime_config.py](../runtime_config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records both its SHA-256 fingerprint and the normalized DLP policy SHA-256 fingerprint (`_AGENT_DLP_POLICY_FINGERPRINT`) in the stack state file (`processes.json`) so operational or policy drift is detected before agent launches and verified at scanner startup.
 
 ### Lifecycle state machine (`stack.py` & `stack_state.py`)
 

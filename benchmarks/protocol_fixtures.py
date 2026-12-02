@@ -6,7 +6,7 @@ from typing import Any
 
 from dlp.sse import extract_delta_slots
 
-REVISION = 1
+REVISION = 2
 USAGE = {"input_tokens": 17, "output_tokens": 5}
 LEAD = "Zażółć ☕ "
 TAIL = " — 東京"
@@ -36,10 +36,18 @@ def _responses(value: str) -> list[Frame]:
               item={"id": "fc_fixture", "type": "function_call", "call_id": "call_fixture", "name": "verify_fixture", "arguments": ""}),
         event("response.output_text.delta", item_id="msg_fixture", output_index=0, content_index=0, delta=text[0]),
         event("response.function_call_arguments.delta", item_id="fc_fixture", output_index=1, delta=args[0]),
-        event("response.output_text.delta", item_id="msg_fixture", output_index=0, content_index=0, delta=text[1]),
         event("response.function_call_arguments.delta", item_id="fc_fixture", output_index=1, delta=args[1]),
-        event("response.output_text.done", item_id="msg_fixture", output_index=0, content_index=0, text="".join(text)),
         event("response.function_call_arguments.done", item_id="fc_fixture", output_index=1, arguments="".join(args)),
+        event("response.output_item.done", output_index=1,
+              item={"id": "fc_fixture", "type": "function_call", "call_id": "call_fixture",
+                    "name": "verify_fixture", "arguments": "".join(args)}),
+        event("response.output_text.delta", item_id="msg_fixture", output_index=0, content_index=0, delta=text[1]),
+        event("response.output_text.done", item_id="msg_fixture", output_index=0, content_index=0, text="".join(text)),
+        event("response.content_part.done", item_id="msg_fixture", output_index=0, content_index=0,
+              part={"type": "output_text", "text": "".join(text)}),
+        event("response.output_item.done", output_index=0,
+              item={"id": "msg_fixture", "type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "".join(text)}]}),
         event("response.completed", response={"id": "resp_fixture", "status": "completed", "usage": USAGE}),
     ]
 

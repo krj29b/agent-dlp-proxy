@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from enum import StrEnum
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import sys
@@ -24,6 +25,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from dlp.engine import Scanner  # noqa: E402
+from dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy  # noqa: E402
 from dlp.sse import MAX_BODY, SSE, dump, restore_json  # noqa: E402
 from route_registry import DEFAULT_ROUTES, RouteRegistry, RouteSpec  # noqa: E402
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, child_runtime_config  # noqa: E402
@@ -300,8 +302,8 @@ def prepare_origin(request: http.Request, _port: int, content: bytes, _spec: Rou
 def prepare_forwarding(request: http.Request, port: int, content: bytes, spec: RouteSpec | None = None) -> None:
     prepare_origin(request, port, content, spec)
     if spec is not None:
-        if spec.forward_base_url:
-            request.headers["x-headroom-base-url"] = spec.forward_base_url
+        if override := spec.upstream_override:
+            request.headers["x-headroom-base-url"] = override
         if spec.forward_original_path:
             request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
         if spec.headroom_path:
@@ -330,8 +332,12 @@ class DLP:
         self.routes = self._injected_routes if self._injected_routes is not None else config.routes
         self.forward = prepare_origin if config.mode == Mode.DLP_ONLY else prepare_forwarding
         if config.mode.dlp_enabled:
+            policy = load_policy()
+            expected = os.environ.get(POLICY_FINGERPRINT_ENV)
+            if expected and policy.fingerprint() != expected:
+                raise PolicyError("Policy changed during stack startup; restart the stack.")
             self.stats = DLPStats(self.stats_file if self.stats_file is not None else config.stats_file)
-            scanner = Scanner()
+            scanner = Scanner(policy)
             scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."})
             self.stats.reset()
             self.scanner = scanner
