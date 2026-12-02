@@ -1044,11 +1044,20 @@ class TransportTests(unittest.TestCase):
 
     def test_response_arguments_and_scope(self):
         token = "[REDACTED_SECRET_22]"
+        unknown = "[REDACTED_OTHER_99]"
         original = 'string "with" \\'
-        response = {"arguments": json.dumps({"text": token}), "id": token}
+        response = {
+            "arguments": json.dumps({"text": token, "include": token, "name": token, "status": token}),
+            "id": token,
+            "unknown": unknown,
+        }
         restored = restore_json(response, {token: original})
-        self.assertEqual(json.loads(restored["arguments"]), {"text": original})
-        self.assertEqual(restored["id"], token)
+        self.assertEqual(
+            json.loads(restored["arguments"]),
+            {"text": original, "include": original, "name": original, "status": original},
+        )
+        self.assertEqual(restored["id"], original)
+        self.assertEqual(restored["unknown"], unknown)
         self.assertEqual(restore_json(response, {}), response)
 
     def test_exact_routes(self):
@@ -1079,6 +1088,96 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(result, payload)
         self.assertEqual(seen, [("description", "Run command on Windows"), ("", "command"), ("content", "Hello")])
         self.assertEqual(Scanner(Policy()).sanitize(payload), (payload, {}))
+
+    def test_walk_scopes_skips_to_scalar_protocol_leaves_and_scans_nested_payloads(self) -> None:
+        scanner = Scanner(Policy())
+        ant_canary = "sk-ant-" + "fixture" * 5
+        dsn_pass = "fixture-dsn-" + "99"
+        dsn = f"postgres://admin:{dsn_pass}@10.0.0.8:5432/db"
+        user_path = "/Users/Alice/secrets.txt"
+        reasoning_canary = "sk-test1234567890abcdefghij"
+        payload = {
+            "model": "gpt-5-codex",
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "systemInstruction": {"role": "system", "parts": [{"text": "Follow instructions"}]},
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+            },
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            "client_metadata": {"api_key": ant_canary, "status": dsn},
+            "tool_output": {"status": dsn, "include": [user_path], "id": ant_canary},
+            "messages": [
+                {"role": "assistant", "reasoning": f"Using key {reasoning_canary}"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_01",
+                            "name": "grep",
+                            "input": {
+                                "include": [user_path],
+                                "name": ant_canary,
+                                "id": dsn,
+                                "status": "ok",
+                            },
+                        }
+                    ],
+                },
+            ],
+            "contents": [
+                {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"name": "read_file", "args": {"include": user_path, "id": ant_canary}}},
+                        {"functionResponse": {"name": "read_file", "response": {"status": dsn}}},
+                    ],
+                }
+            ],
+        }
+        sanitized, mapping = scanner.sanitize(payload)
+        dumped = json.dumps(sanitized)
+        for canary in (ant_canary, dsn_pass, dsn, user_path, reasoning_canary):
+            self.assertNotIn(canary, dumped)
+        self.assertEqual(sanitized["reasoning"]["effort"], "high")
+        self.assertEqual(sanitized["tool_choice"]["function"]["name"], "lookup")
+        self.assertEqual(sanitized["messages"][1]["content"][0]["id"], "toolu_01")
+        self.assertEqual(sanitized["messages"][1]["content"][0]["name"], "grep")
+        self.assertEqual(sanitized["contents"][0]["parts"][0]["functionCall"]["name"], "read_file")
+        self.assertEqual(restore_json(sanitized, mapping), payload)
+
+    def test_restore_json_restores_tool_calls_and_snapshots_with_protocol_named_keys(self) -> None:
+        scanner = Scanner(Policy())
+        user_path = "/Users/Alice/app.py"
+        canary = "sk-test1234567890abcdefghij"
+        request_payload = {"messages": [{"role": "user", "content": f"Check {user_path} with {canary}"}]}
+        _, mapping = scanner.sanitize(request_payload)
+        by_orig = {orig: tok for tok, orig in mapping.items()}
+        tok_path = f"/Users/{by_orig['Alice']}/app.py"
+        tok_canary = by_orig[canary]
+        response_payload = {
+            "id": "resp_01",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "function_call",
+                    "id": "fc_01",
+                    "name": "grep",
+                    "arguments": json.dumps({
+                        "include": tok_path,
+                        "name": tok_canary,
+                        "id": tok_path,
+                        "status": tok_canary,
+                    }),
+                }
+            ],
+        }
+        restored = restore_json(response_payload, mapping)
+        args = json.loads(restored["output"][0]["arguments"])
+        self.assertEqual(args, {"include": user_path, "name": canary, "id": user_path, "status": canary})
+        self.assertEqual(restored["id"], "resp_01")
+        self.assertEqual(restored["status"], "completed")
 
     def test_dlp_stats_counts_categories_without_values(self):
         mapping = {
@@ -1830,6 +1929,9 @@ class CodeFirstScannerTests(unittest.TestCase):
             ":" * 80_000,
             "-----BEGIN RSA PRIVATE KEY-----\n" * 3_000,
             'password="' + ("a" * 100_000),
+            'password=\\"' + ("a" * 100_000),
+            'password="' + ("\\a" * 50_000),
+            "redis://:" + ("a" * 100_000),
             json.dumps([{"line": f"item_{i}", "val": i} for i in range(12_000)]),
         ]
         start = time.perf_counter()
@@ -1837,6 +1939,86 @@ class CodeFirstScannerTests(unittest.TestCase):
             self.scanner.sanitize({"tools": [{"type": "function", "description": blob}]})
         elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 1.5, f"Adversarial scan exceeded latency budget: {elapsed:.3f}s")
+
+    def test_quoted_and_punctuated_secret_assignments_round_trip(self) -> None:
+        pw_space = "correct horse " + "battery staple"
+        pw_punct = "xK9)mP2" + "!qR7"
+        pw_semi = "a;b_fixture_" + "12345"
+        pw_paren = "MyFixture" + "(2026)!"
+        mod_val = "Fixture-" + "89Ab)Cd;72(Ef"
+        cases = [
+            f'password = "{pw_space}"',
+            f'password = "{pw_punct}"',
+            f'password = "{pw_semi}"',
+            f"password = '{pw_paren}'",
+            f'password = "{pw_paren}"',
+            f'access_token = "{mod_val}"',
+        ]
+        values = [pw_space, pw_punct, pw_semi, pw_paren, mod_val]
+        for line in cases:
+            with self.subTest(line=line):
+                masked, mapping = self.scanner.sanitize({"text": line})
+                out = masked["text"]
+                self.assertTrue(mapping, f"Missed fixture in: {line}")
+                for item in values:
+                    self.assertNotIn(item, out)
+                self.assertIn("[REDACTED_SECRET_", out)
+                self.assertEqual(out.count('"'), line.count('"'))
+                self.assertEqual(out.count("'"), line.count("'"))
+                self.assertEqual(restore_json(masked, mapping), {"text": line})
+
+    def test_uri_passwords_escaped_json_and_api_key_headers(self) -> None:
+        redis_val = "my_redis_" + "fixture_pass"
+        pct_val = "%40utoFixture" + "Pass123"
+        uri_paren = "Pass(2026)" + "!"
+        esc_pw = "my_escaped_json_" + "fixture_123"
+        esc_space = "correct horse; " + "(2026)"
+        esc_tok = "Fixture" + "89AbCd72Ef34"
+        bearer_val = "BearerFixture" + "Value98765"
+        hex_val = "0123456789abcdef" * 2
+        positive_cases = [
+            (f"redis://:{redis_val}@db.internal:6379/0", redis_val),
+            (f"postgres://admin:{pct_val}@db.internal:5432/prod", pct_val),
+            (f"postgres://admin:{uri_paren}@db.internal:5432/prod", uri_paren),
+            (rf'{{\"password\": \"{esc_pw}\"}}', esc_pw),
+            (rf'{{\"password\": \"{esc_space}\"}}', esc_space),
+            (rf'{{\"access_token\": \"{esc_tok}\"}}', esc_tok),
+            (rf'{{\"Authorization\": \"Bearer {bearer_val}\"}}', bearer_val),
+            (f'curl -H "x-api-key: {hex_val}"', hex_val),
+            (f"curl -H 'api-key: {hex_val}'", hex_val),
+            (rf'curl -H \"x-api-key: {hex_val}\"', hex_val),
+        ]
+        for text, expected in positive_cases:
+            with self.subTest(text=text):
+                masked, mapping = self.scanner.sanitize({"text": text})
+                self.assertNotIn(expected, masked["text"])
+                self.assertEqual(list(mapping.values()), [expected])
+                self.assertEqual(masked["text"].count('"'), text.count('"'))
+                self.assertEqual(masked["text"].count("'"), text.count("'"))
+                self.assertEqual(restore_json(masked, mapping), {"text": text})
+
+        hdr_a = "direct-header-" + "fixture"
+        hdr_b = "direct-azure-" + "fixture"
+        header_payload = {"x-api-key": hdr_a, "api-key": hdr_b}
+        masked_hdr, map_hdr = self.scanner.sanitize(header_payload)
+        self.assertEqual(set(map_hdr.values()), {hdr_a, hdr_b})
+        self.assertEqual(restore_json(masked_hdr, map_hdr), header_payload)
+
+    def test_assignment_and_uri_false_positive_controls(self) -> None:
+        safe_samples = [
+            "password = get_secret()",
+            'password = "%DB_PASSWORD%"',
+            'password = f"hello {x}"',
+            'password = ""',
+            'password = "placeholder"',
+            "postgres://admin:%DB_PASS%@example.com:5432/prod",
+            'curl -H "x-api-key: $ANTHROPIC_API_KEY"',
+        ]
+        for sample in safe_samples:
+            with self.subTest(sample=sample):
+                masked, mapping = self.scanner.sanitize({"text": sample})
+                self.assertEqual(mapping, {}, f"Unexpected redaction for: {sample}")
+                self.assertEqual(masked["text"], sample)
 
     def test_cache_stores_no_raw_secrets_and_isolates_prefixes(self):
         payload = {"text": "Key: sk-test1234567890abcdefghij"}
