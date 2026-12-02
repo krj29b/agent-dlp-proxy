@@ -2,8 +2,11 @@
 
 import argparse
 import ast
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+import io
 import json
 import os
 from pathlib import Path
@@ -35,10 +38,17 @@ MIN_BRANCH_COVERAGE = int(TOOL_CONFIG.get("coverage", {}).get("report", {}).get(
 MIN_CORE_BRANCH_COVERAGE = int(GATE_CONFIG.get("core_branch_coverage", 85))
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
 FORBIDDEN_TRACKED_RE = re.compile(r"(?i)(?:^|/)(?:dlp-policy\.toml|ca-bundle\.pem|mitmproxy-ca\.pem|logs/|\.mitmproxy/|.*\.key$)")
-UNREF_INLINE_RE = re.compile(r"#\s*unref:\s*ignore\[([^\]]+)\]")
-NOQA_INLINE_RE = re.compile(r"#[ \t]*noqa:[ \t]*([A-Z0-9, \t]+)")
-TYPE_IGNORE_RE = re.compile(r"#[ \t]*type:[ \t]*ignore(?:\[([^\]]+)\])?")
+UNREF_INLINE_RE = re.compile(r"#[ \t]*unref[ \t]*:[ \t]*ignore(?![A-Za-z0-9_])(?:\[([^\]]+)\])?")
+NOQA_INLINE_RE = re.compile(
+    r"#[ \t]*(?:(?P<file>(?i:ruff|flake8))[ \t]*:[ \t]*)?(?i:noqa)(?![A-Za-z0-9_])"
+    r"(?:[ \t]*:[ \t]*(?P<codes>[A-Z]+[0-9]+(?:[ \t,]+[A-Z]+[0-9]+)*))?"
+)
+TYPE_IGNORE_RE = re.compile(r"#[ \t]*type[ \t]*:[ \t]*ignore(?![A-Za-z0-9_])(?:\[([^\]]+)\])?")
+PYRIGHT_IGNORE_RE = re.compile(r"#[ \t]*pyright[ \t]*:[ \t]*ignore(?![A-Za-z0-9_])(?:\[([^\]]+)\])?")
+PYRIGHT_DIRECTIVE_RE = re.compile(r"#[ \t]*pyright[ \t]*:[ \t]*([^#]+)")
+PYRIGHT_REPORT_DISABLE_RE = re.compile(r"^(report[A-Za-z0-9_]+)[ \t]*=[ \t]*(?:false|none)$", re.IGNORECASE)
 BACKTICK_RE = re.compile(r"`([^`]+)`")
+SCOPE_COUNT_RE = re.compile(r"\((\d+)x\)", re.IGNORECASE)
 
 
 def tool(name: str) -> str | None:
@@ -95,52 +105,120 @@ def _normalize_path(raw: str) -> str:
     return raw.replace("\\", "/").lstrip("./")
 
 
-def _extract_inline(text: str, norm: str) -> set[tuple[str, str, str]]:
-    found: set[tuple[str, str, str]] = set()
-    for tool_name, pattern in (("unref", UNREF_INLINE_RE), ("ruff", NOQA_INLINE_RE)):
-        for match in pattern.finditer(text):
-            for code in match.group(1).split(","):
-                if code.strip():
-                    found.add((tool_name, code.strip(), norm))
-    for match in TYPE_IGNORE_RE.finditer(text):
-        codes = match.group(1) or "type-ignore"
-        for code in codes.split(","):
-            if code.strip():
-                found.add(("pyright", code.strip(), norm))
+def _iter_comments(text: str) -> list[str]:
+    comments: list[str] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                comments.append(tok.string)
+        return comments
+    except (tokenize.TokenError, IndentationError):
+        return [line[idx:] for line in text.splitlines() if (idx := line.find("#")) != -1]
+
+
+def _extract_bracketed(
+    comment: str,
+    pattern: re.Pattern[str],
+    tool_name: str,
+    default_code: str,
+    norm: str,
+) -> Counter[tuple[str, str, str]]:
+    found: Counter[tuple[str, str, str]] = Counter()
+    for match in pattern.finditer(comment):
+        raw_codes = match.group(1) or default_code
+        codes = [code.strip() for code in raw_codes.split(",") if code.strip()] or [default_code]
+        for code in codes:
+            found[(tool_name, code, norm)] += 1
     return found
 
 
-def _collect_active_exceptions(files: list[str]) -> set[tuple[str, str, str]]:
-    active: set[tuple[str, str, str]] = set()
+def _noqa_codes(match: re.Match[str]) -> list[str]:
+    prefix = "ruff:noqa" if match.group("file") else None
+    raw_codes = match.group("codes")
+    if not raw_codes:
+        return [prefix or "noqa"]
+    codes = re.split(r"[ \t,]+", raw_codes.strip())
+    return [f"{prefix}:{code}" if prefix else code for code in codes if code]
+
+
+def _extract_noqa(comment: str, norm: str) -> Counter[tuple[str, str, str]]:
+    found: Counter[tuple[str, str, str]] = Counter()
+    for match in NOQA_INLINE_RE.finditer(comment):
+        for code in _noqa_codes(match):
+            found[("ruff", code, norm)] += 1
+    return found
+
+
+def _extract_pyright_directives(comment: str, norm: str) -> Counter[tuple[str, str, str]]:
+    found: Counter[tuple[str, str, str]] = Counter()
+    for match in PYRIGHT_DIRECTIVE_RE.finditer(comment):
+        body = match.group(1).strip()
+        if body.lower().startswith("ignore"):
+            continue
+        for raw_part in body.split(","):
+            part = raw_part.strip()
+            low = part.lower()
+            if low in ("off", "basic"):
+                found[("pyright", f"pyright:{low}", norm)] += 1
+            elif PYRIGHT_REPORT_DISABLE_RE.match(part):
+                found[("pyright", f"pyright:{part.replace(' ', '')}", norm)] += 1
+    return found
+
+
+def _extract_inline(text: str, norm: str) -> Counter[tuple[str, str, str]]:
+    found: Counter[tuple[str, str, str]] = Counter()
+    for comment in _iter_comments(text):
+        found.update(_extract_bracketed(comment, UNREF_INLINE_RE, "unref", "unref-ignore", norm))
+        found.update(_extract_noqa(comment, norm))
+        found.update(_extract_bracketed(comment, TYPE_IGNORE_RE, "pyright", "type-ignore", norm))
+        found.update(_extract_bracketed(comment, PYRIGHT_IGNORE_RE, "pyright", "pyright-ignore", norm))
+        found.update(_extract_pyright_directives(comment, norm))
+    return found
+
+
+def _collect_active_exceptions(
+    files: list[str],
+    *,
+    root: Path = ROOT,
+    per_file_ignores: Mapping[str, Sequence[str]] = RUFF_PER_FILE_IGNORES,
+) -> Counter[tuple[str, str, str]]:
+    active: Counter[tuple[str, str, str]] = Counter()
     for file in files:
-        text = (ROOT / file).read_text(encoding="utf-8", errors="replace")
+        text = (root / file).read_text(encoding="utf-8", errors="replace")
         active.update(_extract_inline(text, _normalize_path(file)))
-    for file, codes in RUFF_PER_FILE_IGNORES.items():
+    for file, codes in per_file_ignores.items():
         norm = _normalize_path(file)
-        active.update(("ruff", code, norm) for code in codes)
+        for code in codes:
+            active[("ruff", code, norm)] += 1
     return active
 
 
-def _parse_register_row(line: str) -> set[tuple[str, str, str]]:
+def _scope_count(scope_cell: str) -> int:
+    match = SCOPE_COUNT_RE.search(scope_cell)
+    return max(1, int(match.group(1))) if match else 1
+
+
+def _parse_register_row(line: str) -> Counter[tuple[str, str, str]]:
     cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
     if len(cells) < 4 or cells[0].lower() == "tool" or set(cells[0]) <= {"-", " "}:
-        return set()
+        return Counter()
     rules = BACKTICK_RE.findall(cells[1])
     scopes = BACKTICK_RE.findall(cells[2])
     if not rules or not scopes:
-        return set()
+        return Counter()
     tool_name = cells[0].lower()
     file_scope = _normalize_path(scopes[0])
-    return {
-        (tool_name, code.strip(), file_scope)
-        for group in rules
-        for code in group.split(",")
-        if code.strip()
-    }
+    count = _scope_count(cells[2])
+    found: Counter[tuple[str, str, str]] = Counter()
+    for group in rules:
+        for code in group.split(","):
+            if code.strip():
+                found[(tool_name, code.strip(), file_scope)] += count
+    return found
 
 
-def _parse_exception_register(agents_path: Path) -> set[tuple[str, str, str]]:
-    registered: set[tuple[str, str, str]] = set()
+def _parse_exception_register(agents_path: Path) -> Counter[tuple[str, str, str]]:
+    registered: Counter[tuple[str, str, str]] = Counter()
     in_section = False
     for line in agents_path.read_text(encoding="utf-8").splitlines():
         if line.startswith("## "):
@@ -150,22 +228,29 @@ def _parse_exception_register(agents_path: Path) -> set[tuple[str, str, str]]:
     return registered
 
 
-def check_exception_register(files: list[str]) -> bool:
+def check_exception_register(
+    files: list[str],
+    *,
+    root: Path = ROOT,
+    per_file_ignores: Mapping[str, Sequence[str]] = RUFF_PER_FILE_IGNORES,
+) -> bool:
     print("\n[AGENTS.md] Exception register sync", flush=True)
-    agents_path = ROOT / "AGENTS.md"
+    agents_path = root / "AGENTS.md"
     if not agents_path.is_file():
         print("AGENTS.md not found.", file=sys.stderr)
         return False
-    active = _collect_active_exceptions(files)
+    active = _collect_active_exceptions(files, root=root, per_file_ignores=per_file_ignores)
     registered = _parse_exception_register(agents_path)
-    missing = sorted(active - registered)
-    stale = sorted(registered - active)
-    for item in missing:
-        print(f"MISSING in AGENTS.md: {item[0]} {item[1]} in {item[2]}")
-    for item in stale:
-        print(f"STALE in AGENTS.md: {item[0]} {item[1]} in {item[2]}")
+    missing = active - registered
+    stale = registered - active
+    for item in sorted(missing):
+        suffix = f" ({missing[item]}x)" if missing[item] > 1 else ""
+        print(f"MISSING in AGENTS.md: {item[0]} {item[1]} in {item[2]}{suffix}")
+    for item in sorted(stale):
+        suffix = f" ({stale[item]}x)" if stale[item] > 1 else ""
+        print(f"STALE in AGENTS.md: {item[0]} {item[1]} in {item[2]}{suffix}")
     if not missing and not stale:
-        print(f"PASS: {len(active)} active exception(s) match AGENTS.md")
+        print(f"PASS: {sum(active.values())} active exception(s) match AGENTS.md")
         return True
     return False
 
@@ -446,17 +531,23 @@ def _venv_site_packages(env_name: str) -> list[Path]:
     return paths if all(path.is_dir() and path.is_relative_to(root) for path in paths) else []
 
 
-def _active_audit_ignores(environment: str) -> list[str] | None:
-    today = datetime.now(UTC).date()
+def _active_audit_ignores(environment: str, *, today: date | None = None) -> list[str] | None:
+    current_day = today if today is not None else datetime.now(UTC).date()
     ignores: list[str] = []
     for entry in GATE_CONFIG.get("audit_exceptions", ()):
         if entry.get("runtime") != environment:
             continue
         expires = date.fromisoformat(str(entry["expires"]))
         ids = [str(item) for item in entry.get("ids", ())]
-        if today > expires:
+        if current_day > expires:
             print(f"FAIL: expired pip-audit exception for {environment} ({', '.join(ids)}) expired {expires}", file=sys.stderr)
             return None
+        days_left = (expires - current_day).days
+        if days_left <= 14:
+            print(
+                f"WARN: pip-audit exception for {environment} ({', '.join(ids)}) expires on {expires} ({days_left} day(s) left)",
+                file=sys.stderr,
+            )
         ignores.extend(ids)
     return ignores
 

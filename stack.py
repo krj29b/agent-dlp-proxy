@@ -401,13 +401,28 @@ def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     start(config)
 
 
+def _named_processes(ports: dict[str, int], processes: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    named: dict[str, dict[str, Any]] = {}
+    unnamed: list[dict[str, Any]] = []
+    for item in processes:
+        name = item.get("name")
+        if isinstance(name, str):
+            named[name] = item
+        else:
+            unnamed.append(item)
+    remaining = [name for name in ports if name not in named]
+    for name, item in zip(remaining, unnamed, strict=False):
+        named[name] = item
+    return named
+
+
 def _components(
     config: RuntimeConfig, state: StackState, owners: dict[int, Process], *, probe: bool,
 ) -> list[ComponentStatus]:
     ports = {"mitmdump": config.proxy_port}
     if config.mode.uses_headroom:
         ports = {**config.headroom, **ports}
-    named = {item.get("name", name): item for name, item in zip(ports, state.processes, strict=False)}
+    named = _named_processes(ports, state.processes)
     return [
         {"name": name, "port": port, "state": _component_state(
             config, state, _component_owner(named.get(name), owners, port), port, probe,

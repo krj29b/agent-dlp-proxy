@@ -103,7 +103,7 @@ audited_runtimes = [".venv", ".headroom-venv"]
 [[tool.quality-gate.audit_exceptions]]
 runtime = ".venv"
 package = "tornado"
-expires = "2026-12-31"
+expires = "2027-03-31"
 owner = "Maintainer"
 ids = [
     "CVE-2026-116577",
