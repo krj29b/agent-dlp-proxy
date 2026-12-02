@@ -134,8 +134,8 @@ class IntegrationDLP(DLP):
             self._observe("sanitized", flow, raw=CANARY in data or OTHER_CANARY in data,
                           placeholders=PLACEHOLDER.findall(data), path=flow.request.path)
 
-    def response(self, flow: mitm_http.HTTPFlow) -> None:
-        super().response(flow)
+    async def response(self, flow: mitm_http.HTTPFlow) -> None:
+        await super().response(flow)
         if not self.probe:
             self._observe("response", flow)
 

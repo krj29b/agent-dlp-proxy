@@ -117,6 +117,8 @@ def dump(payload: Any) -> bytes:
 
 
 def restore(text: str, mapping: dict[str, str], *, json_escaped: bool = False) -> str:
+    if "[REDACTED_" not in text:
+        return text
     if not json_escaped:
         return TOKEN.sub(lambda match: mapping.get(match[0], match[0]), text)
 

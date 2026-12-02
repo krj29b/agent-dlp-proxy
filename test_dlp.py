@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
+import gzip
 from io import StringIO
 import json
 import os
@@ -44,7 +45,7 @@ from dlp.engine import walk
 from dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
 from dlp.prose import extract_prose_segments
-from dlp.types import PRIO_PII, PRIO_SECRET, Span, is_allowed, resolve_spans
+from dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, is_allowed, resolve_spans
 from dlp_headroom_addon import (
     DLP,
     DLPStats,
@@ -95,6 +96,29 @@ class AgentCliTests(unittest.TestCase):
         self.assertEqual(report["check"], "preflight")
         self.assertEqual(report["routes"], [])
         self.assertTrue(report["dlp_enabled"])
+
+    def test_doctor_protocol_probe_validates_policy_and_runtime_modules(self) -> None:
+        runtime_ok = diagnostics.Diagnostic("RUNTIME_MISSING", "pass", 0)
+        with (patch.object(diagnostics, "load_runtime_config", return_value=DEFAULT_CONFIG),
+              patch.object(diagnostics, "_runtime", return_value=runtime_ok),
+              patch.object(diagnostics, "load_policy", side_effect=PolicyError("bad policy")),
+              patch.object(diagnostics, "_protocol_probe") as probe,
+              redirect_stdout(output := StringIO())):
+            self.assertEqual(agent_dlp.main(["doctor", "--protocol-probe", "--json"]), 2)
+        probe.assert_not_called()
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual([item["id"] for item in report["diagnostics"]], ["RUNTIME_MISSING", "POLICY_INVALID"])
+        self.assertEqual(report["diagnostics"][1]["status"], "fail")
+
+        with (patch.object(Path, "is_file", return_value=True),
+              patch.object(diagnostics, "find_spec", side_effect=lambda name: None if name == "backports.zstd" else object())):
+            rt_missing = diagnostics._runtime(DEFAULT_CONFIG)
+            self.assertEqual((rt_missing.status, rt_missing.count), ("fail", 1))
+        with (patch.object(Path, "is_file", return_value=True),
+              patch.object(diagnostics, "find_spec", side_effect=ModuleNotFoundError("backports"))):
+            rt_exc = diagnostics._runtime(DEFAULT_CONFIG)
+            self.assertEqual(rt_exc.status, "fail")
 
     def test_help_and_version(self) -> None:
         output = StringIO()
@@ -234,6 +258,19 @@ class AgentCliTests(unittest.TestCase):
                             encoding="utf-8")
             with patch.object(agent_dlp.sys, "platform", "win32"), patch.object(agent_dlp, "which", return_value=str(shim)):
                 self.assertEqual(agent_dlp._agent_command("codex"), [str(node), str(target)])
+                shim.write_text(
+                    '@ECHO off\r\nSETLOCAL\r\n@node "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\nENDLOCAL\r\nEXIT /b %errorlevel%\r\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(agent_dlp._agent_command("codex"), [str(node), str(target)])
+                shim.write_text(
+                    '"%_prog%" %NODE_OPTIONS% "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\nEXIT /b %errorlevel%\r\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(agent_dlp._agent_command("codex"), [str(node), str(target)])
+                shim.write_text('"%_prog%" "%dp0%\\node_modules\\..\\outside.js" %*\n', encoding="utf-8")
+                with self.assertRaises(agent_dlp.AgentUnavailable):
+                    agent_dlp._agent_command("codex")
                 shim.write_text("@echo arbitrary batch command", encoding="utf-8")
                 with self.assertRaises(agent_dlp.AgentUnavailable):
                     agent_dlp._agent_command("codex")
@@ -492,7 +529,7 @@ class RouteRegistryTests(unittest.TestCase):
                 content=json.dumps({"choices": [{"message": {"content": placeholder}}]}).encode(),
                 headers={"content-type": "application/json"},
             )
-            addon.response(cast(HTTPFlow, flow))
+            asyncio.run(addon.response(cast(HTTPFlow, flow)))
             self.assertEqual(json.loads(flow.response.content)["choices"][0]["message"]["content"], secret)
 
             dlp_only_cfg = replace(combined_cfg, mode=Mode.DLP_ONLY)
@@ -755,8 +792,13 @@ class LifecycleTests(unittest.TestCase):
 
     def test_restart_warns_before_disrupting_sessions_and_preserves_config(self) -> None:
         write_state(self.path, self._state(Phase.READY))
-        with (patch.object(stack, "_owned_processes", return_value={42: Mock()}),
-              patch.object(stack, "listening", return_value=False), patch.object(stack, "start") as start,
+        owner = Mock(
+            children=Mock(return_value=[]),
+            net_connections=Mock(return_value=[SimpleNamespace(laddr=(runtime_config.LOOPBACK, self.config.proxy_port), status=psutil.CONN_LISTEN)]),
+        )
+        with (patch.object(stack, "_owned_processes", return_value={42: owner}),
+              patch.object(stack, "listening", side_effect=lambda port: port == self.config.proxy_port),
+              patch.object(stack, "start") as start,
               redirect_stderr(output := StringIO()), patch.object(stack, "_terminate") as terminate):
             def check_warning(owners: object, config: object) -> None:
                 self.assertIn("may interrupt active agent sessions", output.getvalue())
@@ -764,6 +806,7 @@ class LifecycleTests(unittest.TestCase):
 
             terminate.side_effect = check_warning
             stack.restart(self.config)
+        owner.children.assert_called_once()
         start.assert_called_once_with(self.config)
         self.assertFalse(self.path.exists())
 
@@ -846,6 +889,30 @@ class LifecycleTests(unittest.TestCase):
                 snapshot = stack.format_stats_snapshot(config=cfg)
             self.assertIn("Headroom", snapshot)
             self.assertIn("DLP", snapshot)
+
+            seen_ports: list[int] = []
+
+            def fake_live(port: int) -> dict[str, Any]:
+                seen_ports.append(port)
+                return {
+                    "source": "live", "requests": port % 10, "compressed": 0,
+                    "tokens_before": 0, "tokens_saved": 0, "compression_pct": 0.0, "saved_usd": 0.0,
+                }
+
+            with patch.object(stack, "headroom_live_stats", side_effect=fake_live):
+                ordered = stack.format_stats_snapshot(config=cfg)
+            self.assertEqual(set(seen_ports), set(cfg.headroom.values()))
+            self.assertLess(ordered.index("anthropic"), ordered.index("openai"))
+            self.assertLess(ordered.index("openai"), ordered.index("google"))
+
+            for bad_body in ("", "{corrupt", '["not-a-dict"]'):
+                cfg.stats_file.write_text(bad_body, encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "unreadable or corrupt"):
+                    format_dlp_stats(cfg.stats_file)
+            with (patch.object(stack, "headroom_live_stats", return_value=None),
+                  redirect_stderr(err_out := StringIO())):
+                self.assertEqual(agent_dlp.main(["--state-dir", str(root), "stats"]), 1)
+            self.assertIn("unreadable or corrupt", err_out.getvalue())
 
             with patch.object(stack, "stats") as stats_mock:
                 stack._legacy_action(argparse.Namespace(action="stats", watch=None, recent=0, agent_env=None), cfg)
@@ -991,7 +1058,8 @@ class FakeMessage:
         self.headers = dict(headers or {})
         self.stream: Any = None
 
-    def get_content(self):
+    @property
+    def raw_content(self) -> bytes | None:
         return self.content
 
 
@@ -1006,10 +1074,6 @@ class FakeRequest(FakeMessage):
         self.path = path
         self.host_header = f"{host}:{port}"
         self.trailers: dict[str, str] | None = None
-
-    @property
-    def raw_content(self) -> bytes | None:
-        return self.content
 
 
 class FakeFlow:
@@ -1246,11 +1310,12 @@ class TransportTests(unittest.TestCase):
         pending_child = cast(Popen[bytes], Mock(poll=Mock(return_value=None)))
         children = [("openai", 8782, ready_child), ("mitmdump", 8080, pending_child)]
         with (
-            patch.object(stack, "_service_ready", side_effect=lambda pid, port, config, timeout: port == 8782),
+            patch.object(stack, "_service_ready", side_effect=lambda pid, port, config, timeout: port == 8782) as ready_mock,
             patch.object(stack.time, "sleep"),
             self.assertRaisesRegex(RuntimeError, "openai exited"),
         ):
             stack.wait_until_ready(children)
+        self.assertEqual(ready_mock.call_count, 2)
 
     def test_recent_redactions_feed_caps_events_tokens_and_hides_values(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1674,7 +1739,7 @@ class DlpHookTests(unittest.TestCase):
                 content=json.dumps({"output": placeholder}).encode(),
                 headers={"content-type": "application/json"},
             )
-            addon.response(cast(HTTPFlow, flow))
+            asyncio.run(addon.response(cast(HTTPFlow, flow)))
             self.assertEqual(json.loads(flow.response.content), {"output": secret})
             self.assertNotIn("f-openai", addon.mappings)
             recent = addon.stats.data["recent"]
@@ -1734,7 +1799,7 @@ class DlpHookTests(unittest.TestCase):
                 flow_id="buf-sse",
                 response=FakeMessage(content=sse_body, headers={"content-type": "text/event-stream"}),
             )
-            dlp_addon.response(cast(HTTPFlow, buf_flow))
+            asyncio.run(dlp_addon.response(cast(HTTPFlow, buf_flow)))
             self.assertIn(secret.encode(), buf_flow.response.content)
 
             dlp_addon.mappings["missing-sse"] = {tok: secret}
@@ -1743,8 +1808,72 @@ class DlpHookTests(unittest.TestCase):
                 response=FakeMessage(content=None, headers={"content-type": "text/event-stream"}),
             )
             with self.assertLogs("ai-dlp", level="WARNING"):
-                dlp_addon.response(cast(HTTPFlow, missing_flow))
+                asyncio.run(dlp_addon.response(cast(HTTPFlow, missing_flow)))
             self.assertNotIn("missing-sse", dlp_addon.mappings)
+
+            # Gzip response restoration, >32 KiB async offload, content-encoding normalization, and response bomb guard.
+            gzip_payload = gzip.compress(json.dumps({"output": tok, "pad": "x" * (40 * 1024)}).encode())
+            dlp_addon.mappings["gzip-ok"] = {tok: secret}
+            gzip_flow = FakeFlow(
+                flow_id="gzip-ok",
+                response=FakeMessage(
+                    content=gzip_payload,
+                    headers={"content-type": "application/json", "content-encoding": " gzip "},
+                ),
+            )
+            asyncio.run(dlp_addon.response(cast(HTTPFlow, gzip_flow)))
+            self.assertNotIn("content-encoding", gzip_flow.response.headers)
+            self.assertEqual(json.loads(gzip_flow.response.content)["output"], secret)
+
+            bomb_payload = gzip.compress(b"a" * (MAX_BODY + 64))
+            dlp_addon.mappings["gzip-bomb"] = {tok: secret}
+            bomb_flow = FakeFlow(
+                flow_id="gzip-bomb",
+                response=FakeMessage(
+                    content=bomb_payload,
+                    headers={"content-type": "application/json", "content-encoding": "gzip"},
+                ),
+            )
+            with self.assertLogs("ai-dlp", level="WARNING"):
+                asyncio.run(dlp_addon.response(cast(HTTPFlow, bomb_flow)))
+            self.assertEqual(bomb_flow.response.content, bomb_payload)
+            self.assertNotIn("gzip-bomb", dlp_addon.mappings)
+
+            dlp_addon.mappings["plain-resp"] = {tok: secret}
+            plain_flow = FakeFlow(
+                flow_id="plain-resp",
+                response=FakeMessage(content=b"error text", headers={"content-type": "text/plain"}),
+            )
+            asyncio.run(dlp_addon.response(cast(HTTPFlow, plain_flow)))
+            self.assertNotIn("plain-resp", dlp_addon.mappings)
+
+            for enc in (" identity ", ""):
+                dlp_addon.mappings["sse-enc"] = {tok: secret}
+                enc_flow = FakeFlow(
+                    flow_id="sse-enc",
+                    response=FakeMessage(headers={"content-type": "text/event-stream", "content-encoding": enc}),
+                )
+                dlp_addon.responseheaders(cast(HTTPFlow, enc_flow))
+                self.assertIsInstance(enc_flow.response.stream, SSE)
+
+    def test_dlp_stats_retries_windows_permission_error_and_resets_warning_on_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            stats = DLPStats(Path(folder) / "stats.json")
+            real_replace = Path.replace
+            attempts = 0
+
+            def flaky_replace(self_path: Path, target: Path) -> Path:
+                nonlocal attempts
+                attempts += 1
+                if attempts < 3:
+                    raise PermissionError("locked")
+                return real_replace(self_path, target)
+
+            with patch.object(Path, "replace", autospec=True, side_effect=flaky_replace), patch("dlp_headroom_addon.time.sleep"):
+                stats.record_outcome("blocked")
+            self.assertEqual(attempts, 3)
+            self.assertEqual(json.loads(stats.path.read_text(encoding="utf-8"))["blocked"], 1)
+            self.assertFalse(stats._warned)
 
 
 class CodeFirstScannerTests(unittest.TestCase):
@@ -1907,21 +2036,51 @@ class CodeFirstScannerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             policy_path = Path(folder) / "dlp-policy.toml"
             policy_path.write_text(toml_text, encoding="utf-8")
-            scanner = Scanner(load_policy(policy_path))
+            policy = load_policy(policy_path)
+            scanner = Scanner(policy)
         content = (
             r"Host db.corp.internal, org SecretBank, project Project Apollo, "
-            r"allowed Acme and React Next.js, IP 192.168.1.55, path C:\Users\alice\repo"
+            r"denied Acme and React Next.js, IP 192.168.1.55, path C:\Users\alice\repo"
         )
         masked, mapping = scanner.sanitize({"text": content})
         out = masked["text"]
         self.assertNotIn("db.corp.internal", out)
         self.assertNotIn("SecretBank", out)
         self.assertNotIn("Project Apollo", out)
-        self.assertIn("Acme", out)
+        self.assertNotIn("Acme", out)
         self.assertIn("React Next.js", out)
         self.assertIn("192.168.1.55", out)
         self.assertIn("alice", out)
         self.assertEqual(restore_json(masked, mapping), {"text": content})
+
+        # Default allow_terms must not suppress explicit deny_terms, while still suppressing Layer 4 prose NER.
+        azure_scanner = Scanner(Policy(deny_terms=(("PROJECT", "Azure OpenAI"),)))
+        masked_azure, map_azure = azure_scanner.sanitize({"text": "Deploy on Azure OpenAI today."})
+        self.assertNotIn("Azure OpenAI", masked_azure["text"])
+        self.assertEqual(list(map_azure.values()), ["Azure OpenAI"])
+        self.assertEqual(
+            resolve_spans("Azure OpenAI", [Span(0, 12, "ORGANIZATION", PRIO_PROSE, 0.9)], Policy().allow_terms),
+            [],
+        )
+
+    def test_nip_and_pesel_require_non_alnum_boundaries_and_context(self) -> None:
+        clean_samples = [
+            "0123456789abcdef0123456789abcdef",
+            "commit_44051401359_rev",
+            "id_5260250995_hex",
+            "order number 5260250995",
+        ]
+        for sample in clean_samples:
+            with self.subTest(sample=sample):
+                masked, mapping = self.scanner.sanitize({"text": sample})
+                self.assertEqual(mapping, {}, f"Unexpected redaction for: {sample}")
+                self.assertEqual(masked["text"], sample)
+
+        contextual = "Faktura NIP: 5260250995"
+        masked_ctx, map_ctx = self.scanner.sanitize({"text": contextual})
+        self.assertNotIn("5260250995", masked_ctx["text"])
+        self.assertEqual(list(map_ctx.values()), ["5260250995"])
+        self.assertEqual(restore_json(masked_ctx, map_ctx), {"text": contextual})
 
     def test_redos_and_large_payload_latency_budget(self) -> None:
         adversarial = [
@@ -2699,14 +2858,19 @@ class RegressionGateTests(unittest.TestCase):
         allow = frozenset({"allow"})
         for offset in range(24):
             starts = [(i * 37 + offset * 13) % len(text) for i in range(96)]
-            spans = [Span(start, start + (i + offset) % 12, f"K{i}", PRIO_SECRET if i % 3 else PRIO_PII, i % 4)
+            prios = (PRIO_PROSE, PRIO_PII, PRIO_POLICY, PRIO_SECRET)
+            spans = [Span(start, start + (i + offset) % 12, f"K{i}", prios[i % 4], i % 4)
                      for i, start in enumerate(starts)]
-            spans.extend((Span(0, 5, "ALLOW", PRIO_PII), Span(0, 5, "SECRET", PRIO_SECRET)))
+            spans.extend((
+                Span(0, 5, "ALLOW_PROSE", PRIO_PROSE),
+                Span(0, 5, "ALLOW_POLICY", PRIO_POLICY),
+                Span(0, 5, "SECRET", PRIO_SECRET),
+            ))
             self.assertEqual(resolve_spans(text, spans, allow), self._reference(text, spans, allow))
 
     def _reference(self, text: str, spans: list[Span], allow: frozenset[str]) -> list[Span]:
         candidates = [span for span in spans if span.end > span.start
-                      and (span.priority >= PRIO_SECRET or not is_allowed(text[span.start:span.end], allow))]
+                      and (span.priority > PRIO_PROSE or not is_allowed(text[span.start:span.end], allow))]
         accepted: list[Span] = []
         for span in sorted(candidates, key=lambda s: (-s.priority, -s.score, -(s.end - s.start), s.start)):
             if not any(span.start < other.end and other.start < span.end for other in accepted):

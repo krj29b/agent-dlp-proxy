@@ -12,22 +12,24 @@ PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 PEM_END = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 MAX_PEM_LEN = 16384
 
-STRUCTURED_SECRETS = (
-    re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}"),
-    re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_-])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,}"),
-    re.compile(r"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_])"),
-    re.compile(r"(?<![A-Za-z0-9_.-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_.-])"),
-    re.compile(r"(?<![A-Za-z0-9_-])AGE-SECRET-KEY-1[0-9A-Z]{58}(?![A-Za-z0-9_-])"),
-    re.compile(r"(?<![A-Za-z0-9_.-])hvs\.[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_.-])"),
+STRUCTURED_SECRETS_PATTERN = re.compile(
+    "|".join((
+        r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}",
+        r"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}",
+        r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+        r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])",
+        r"(?<![A-Za-z0-9_-])xox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])",
+        r"(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_-])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,}",
+        r"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_])",
+        r"(?<![A-Za-z0-9_.-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_.-])",
+        r"(?<![A-Za-z0-9_-])AGE-SECRET-KEY-1[0-9A-Z]{58}(?![A-Za-z0-9_-])",
+        r"(?<![A-Za-z0-9_.-])hvs\.[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_.-])",
+    ))
 )
 JWT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?![A-Za-z0-9_-])"
@@ -144,11 +146,10 @@ def _scan_pem_keys(text: str) -> list[Span]:
 
 
 def _scan_structured(text: str) -> list[Span]:
-    spans: list[Span] = []
-    for pattern in STRUCTURED_SECRETS:
-        for match in pattern.finditer(text):
-            spans.append(Span(match.start(), match.end(), "SECRET", PRIO_SECRET, 1.0))
-    return spans
+    return [
+        Span(match.start(), match.end(), "SECRET", PRIO_SECRET, 1.0)
+        for match in STRUCTURED_SECRETS_PATTERN.finditer(text)
+    ]
 
 
 def _scan_jwts(text: str) -> list[Span]:
@@ -162,10 +163,14 @@ def _scan_jwts(text: str) -> list[Span]:
 
 
 def _scan_auth_and_uri(text: str) -> list[Span]:
-    spans = [
-        Span(match.start(1), match.end(1), "SECRET", PRIO_SECRET, 1.0)
-        for match in AUTH_HEADER.finditer(text)
-    ]
+    spans = (
+        [
+            Span(match.start(1), match.end(1), "SECRET", PRIO_SECRET, 1.0)
+            for match in AUTH_HEADER.finditer(text)
+        ]
+        if "authorization" in text.lower()
+        else []
+    )
     if "://" in text:
         for match in URI_PASSWORD.finditer(text):
             if not _is_non_secret_value(match.group(1), match.group(1), quoted=True):

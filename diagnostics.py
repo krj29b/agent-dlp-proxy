@@ -50,13 +50,20 @@ def _stage(id: str, reached: bool, passed: bool, count: int, remedy: str) -> Dia
     return _check(id, passed, count, remedy) if reached else Diagnostic(id, "not_run", 0)
 
 
+def _has_module(name: str) -> bool:
+    try:
+        return find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def _runtime(config: RuntimeConfig) -> Diagnostic:
-    executables = [stack.executable(".venv", "mitmdump")]
+    executables = [stack.executable(".venv", name) for name in ("mitmdump", "python")]
     if config.mode.uses_headroom:
         executables.extend(stack.executable(".headroom-venv", name) for name in ("headroom", "python"))
     try:
         missing = sum(not Path(executable).is_file() for executable in executables)
-        missing += sum(find_spec(name) is None for name in ("mitmproxy", "certifi", "psutil"))
+        missing += sum(not _has_module(name) for name in ("mitmproxy", "certifi", "psutil", "backports.zstd"))
     except (ImportError, OSError, ValueError):
         return _check("RUNTIME_MISSING", False, 0, "Check the selected mode's runtime installation.")
     return _check("RUNTIME_MISSING", missing == 0, missing, "Run the installer for the selected mode.")
@@ -220,17 +227,15 @@ def doctor(
         _emit(None, protocol_probe, json_output, 2, [check], [])
         return 2
     runtime = _runtime(config)
-    checks = [runtime]
+    policy = _policy(config)
+    checks = [runtime, policy]
     routes: list[RouteResult] = []
     status = 0 if runtime.status == "pass" else 3
+    if policy.status == "fail":
+        status = 2
     if protocol_probe and status == 0:
         fixture, routes = _protocol_probe(config.mode)
         checks.append(fixture)
         status = int(fixture.status == "fail" or any(stage.status == "fail" for result in routes for stage in result.stages))
-    elif not protocol_probe:
-        policy = _policy(config)
-        checks.append(policy)
-        if policy.status == "fail":
-            status = 2
     _emit(config.mode, protocol_probe, json_output, status, checks, routes)
     return status

@@ -162,7 +162,11 @@ class Scanner:
             self.sanitize_cache.popitem(last=False)
 
     def _detect(self, text: str) -> list[Span]:
-        spans = [Span(m.start(), m.end(), "LITERAL", PRIO_LITERAL, 1.0) for m in TOKEN.finditer(text)]
+        spans = (
+            [Span(m.start(), m.end(), "LITERAL", PRIO_LITERAL, 1.0) for m in TOKEN.finditer(text)]
+            if "[REDACTED_" in text
+            else []
+        )
         spans.extend(scan_secrets(text))
         spans.extend(scan_pii(text, self.policy))
         spans.extend(scan_policy(text, self._deny_patterns, self._domain_pattern))

@@ -45,7 +45,7 @@ def resolve_spans(text: str, spans: list[Span], allow_terms: frozenset[str]) -> 
     for span in spans:
         if span.end <= span.start:
             continue
-        if span.priority < PRIO_SECRET and is_allowed(text[span.start:span.end], allow_terms):
+        if span.priority <= PRIO_PROSE and is_allowed(text[span.start:span.end], allow_terms):
             continue
         candidates.append(span)
     candidates.sort(key=lambda s: (-s.priority, -s.score, -(s.end - s.start), s.start))

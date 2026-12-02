@@ -8,7 +8,8 @@ mask_local_usernames = true
 # Loopback (127.0.0.0/8, ::1), unspecified (0.0.0.0, ::), and RFC 5737/3849 doc IPs are always allowed.
 mask_private_ips = true
 
-# Terms never masked by policy or optional prose NER (case-insensitive, supports multi-word spans).
+# Terms never masked by optional Layer 4 prose NER (case-insensitive, supports multi-word spans).
+# Explicit deny_terms, internal_domains, structured PII, and Layer 1 secrets take precedence over allow_terms.
 allow_terms = [
   "React", "Next.js", "Vue", "Angular", "Docker", "Kubernetes",
   "Postgres", "PostgreSQL", "MySQL", "MongoDB", "Redis",
