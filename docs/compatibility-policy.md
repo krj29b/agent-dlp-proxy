@@ -1,6 +1,6 @@
 # Compatibility, support, and deprecation policy
 
-This policy applies to `agent-dlp-proxy` 0.2.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
+This policy applies to `agent-dlp-proxy` 0.3.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
 ## Support levels
 
@@ -101,6 +101,7 @@ This lifecycle applies to documented CLI commands and flags, exit codes, `agent-
 | Item | Status | Replacement | Deprecated in | Removable from |
 | --- | --- | --- | --- | --- |
 | `safe-ai.sh` (sourced shell functions), `start-stack.sh` | Removed in PR #16, before this policy took effect | `agent-dlp run`, `agent-dlp start` | — | — |
+| `claude.sh`, `codex.sh`, `run-agent.sh`, `run-agent.ps1`, `safe-ai.ps1` | Removed in v0.3.0 (PR #31) | `agent-dlp run <agent>` or installed wrappers | — | — |
 | `safe-codex`, `safe-claude`, `safe-ai-stats`, `safe-ai-stop` | Legacy, supported. Not deprecated. | `agent-dlp run`, `agent-dlp stats`, `agent-dlp stop` | — | — |
 
 ## Optional and excluded profiles
