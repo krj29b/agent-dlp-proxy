@@ -41,8 +41,10 @@ IBAN_LENGTHS = {
 }
 
 CC_PATTERN = re.compile(r"(?<![A-Za-z0-9-])((?:\d[ -]?){12,18}\d)(?![A-Za-z0-9-])")
-PESEL_PATTERN = re.compile(r"(?<!\d)(\d{11})(?!\d)")
-NIP_PATTERN = re.compile(r"(?<!\d)(\d{10}|\d{3}-\d{2}-\d{2}-\d{3}|\d{3}-\d{3}-\d{2}-\d{2})(?!\d)")
+PESEL_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(\d{11})(?![A-Za-z0-9_])")
+NIP_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(\d{10}|\d{3}-\d{2}-\d{2}-\d{3}|\d{3}-\d{3}-\d{2}-\d{2})(?![A-Za-z0-9_])"
+)
 NIP_CONTEXT = re.compile(r"(?i)\b(?:nip|vat|tax|podat|regon|faktura|invoice)\b")
 INTL_PHONE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9+])(\+[1-9]\d{0,2}[ \t.-]?(?:\(\d{1,4}\)[ \t.-]?)?\d{2,4}(?:[ \t.-]?\d{2,4}){1,3})(?![A-Za-z0-9])"
@@ -220,13 +222,12 @@ def _scan_nips(text: str) -> list[Span]:
     spans: list[Span] = []
     for match in NIP_PATTERN.finditer(text):
         raw = match.group(1)
-        digits = raw.replace("-", "")
-        if not _valid_nip(digits):
+        if not _valid_nip(raw.replace("-", "")):
             continue
-        is_unix_ts = "-" not in raw and 1_000_000_000 <= int(digits) <= 2_147_483_647
-        window = text[max(0, match.start() - 32):match.end() + 16]
-        if is_unix_ts and not NIP_CONTEXT.search(window):
-            continue
+        if "-" not in raw:
+            window = text[max(0, match.start() - 32):match.end() + 16]
+            if not NIP_CONTEXT.search(window):
+                continue
         spans.append(Span(match.start(1), match.end(1), "NIP", PRIO_PII, 1.0))
     return spans
 
@@ -271,8 +272,9 @@ def scan_pii(text: str, policy: Policy) -> list[Span]:
         *_scan_nips(text),
         *_scan_phones(text),
     ]
-    for match in POLISH_ORG_PATTERN.finditer(text):
-        spans.append(Span(match.start(), match.end(), "ORGANIZATION", PRIO_PII, 1.0))
+    if "sp." in text.lower():
+        for match in POLISH_ORG_PATTERN.finditer(text):
+            spans.append(Span(match.start(), match.end(), "ORGANIZATION", PRIO_PII, 1.0))
     if policy.mask_local_usernames:
         spans.extend(_scan_path_usernames(text))
     return spans

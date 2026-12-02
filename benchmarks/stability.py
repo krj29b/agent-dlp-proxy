@@ -232,7 +232,7 @@ def _exercise_addon_faults_in_dir(root: Path, seed: int) -> dict[str, Any]:
     placeholder = next(iter(flow_map), "")
     expected_val = flow_map.get(placeholder, "")
     ok_flow.response = Response.make(200, dump({"text": placeholder}), Headers(content_type="application/json"))
-    addon.response(ok_flow)
+    asyncio.run(addon.response(ok_flow))
     normal_clean = (
         bool(expected_val)
         and ok_flow.id not in addon.mappings

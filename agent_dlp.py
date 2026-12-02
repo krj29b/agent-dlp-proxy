@@ -19,7 +19,11 @@ from runtime_config import ENV_KEYS, LOOPBACK, ConfigError, RuntimeConfig, load_
 import stack
 
 
-NPM_TARGET = re.compile(r'"%_prog%"\s+"%dp0%\\(node_modules\\[^"\r\n]+)"\s+%\*\s*\Z', re.IGNORECASE)
+NPM_TARGET = re.compile(
+    r'(?:^|&)[ \t]*@?"?(?:%_prog%|node(?:\.exe)?)"?[ \t]+(?:%NODE_OPTIONS%[ \t]+)?'
+    r'"(?:%dp0%|%~dp0)\\(node_modules\\[^"\r\n]+)"[ \t]+%\*[ \t]*$',
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 class UsageError(ValueError):

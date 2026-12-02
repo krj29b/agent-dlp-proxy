@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import replace
 import errno
@@ -133,22 +134,32 @@ def _owned_processes(state: StackState) -> dict[int, Process]:
     return {item["pid"]: process for item in state.processes if (process := _owned_process(item)) is not None}
 
 
-def _has_listener(owner: Process, port: int) -> bool:
+def _listening_ports(owner: Process) -> set[int]:
     import psutil
 
     try:
         processes = [owner, *owner.children(recursive=True)]
     except (psutil.AccessDenied, psutil.NoSuchProcess):
-        return False
+        return set()
+    ports: set[int] = set()
     for process in processes:
         try:
             connections = process.net_connections(kind="tcp")
         except (psutil.AccessDenied, psutil.NoSuchProcess):
             continue
-        if any(connection.laddr == (LOOPBACK, port) and connection.status == psutil.CONN_LISTEN
-               for connection in connections):
-            return True
-    return False
+        for connection in connections:
+            if (
+                connection.status == psutil.CONN_LISTEN
+                and isinstance(connection.laddr, tuple)
+                and len(connection.laddr) >= 2
+                and connection.laddr[0] == LOOPBACK
+            ):
+                ports.add(connection.laddr[1])
+    return ports
+
+
+def _has_listener(owner: Process, port: int) -> bool:
+    return port in _listening_ports(owner)
 
 
 def _terminate(owners: Sequence[Process], config: RuntimeConfig) -> None:
@@ -250,21 +261,31 @@ def _record_service(
 
 
 def _pending_services(
-    children: Sequence[tuple[str, int, subprocess.Popen[bytes]]], config: RuntimeConfig, deadline: float,
+    children: Sequence[tuple[str, int, subprocess.Popen[bytes]]],
+    config: RuntimeConfig,
+    deadline: float,
+    ready_names: set[str] | None = None,
 ) -> list[str]:
     pending = []
+    done = set() if ready_names is None else ready_names
     for name, port, process in children:
         if process.poll() is not None:
             raise RuntimeError(f"{name} exited. See {config.state_dir / (name + '.log')}")
+        if name in done:
+            continue
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not _service_ready(process.pid, port, config, min(1.0, remaining)):
             pending.append(name)
+        else:
+            done.add(name)
     return pending
 
 
 def _service_ready(pid: int, port: int, config: RuntimeConfig, timeout: float) -> bool:
     import psutil
 
+    if not listening(port, min(0.25, timeout)):
+        return False
     try:
         return _has_listener(psutil.Process(pid), port) and ready(port, config, timeout=timeout)
     except psutil.NoSuchProcess:
@@ -275,9 +296,10 @@ def wait_until_ready(
     children: Sequence[tuple[str, int, subprocess.Popen[bytes]]], config: RuntimeConfig = DEFAULT_CONFIG,
 ) -> None:
     pending = [name for name, _, _ in children]
+    ready_names: set[str] = set()
     deadline = time.monotonic() + config.startup_timeout_seconds
     while pending and time.monotonic() < deadline:
-        pending = _pending_services(children, config, deadline)
+        pending = _pending_services(children, config, deadline, ready_names)
         if pending:
             time.sleep(max(0.0, min(0.5, deadline - time.monotonic())))
     if pending:
@@ -367,8 +389,13 @@ def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     if config.mode.dlp_enabled:
         load_policy()
     owners = _owned_processes(read_state(STATE))
+    owner_ports: set[int] | None = None
     for port in config.ports:
-        if listening(port) and not any(_has_listener(owner, port) for owner in owners.values()):
+        if not listening(port):
+            continue
+        if owner_ports is None:
+            owner_ports = {owned for owner in owners.values() for owned in _listening_ports(owner)}
+        if port not in owner_ports:
             raise RuntimeError(f"Stack port {port} is already in use. Select another port or free the listener.")
     stop(config, warn=True)
     start(config)
@@ -636,7 +663,12 @@ def format_recent_redactions(events: list[dict[str, Any]], *, limit: int = 8) ->
 def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: int = 8) -> list[str]:
     if not path.is_file():
         return ["DLP", "No stats file (logs/dlp-stats.json)"]
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        raise RuntimeError(f"DLP statistics file is unreadable or corrupt ({path.name}).") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"DLP statistics file is unreadable or corrupt ({path.name}).")
     headers = ("Reqs", "Masked", "415", "422", "Secrets", "Redactions")
     row = (
         str(data.get("requests", 0)),
@@ -658,13 +690,16 @@ def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: in
     return ["DLP", *table, f"Categories: {categories}", *reason_lines, *recent]
 
 
+def _probe_headroom_entry(name: str, port: int, config: RuntimeConfig) -> tuple[str, int, dict[str, Any] | None]:
+    return (name, port, headroom_live_stats(port) or headroom_log_stats(name, config))
+
+
 def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
     lines = [config.mode.summary]
     if config.mode.uses_headroom:
-        entries = [
-            (name, port, headroom_live_stats(port) or headroom_log_stats(name, config))
-            for name, port in config.headroom.items()
-        ]
+        items = list(config.headroom.items())
+        with ThreadPoolExecutor(max_workers=len(items)) as pool:
+            entries = list(pool.map(lambda item: _probe_headroom_entry(item[0], item[1], config), items))
         lines.extend(["", *format_headroom_stats(entries)])
     if config.mode.dlp_enabled:
         lines.extend(["", *format_dlp_stats(config.stats_file, recent_limit=recent_limit)])

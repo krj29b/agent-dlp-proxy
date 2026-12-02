@@ -22,7 +22,7 @@ from dlp.types import TOKEN
 
 
 SCHEMA_VERSION = 1
-CORPUS_REVISIONS = {"evaluation": 1, "regression": 1}
+CORPUS_REVISIONS = {"evaluation": 1, "regression": 2}
 ANNOTATION = re.compile(r"⟦([A-Z][A-Z0-9_]*):([^⟦⟧]+)⟧")
 DEFAULT_CATEGORIES = frozenset({
     "SECRET", "IP_ADDRESS", "EMAIL_ADDRESS", "IBAN_CODE", "CREDIT_CARD", "PESEL",
@@ -33,9 +33,9 @@ POLICIES = {
     "custom": Policy(
         mask_private_ips=False,
         mask_local_usernames=False,
-        allow_terms=frozenset({"demo project", "sandbox-pass-88"}),
+        allow_terms=frozenset({"azure", "openai", "sandbox-pass-88"}),
         deny_terms=(
-            ("PROJECT", "Northwind Fixture"), ("PROJECT", "Demo Project"),
+            ("PROJECT", "Northwind Fixture"), ("PROJECT", "Azure OpenAI"),
             ("PROJECT", "sandbox-pass-88"), ("POLICY_CONTACT", "ops@fixture.invalid"),
         ),
         internal_domains=("fixture.internal",),
@@ -154,7 +154,7 @@ def _evaluation_controls() -> tuple[Fixture, ...]:
 
 def _regression_cases() -> tuple[Fixture, ...]:
     return (
-        fixture("policy-allow", "prose", "Demo Project stays visible.", profile="custom"),
+        fixture("policy-deny-over-allow", "prose", "Use ⟦PROJECT:Azure OpenAI⟧ carefully.", profile="custom"),
         fixture("policy-toggle", "text", r"IP 10.57.6.9; path C:\Users\policy_tester\repo", profile="custom"),
         fixture("policy-secret-priority", "python", 'password = "⟦SECRET:sandbox-pass-88⟧"', profile="custom"),
         fixture("policy-public-ip", "text", "IP ⟦IP_ADDRESS:233.252.0.42⟧", profile="custom"),
