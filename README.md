@@ -50,6 +50,7 @@ agent-dlp --help
 agent-dlp --version
 agent-dlp run codex -- --help   # pass --help to Codex
 agent-dlp stats --watch
+agent-dlp stats --json --recent 0
 agent-dlp stop
 ```
 
@@ -277,7 +278,9 @@ Output includes the selected mode and DLP protection separately. Compression-onl
 - `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.
 - Run `.venv/bin/python test_integration.py` (or `.venv/Scripts/python.exe test_integration.py` on Windows) with both runtime environments installed to test the local TLS proxy and Headroom using synthetic requests. The integration suite uses temporary state, loopback ports, and a mock provider.
 - Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyproject.toml`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/dependency-audit.md) for CI profiles and open findings.
-- Run `./stats.sh` (or `python stack.py stats`) to inspect saved tokens, compression ratio, DLP redaction counts, and recent redacted placeholder tokens from `logs/dlp-stats.json` (timestamps, endpoints, categories, and placeholder tokens only, never secret values).
+- Use `agent-dlp stats` or `./stats.sh` to see Headroom compression totals and the current DLP session's request, rejection, restoration, and scan metrics. `--watch [SECONDS]` refreshes the report. `--recent COUNT` defaults to eight events and accepts zero to hide them.
+- Use `agent-dlp stats --json` or `python stack.py stats --json` for a single JSON document with envelope `schema_version: 1`. The DLP section reports the saved file's `stats_schema_version` (2 for new snapshots and 1 for legacy files). Disabled sections are null. A missing DLP file produces `"dlp": {"available": false}` in a DLP-enabled mode. A corrupt or unreadable file exits with status 1. Combining `--json` and `--watch` exits with status 2.
+- DLP uptime and in-flight counts reflect the latest saved snapshot. The proxy resets the snapshot at startup and updates it after request processing and response or transport completion. Headroom statistics use live service probes with local logs as a fallback.
 
 ### Offline token and prompt-cache benchmark
 

@@ -1,7 +1,7 @@
 import argparse
 import asyncio
 from collections import Counter, deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -11,10 +11,12 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 from shutil import copyfile, which
 from subprocess import Popen, run
 import sys
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 from typing import Any, cast
@@ -54,6 +56,7 @@ from dlp_headroom_addon import (
     DLPStats,
     MAX_BODY,
     MAX_EVENT_TOKENS,
+    MAX_ENDPOINT_ENTRIES,
     MAX_RECENT_EVENTS,
     RequestOutcome,
     SSE,
@@ -62,6 +65,8 @@ from dlp_headroom_addon import (
     count_redactions,
     restore_json,
     route,
+    sanitize_request,
+    _scan_uncommitted,
 )
 import stack
 from stack import format_dlp_stats, format_headroom_stats
@@ -148,14 +153,70 @@ class AgentCliTests(unittest.TestCase):
             config = load_runtime_config()
             cast(Mock, stack.start).assert_called_once_with(config)
             cast(Mock, stack.stop).assert_called_once_with(config, warn=True)
-            cast(Mock, stack.stats).assert_called_once_with(watch=2.0, recent=0, config=config)
+            cast(Mock, stack.stats).assert_called_once_with(watch=2.0, recent=0, config=config, json_output=False)
             self.assertEqual(lock.call_count, 2)
 
     def test_invalid_stats_options_are_usage_errors(self) -> None:
-        for args in (["--watch", "nan"], ["--watch", "0"], ["--recent", "-1"]):
+        for args in (["--watch", "nan"], ["--watch", "0"], ["--recent", "-1"], ["--json", "--watch"]):
             with self.subTest(args=args), redirect_stderr(StringIO()), patch.object(stack, "stats") as stats:
                 self.assertEqual(agent_dlp.main(["stats", *args]), 2)
                 stats.assert_not_called()
+
+    def test_stats_json_modes_and_legacy_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.object(stack, "headroom_live_stats", return_value=None):
+            root = Path(folder)
+            path = root / "dlp-stats.json"
+            for mode in Mode:
+                report = self._stats_json(root, mode)
+                self.assertEqual((report["schema_version"], report["mode"]), (1, mode.value))
+                self.assertEqual(report["dlp"], {"available": False} if mode.dlp_enabled else None)
+                self.assertEqual(report["headroom"] is not None, mode.uses_headroom)
+            path.write_text(json.dumps({"requests": 12, "blocked": 7, "recent": [
+                {"endpoint": "api.example/first"}, {"endpoint": "api.example/last"},
+            ], "unrecognized": "private fixture"}), encoding="utf-8")
+            report = self._stats_json(root, Mode.DLP_ONLY, "--recent", "1")["dlp"]
+            self.assertEqual((report["stats_schema_version"], report["requests"], report["blocked"]), (1, 12, 7))
+            self.assertIsNone(report["blocked_by_status"])
+            self.assertEqual(report["recent"], [{"endpoint": "api.example/last"}])
+            self.assertNotIn("unrecognized", report)
+            row = format_dlp_stats(path)[3].split()
+            self.assertEqual(row, ["12", "0", "0", "-", "-", "-", "7", "0", "0"])
+            self.assertEqual(self._stats_json(root, Mode.DLP_ONLY, "--recent", "0")["dlp"]["recent"], [])
+
+    def _stats_json(self, root: Path, mode: Mode, *options: str) -> dict[str, Any]:
+        with redirect_stdout(out := StringIO()):
+            code = agent_dlp.main(["--mode", mode.value, "--state-dir", str(root), "stats", "--json", *options])
+        self.assertEqual(code, 0)
+        return json.loads(out.getvalue())
+
+    def test_stack_stats_entry_point_json_and_sanitized_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"DLP_MODE": "dlp-only", "DLP_STATE_DIR": folder}):
+            root = Path(folder)
+            stats = DLPStats(root / "dlp-stats.json")
+            stats.reset()
+            stats.record_request({"[REDACTED_SECRET_1]": "private fixture"}, endpoint="api.example/static")
+            with redirect_stdout(out := StringIO()):
+                self._run_stack_stats("--json", "--recent", "0")
+            report = json.loads(out.getvalue())["dlp"]
+            self.assertEqual((report["stats_schema_version"], report["requests"], report["recent"]), (2, 1, []))
+            self.assertEqual(report, self._stats_json(root, Mode.DLP_ONLY, "--recent", "0")["dlp"])
+            stats.path.write_text('{"schema_version":2,"performance":"private fixture"}', encoding="utf-8")
+            self._assert_stack_stats_error(1, "unreadable or corrupt", "--json")
+            self._assert_stack_stats_error(2, "--json cannot be combined with --watch", "--json", "--watch")
+            with patch.object(Path, "read_text", side_effect=PermissionError("private fixture")):
+                self._assert_stack_stats_error(1, "unreadable or corrupt", "--json")
+
+    def _run_stack_stats(self, *args: str) -> None:
+        with patch.object(sys, "argv", [str(ROOT / "stack.py"), "stats", *args]):
+            run_path(sys.argv[0], run_name="__main__")
+
+    def _assert_stack_stats_error(self, code: int, message: str, *args: str) -> None:
+        with redirect_stdout(out := StringIO()), redirect_stderr(err := StringIO()), self.assertRaises(SystemExit) as exc:
+            self._run_stack_stats(*args)
+        self.assertEqual(exc.exception.code, code)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(message, err.getvalue())
+        self.assertNotIn("private fixture", err.getvalue())
 
     def test_run_preserves_arguments_environment_and_child_status(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -921,7 +982,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertIn("unreadable or corrupt", err_out.getvalue())
 
             with patch.object(stack, "stats") as stats_mock:
-                stack._legacy_action(argparse.Namespace(action="stats", watch=None, recent=0, agent_env=None), cfg)
+                stack._legacy_action(argparse.Namespace(action="stats", watch=None, recent=0, json=False), cfg)
                 stats_mock.assert_called_once()
             with patch.object(stack, "stack_lock", return_value=nullcontext()), patch.object(stack, "stop") as stop_mock:
                 stack._legacy_action(argparse.Namespace(action="stop", agent_env=None), cfg)
@@ -1145,6 +1206,50 @@ class FakeFlow:
 
 
 class TransportTests(unittest.TestCase):
+    def test_scanner_metrics_exclude_uncommitted_mappings_and_count_empty_cache_hits(self) -> None:
+        scanner = Scanner(Policy())
+        scanner.vault = SessionVault(max_entries=1)
+        for _ in range(2):
+            sanitize_request(scanner, b'{"input":"Plain fixture"}', commit=False)
+        clean = scanner.cache_metrics()
+        self.assertEqual((clean.hits, clean.misses, clean.entries, clean.hit_rate_pct), (1, 1, 1, 50))
+        _, mapping = sanitize_request(scanner, b'{"password":"first fixture"}', commit=False)
+        self.assertEqual(scanner.vault.metrics().reuse_pct, 0)
+        self.assertEqual(scanner.vault.metrics().minted_total, 0)
+        scanner.commit_mappings(mapping)
+        scanner.commit_mappings(mapping)
+        sanitize_request(scanner, b'{"password":"second fixture"}')
+        vault = scanner.vault.metrics()
+        self.assertEqual((vault.entries, vault.capacity, vault.minted_total, vault.reused_total, vault.evictions_total),
+                         (1, 1, 2, 1, 1))
+        self.assertEqual(vault.occupancy_pct, 100)
+        self.assertAlmostEqual(vault.reuse_pct, 100 / 3)
+        scanner.clear_vault()
+        scanner.reset_metrics()
+        self.assertEqual(scanner.vault.metrics().occupancy_pct, 0)
+        self.assertEqual(scanner.vault.metrics().minted_total, 0)
+        self.assertEqual(scanner.cache_metrics().hit_rate_pct, 0)
+
+    def test_stats_latency_window_and_endpoint_capacity(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            stats = DLPStats(Path(folder) / "dlp-stats.json")
+            stats.reset()
+            latency = stats.data["performance"]["scan_latency_ms"]
+            self.assertEqual(latency, {"count": 0, "avg": 0.0, "p95": 0.0, "max": 0.0})
+            stats.record_scan(5, 1000)
+            stats.record_request({}, endpoint="api.example/v1/first")
+            self.assertEqual(latency, {"count": 1, "avg": 1000, "p95": 1000, "max": 1000})
+            for value in range(1, 257):
+                stats.record_scan(5, float(value))
+            for index in range(MAX_ENDPOINT_ENTRIES + 1):
+                stats.record_request({}, endpoint=f"api.example/v1/static-{index}")
+            self.assertEqual(latency, {"count": 257, "avg": (1000 + sum(range(1, 257))) / 257,
+                                       "p95": 244, "max": 1000})
+            self.assertEqual(stats.data["performance"]["bytes_scanned_total"], 1285)
+            endpoints = stats.data["by_endpoint"]
+            self.assertEqual((len(endpoints), endpoints["_other"]["requests"]), (64, 3))
+            self.assertEqual(sum(row["requests"] for row in endpoints.values()), stats.data["requests"])
+
     def test_sse_all_network_boundaries(self):
         person = "[REDACTED_PERSON_1]"
         secret = "[REDACTED_SECRET_2]"
@@ -1406,7 +1511,7 @@ class TransportTests(unittest.TestCase):
             rendered = "\n".join(format_dlp_stats(stats_path, recent_limit=2))
             self.assertIn("Recent Redactions", rendered)
             self.assertIn(f"api.openai.com/v1/responses-{MAX_RECENT_EVENTS + 2}", rendered)
-            self.assertNotIn("api.openai.com/v1/responses-3", rendered)
+            self.assertNotIn("api.openai.com/v1/responses-3", rendered.split("Recent Redactions")[1])
             self.assertIn(f"(+{MAX_EVENT_TOKENS} more)", rendered)
             self.assertNotIn("raw-secret-", rendered)
 
@@ -1417,6 +1522,87 @@ class TransportTests(unittest.TestCase):
 
 
 class DlpHookTests(unittest.TestCase):
+    def test_stats_warmup_and_overlapping_terminal_hooks(self) -> None:
+        async def exercise(addon: DLP) -> None:
+            body = b'{"password":"synthetic fixture"}'
+            first = FakeFlow("stream", FakeRequest(content=gzip.compress(body), headers={
+                "content-type": "application/json", "content-encoding": "gzip",
+            }))
+            second = FakeFlow("clean", FakeRequest(content=b"{}"))
+            await asyncio.gather(*(addon.request(cast(HTTPFlow, flow)) for flow in (first, second)))
+            self.assertEqual(addon.stats.data["in_flight"], 2)
+            token = next(iter(addon.mappings[first.id]))
+            first.response = FakeMessage(headers={"content-type": "text/event-stream"})
+            addon.responseheaders(cast(HTTPFlow, first))
+            stream = first.response.stream
+            cut = len(token) // 2
+            self.assertNotIn(token[:cut].encode(), stream(self._stats_delta(token[:cut])))
+            output = stream(self._stats_delta(token[cut:], extra=token))
+            self.assertEqual(output.count(b"synthetic fixture"), 2)
+            malformed = f"data: {{ {token}\n\n".encode()
+            self.assertEqual(stream(malformed), malformed)
+            addon.error(cast(HTTPFlow, first))
+            addon.error(cast(HTTPFlow, first))
+            await addon.response(cast(HTTPFlow, first))
+            self.assertEqual(addon.stats.data["in_flight"], 1)
+            self.assertEqual(stream.mapping, {})
+            second.response = FakeMessage(content=b'{"output":"clean"}', headers={"content-type": "application/json"})
+            await addon.response(cast(HTTPFlow, second))
+            self.assertEqual(second.response.content, b'{"output":"clean"}')
+            self.assertFalse(addon.mappings)
+            persisted = json.loads(addon.stats.path.read_bytes())
+            self.assertEqual(persisted["in_flight"], 0)
+            self.assertEqual(persisted["performance"]["bytes_scanned_total"], len(body) + 2)
+            self.assertEqual(persisted["restoration"], {
+                "responses_json": 1, "responses_sse": 1, "placeholders_restored_total": 2,
+                "fallbacks": {"decode_error": 1, "sse_abort": 0},
+            })
+
+        with tempfile.TemporaryDirectory() as folder:
+            addon = DLP(Path(folder) / "dlp-stats.json")
+            addon.running()
+            baseline = json.loads(addon.stats.path.read_bytes())
+            self.assertEqual(baseline["schema_version"], 2)
+            self.assertEqual(len(baseline["policy"]["fingerprint_prefix"]), 12)
+            self.assertEqual(baseline["requests"], 0)
+            self.assertEqual(baseline["vault"]["minted_total"], 0)
+            cache = baseline["performance"]["span_cache"]
+            self.assertEqual((cache["hits"], cache["misses"]), (0, 0))
+            asyncio.run(exercise(addon))
+
+    @staticmethod
+    def _stats_delta(text: str, *, extra: str = "") -> bytes:
+        frame = {"type": "response.output_text.delta", "item_id": "item", "delta": text, "extra": extra}
+        return b"data: " + json.dumps(frame).encode() + b"\n\n"
+
+    def test_sse_discards_substitutions_from_aborted_chunk(self) -> None:
+        token = "[REDACTED_SECRET_123]"
+        frame = self._stats_delta(token)
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            for overflow in (b"x" * (len(frame) + 1), self._stats_delta(token[:12])):
+                self._assert_aborted_stream(addon, token, frame, overflow)
+            self.assertEqual(addon.stats.data["restoration"], {
+                "responses_json": 0, "responses_sse": 2, "placeholders_restored_total": 2,
+                "fallbacks": {"decode_error": 0, "sse_abort": 2},
+            })
+
+    def _assert_aborted_stream(self, addon: DLP, token: str, frame: bytes, overflow: bytes) -> None:
+        stream = SSE({token: "synthetic fixture"}, max_pending_channels=0)
+        response = FakeMessage(headers={"content-type": "text/event-stream"})
+        response.stream = stream
+        flow = cast(HTTPFlow, FakeFlow(response=response))
+        addon.mappings[flow.id] = {}
+        with patch("dlp.sse.MAX_BODY", len(frame)), self.assertLogs("ai-dlp"):
+            self.assertIn(b"synthetic fixture", stream(frame))
+            self.assertEqual(stream(frame + overflow), b"")
+            self.assertEqual(stream(frame), b"")
+        addon.error(flow)
+        asyncio.run(addon.response(flow))
+        self.assertTrue(stream.aborted)
+        self.assertEqual(stream.restored_placeholders, 1)
+        self.assertFalse(stream.mapping or stream.pending or stream.buffer or addon.mappings)
+
     def _make_addon(self, folder: str) -> DLP:
         addon = DLP(Path(folder) / "dlp-stats.json")
         addon.scanner = Scanner(Policy())
@@ -1491,6 +1677,7 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(request.host, "api.openai.com")
             self.assertEqual(request.content, b'{"input":"sample"}')
             self.assertFalse(addon.mappings)
+            self.assertEqual(addon.stats.data["blocked_by_status"], {"413": 0, "422": 0, "503": 1})
 
     def test_request_rejects_unsupported_formats_with_415(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1587,6 +1774,8 @@ class DlpHookTests(unittest.TestCase):
             asyncio.run(addon.request(cast(HTTPFlow, missing_body)))
             self.assertEqual(missing_body.response.status_code, 422)
             self.assertEqual(addon.stats.data["blocked"], 4)
+            self.assertEqual(addon.stats.data["blocked_by_status"], {"413": 1, "422": 3, "503": 0})
+            self.assertEqual(addon.stats.data["in_flight"], 0)
 
     def test_forwarding_failure_blocks_request_and_clears_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1602,6 +1791,9 @@ class DlpHookTests(unittest.TestCase):
             self.assertFalse(addon.mappings)
             self.assertFalse(mapping)
             self.assertEqual(addon.stats.data["blocked"], 1)
+            self.assertEqual(addon.stats.data["requests"], 0)
+            self.assertEqual(addon.stats.data["vault"]["minted_total"], 0)
+            self.assertEqual(addon.stats.data["performance"]["scan_latency_ms"]["count"], 1)
             self.assertNotIn("synthetic-secret", addon.stats.path.read_text(encoding="utf-8"))
 
     def test_http_layer_sanitizes_tools_before_forwarding(self) -> None:
@@ -1670,6 +1862,8 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(downstream, [])
             self.assertIsNotNone(flow.error)
             self.assertFalse(addon.mappings)
+            self.assertEqual(addon.stats.data["in_flight"], 0)
+            self.assertEqual(addon.stats.data["restoration"]["responses_json"], 0)
 
     def test_cancelled_request_discards_late_restoration_mapping(self) -> None:
         async def cancel_request(addon: DLP) -> None:
@@ -1678,13 +1872,16 @@ class DlpHookTests(unittest.TestCase):
             started: asyncio.Future[asyncio.Task[Any]] = asyncio.get_running_loop().create_future()
             release = asyncio.Event()
 
-            async def finish_scan(*_args: object) -> tuple[bytes, dict[str, str]]:
+            async def finish_scan(function: Callable[..., Any], *args: Any) -> Any:
+                if function is not _scan_uncommitted:
+                    return await real_to_thread(function, *args)
                 worker = asyncio.current_task()
                 assert worker is not None
                 started.set_result(worker)
                 await release.wait()
-                return b"{}", mapping
+                return b"{}", mapping, 2
 
+            real_to_thread = asyncio.to_thread
             with patch("dlp_headroom_addon.asyncio.to_thread", new=finish_scan):
                 request = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
                 worker = await asyncio.wait_for(started, timeout=2)
@@ -1697,6 +1894,9 @@ class DlpHookTests(unittest.TestCase):
             self.assertFalse(addon.mappings)
             self.assertEqual(flow.response.status_code, 422)
             self.assertEqual(flow.request.host, "api.openai.com")
+            self.assertEqual(addon.stats.data["in_flight"], 0)
+            self.assertEqual(addon.stats.data["vault"]["minted_total"], 0)
+            self.assertEqual(addon.stats.data["performance"]["scan_latency_ms"]["count"], 0)
 
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(cancel_request(self._make_addon(folder)))
@@ -1715,6 +1915,11 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(request.path, "/v1beta/models/private-model:generateContent?key=synthetic-key")
             stats = addon.stats.path.read_text(encoding="utf-8")
             self.assertIn("generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", stats)
+            self.assertEqual(json.loads(stats)["by_endpoint"], {
+                "generativelanguage.googleapis.com/v1beta/models/{model}:generateContent": {
+                    "requests": 1, "masked": 1, "redactions": 1,
+                },
+            })
             self.assertNotIn("private-model", stats)
             self.assertNotIn("synthetic-key", stats)
 
@@ -1768,6 +1973,44 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(payload["requests"], 32)
             self.assertEqual(payload["by_kind"], {"SECRET": 32})
             self.assertEqual(len(payload["recent"]), MAX_RECENT_EVENTS)
+
+    def test_stats_retries_newer_generation_after_concurrent_write_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(max_workers=2) as workers:
+            stats = DLPStats(Path(folder) / "dlp-stats.json")
+            stats.reset()
+            started, release, staged = Event(), Event(), Event()
+            real_write = stats._write
+            real_stage = stats._stage_snapshot
+
+            def write(snapshot: str) -> None:
+                if json.loads(snapshot)["requests"] == 1:
+                    started.set()
+                    if not release.wait(5):
+                        raise TimeoutError
+                    raise OSError("synthetic write failure")
+                real_write(snapshot)
+
+            def stage() -> bool:
+                result = real_stage()
+                if stats.data["requests"] == 2:
+                    staged.set()
+                return result
+
+            with (
+                patch.object(stats, "_write", side_effect=write),
+                patch.object(stats, "_stage_snapshot", side_effect=stage),
+                self.assertLogs("ai-dlp"),
+            ):
+                first = workers.submit(stats.record_request, {})
+                self.assertTrue(started.wait(5))
+                second = workers.submit(stats.record_request, {})
+                try:
+                    self.assertTrue(staged.wait(5))
+                finally:
+                    release.set()
+                first.result(timeout=5)
+                second.result(timeout=5)
+            self.assertEqual(json.loads(stats.path.read_bytes())["requests"], 2)
 
     def test_request_routes_openai_sanitizes_and_restores_json_response(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1848,6 +2091,8 @@ class DlpHookTests(unittest.TestCase):
             stream_flow.response = FakeMessage(headers={"content-type": "text/event-stream"})
             addon.responseheaders(cast(HTTPFlow, stream_flow))
             self.assertIs(stream_flow.response.stream, True)
+            asyncio.run(addon.response(cast(HTTPFlow, stream_flow)))
+            self.assertFalse((root / "dlp-stats.json").exists())
 
             # Buffered SSE response restoration & malformed response warning paths.
             dlp_addon = self._make_addon(folder)
@@ -1857,7 +2102,10 @@ class DlpHookTests(unittest.TestCase):
             sse_body = f'data: {{"text":"{tok}"}}\n\ndata: [DONE]\n\n'.encode()
             buf_flow = FakeFlow(
                 flow_id="buf-sse",
-                response=FakeMessage(content=sse_body, headers={"content-type": "text/event-stream"}),
+                response=FakeMessage(
+                    content=gzip.compress(sse_body),
+                    headers={"content-type": "text/event-stream", "content-encoding": "gzip"},
+                ),
             )
             asyncio.run(dlp_addon.response(cast(HTTPFlow, buf_flow)))
             self.assertIn(secret.encode(), buf_flow.response.content)
@@ -1898,6 +2146,10 @@ class DlpHookTests(unittest.TestCase):
                 asyncio.run(dlp_addon.response(cast(HTTPFlow, bomb_flow)))
             self.assertEqual(bomb_flow.response.content, bomb_payload)
             self.assertNotIn("gzip-bomb", dlp_addon.mappings)
+            self.assertEqual(dlp_addon.stats.data["restoration"], {
+                "responses_json": 2, "responses_sse": 2, "placeholders_restored_total": 2,
+                "fallbacks": {"decode_error": 2, "sse_abort": 0},
+            })
 
             dlp_addon.mappings["plain-resp"] = {tok: secret}
             plain_flow = FakeFlow(
@@ -2083,7 +2335,11 @@ class DlpHookTests(unittest.TestCase):
         started: asyncio.Future[asyncio.Task[Any]] = asyncio.get_running_loop().create_future()
         release = asyncio.Event()
 
-        async def slow_scan(fn: Any, *args: Any) -> tuple[bytes, dict[str, str]]:
+        real_to_thread = asyncio.to_thread
+
+        async def slow_scan(fn: Callable[..., Any], *args: Any) -> Any:
+            if fn is not _scan_uncommitted:
+                return await real_to_thread(fn, *args)
             worker = asyncio.current_task()
             assert worker is not None
             started.set_result(worker)
@@ -2593,6 +2849,8 @@ class CrossEventSseTests(unittest.TestCase):
                 wire = self._encode_sse(payloads)
                 stream = SSE(mapping.copy())
                 out = stream(wire) + stream(b"")
+                self.assertEqual(stream.restored_placeholders, 2)
+                self.assertEqual(stream.decode_fallbacks, 0)
                 events = self._parse_sse_events(out)
                 rebuilt_text = "".join(
                     ev["delta"]["text"] for ev in events
@@ -2825,6 +3083,7 @@ class CrossEventSseTests(unittest.TestCase):
             if ev.get("type") == "response.output_text.delta" and ev.get("content_index") == 1
         )
         self.assertEqual(part1_text, f"Lead {secret_text} tail")
+        self.assertEqual(part_stream.restored_placeholders, 1)
 
         # Terminal stream events drain remaining partial prefixes exactly once.
         for term_type in ("response.completed", "response.incomplete", "response.failed"):
@@ -2843,6 +3102,7 @@ class CrossEventSseTests(unittest.TestCase):
                     "Hi [RED",
                 )
                 self.assertEqual(term_stream.pending_bytes, 0)
+                self.assertEqual(term_stream.restored_placeholders, 0)
 
     def test_sse_pending_channel_and_byte_limits_and_cleanup(self) -> None:
         tok = "[REDACTED_SECRET_99900001]"

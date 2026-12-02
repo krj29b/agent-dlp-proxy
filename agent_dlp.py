@@ -4,7 +4,6 @@ import argparse
 from collections.abc import Sequence
 from contextlib import suppress
 import json
-import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -24,10 +23,6 @@ NPM_TARGET = re.compile(
     r'"(?:%dp0%|%~dp0)\\(node_modules\\[^"\r\n]+)"[ \t]+%\*[ \t]*$',
     re.IGNORECASE | re.MULTILINE,
 )
-
-
-class UsageError(ValueError):
-    """A command option has an invalid value."""
 
 
 class AgentUnavailable(RuntimeError):
@@ -51,6 +46,7 @@ def _parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="Report the lifecycle state and protection")
     status.add_argument("--json", action="store_true", help="Print versioned JSON")
     stats = commands.add_parser("stats", help="Show aggregate proxy statistics")
+    stats.add_argument("--json", action="store_true", help="Print versioned JSON")
     stats.add_argument("--watch", nargs="?", const=2.0, type=float, metavar="SECONDS", help="Refresh stats (default: 2s)")
     stats.add_argument("--recent", type=int, default=8, metavar="COUNT", help="Show this many recent events (0 to hide)")
     diagnostics = commands.add_parser("doctor", help="Check local runtime prerequisites")
@@ -143,14 +139,6 @@ def _child_exit_status(returncode: int) -> int:
     return returncode
 
 
-def _stats(watch: float | None, recent: int, config: RuntimeConfig) -> None:
-    if recent < 0:
-        raise UsageError("--recent must be 0 or greater.")
-    if watch is not None and (not math.isfinite(watch) or watch <= 0):
-        raise UsageError("--watch interval must be a positive finite number.")
-    stack.stats(watch=watch, recent=recent, config=config)
-
-
 def _show_status(config: RuntimeConfig, json_output: bool) -> None:
     report = stack.status(config)
     if json_output:
@@ -180,6 +168,11 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return doctor(
             config_file=args.config_file, overrides=overrides, protocol_probe=args.protocol_probe, json_output=args.json,
         )
+    if args.command == "stats":
+        stack.validate_stats_options(args.watch, args.recent, args.json)
+        config = load_runtime_config(config_file=args.config_file, overrides=overrides)
+        stack.stats(watch=args.watch, recent=args.recent, config=config, json_output=args.json)
+        return 0
     config = load_runtime_config(config_file=args.config_file, overrides=overrides)
     if args.command == "run":
         allowed_agents = config.routes.agent_names()
@@ -191,8 +184,6 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         _show_config(config, args.json)
     elif args.command == "status":
         _show_status(config, args.json)
-    elif args.command == "stats":
-        _stats(args.watch, args.recent, config)
     else:
         with stack.stack_lock():
             if args.command == "stop":
@@ -213,7 +204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("a command is required")
     try:
         return _dispatch(args, parser)
-    except (UsageError, PolicyError, ConfigError) as exc:
+    except (stack.StatsUsageError, PolicyError, ConfigError) as exc:
         print(f"agent-dlp: {exc}", file=sys.stderr)
         return 2
     except AgentUnavailable as exc:
