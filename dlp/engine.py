@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import hashlib
 import hmac
 import secrets
@@ -73,6 +74,39 @@ def _derive_placeholder(key: bytes, kind: str, original: str, counter: int) -> s
     return f"[REDACTED_{kind}_{tag:029d}]"
 
 
+def _percentage(count: int, total: int) -> float:
+    return count * 100.0 / total if total else 0.0
+
+
+@dataclass(frozen=True)
+class VaultMetrics:
+    entries: int
+    capacity: int
+    minted_total: int
+    reused_total: int
+    evictions_total: int
+
+    @property
+    def occupancy_pct(self) -> float:
+        return _percentage(self.entries, self.capacity)
+
+    @property
+    def reuse_pct(self) -> float:
+        return _percentage(self.reused_total, self.minted_total + self.reused_total)
+
+
+@dataclass(frozen=True)
+class CacheMetrics:
+    hits: int
+    misses: int
+    entries: int
+    capacity: int
+
+    @property
+    def hit_rate_pct(self) -> float:
+        return _percentage(self.hits, self.hits + self.misses)
+
+
 class SessionVault:
     """Thread-safe bounded LRU vault for deterministic session-scoped DLP placeholders."""
 
@@ -83,6 +117,9 @@ class SessionVault:
         self._by_placeholder: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._by_value: dict[tuple[str, str], str] = {}
         self._snapshot_cache: tuple[dict[str, str], tuple[str, ...], int] | None = None
+        self._minted_total = 0
+        self._reused_total = 0
+        self._evictions_total = 0
 
     def _has_collision(
         self,
@@ -118,9 +155,11 @@ class SessionVault:
         pair = (_token_kind(placeholder), original)
         if self._by_placeholder.get(placeholder) == pair:
             self._by_placeholder.move_to_end(placeholder)
+            self._reused_total += 1
             return False
         self._by_placeholder[placeholder] = pair
         self._by_value[pair] = placeholder
+        self._minted_total += 1
         return True
 
     def _evict_overflow(self) -> bool:
@@ -128,6 +167,7 @@ class SessionVault:
         while len(self._by_placeholder) > self.max_entries:
             _, evicted_pair = self._by_placeholder.popitem(last=False)
             self._by_value.pop(evicted_pair, None)
+            self._evictions_total += 1
             evicted = True
         return evicted
 
@@ -167,11 +207,24 @@ class SessionVault:
         merged_keys = tuple(sorted(out))
         return out, merged_keys, max((len(key) for key in merged_keys), default=0)
 
+    def metrics(self) -> VaultMetrics:
+        with self._lock:
+            return VaultMetrics(
+                entries=len(self._by_placeholder),
+                capacity=self.max_entries,
+                minted_total=self._minted_total,
+                reused_total=self._reused_total,
+                evictions_total=self._evictions_total,
+            )
+
     def clear(self) -> None:
         with self._lock:
             self._by_placeholder.clear()
             self._by_value.clear()
             self._snapshot_cache = None
+            self._minted_total = 0
+            self._reused_total = 0
+            self._evictions_total = 0
 
     def __len__(self) -> int:
         with self._lock:
@@ -266,6 +319,8 @@ class Scanner:
         self.lock = Lock()
         self.vault = SessionVault()
         self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str], ...]] = OrderedDict()
+        self._cache_hits = 0
+        self._cache_misses = 0
         self._deny_patterns, self._domain_pattern = compile_policy_patterns(self.policy)
         self.prose_ner = None
         if self.policy.prose_ner.enabled:
@@ -283,6 +338,15 @@ class Scanner:
 
     def clear_vault(self) -> None:
         self.vault.clear()
+
+    def cache_metrics(self) -> CacheMetrics:
+        with self.lock:
+            return CacheMetrics(self._cache_hits, self._cache_misses, len(self.sanitize_cache), MAX_CACHE)
+
+    def reset_metrics(self) -> None:
+        with self.lock:
+            self._cache_hits = 0
+            self._cache_misses = 0
 
     def _remember(self, digest: bytes, spans: list[Span]) -> None:
         compact = tuple((span.start, span.end, span.kind) for span in spans)
@@ -309,8 +373,10 @@ class Scanner:
         with self.lock:
             cached = self.sanitize_cache.get(digest)
             if cached is not None:
+                self._cache_hits += 1
                 self.sanitize_cache.move_to_end(digest)
                 return [Span(start, end, kind, 0) for start, end, kind in cached]
+            self._cache_misses += 1
         resolved = self._detect(text)
         with self.lock:
             self._remember(digest, resolved)

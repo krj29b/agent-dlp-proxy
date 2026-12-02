@@ -1,10 +1,14 @@
 """Local HTTP JSON and SSE DLP for explicitly mapped model endpoints."""
 
 import asyncio
+from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -23,9 +27,9 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dlp.engine import Scanner  # noqa: E402
-from dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy  # noqa: E402
-from dlp.sse import MAX_BODY, SSE, dump, restore_json  # noqa: E402
+from dlp.engine import MAX_CACHE, MAX_SESSION_MAPPINGS, CacheMetrics, Scanner, VaultMetrics  # noqa: E402
+from dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy  # noqa: E402
+from dlp.sse import MAX_BODY, SSE, ReplacementCount, dump, restore_json  # noqa: E402
 from route_registry import DEFAULT_ROUTES, RouteRegistry, RouteSpec  # noqa: E402
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, child_runtime_config  # noqa: E402
 
@@ -37,7 +41,10 @@ ENDPOINTS: dict[str, tuple[re.Pattern[str], str]] = {
 STATS_FILE = DEFAULT_CONFIG.stats_file
 MAX_RECENT_EVENTS = 15
 MAX_EVENT_TOKENS = 8
+MAX_ENDPOINT_ENTRIES = 64
+SCAN_WINDOW = 256
 COMPRESSION_FLOW = "agent_dlp_compression_only"
+PROTECTED_FLOW = "agent_dlp_protected"
 SUPPORTED_REQUEST_ENCODINGS = frozenset({"identity", "gzip", "deflate", "zstd"})
 RESPONSE_OFFLOAD_BYTES = 32 * 1024
 
@@ -52,6 +59,29 @@ class RequestOutcome(StrEnum):
 
 class RequestTooLarge(ValueError):
     """A request body exceeds the DLP size limit."""
+
+
+@dataclass(frozen=True)
+class Restoration:
+    placeholders: int = 0
+    decode_errors: int = 0
+    sse_abort: bool = False
+
+    @classmethod
+    def from_stream(cls, stream: SSE) -> "Restoration":
+        return cls(stream.restored_placeholders, stream.decode_fallbacks, stream.aborted)
+
+
+def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
+    return {
+        "fingerprint_prefix": policy.fingerprint()[:12],
+        "deny_terms_count": len(policy.deny_terms),
+        "internal_domains_count": len(policy.internal_domains),
+        "allow_terms_count": len(policy.allow_terms),
+        "mask_local_usernames": policy.mask_local_usernames,
+        "mask_private_ips": policy.mask_private_ips,
+        "prose_ner_enabled": policy.prose_ner.enabled,
+    }
 
 
 def _placeholder_kind(placeholder: str) -> str:
@@ -95,18 +125,39 @@ class DLPStats:
         self._generation = 0
         self._written_generation = 0
         self._pending_snapshot: tuple[int, str] | None = None
+        self._background_flush: asyncio.Task[None] | None = None
+        self._scanner: Scanner | None = None
+        self._started = time.monotonic()
+        self._scan_samples: deque[float] = deque(maxlen=SCAN_WINDOW)
+        self._scan_sum = 0.0
 
     @staticmethod
     def _empty() -> dict[str, Any]:
         return {
+            "schema_version": 2,
+            "started_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "uptime_seconds": 0,
+            "in_flight": 0,
             "requests": 0,
             "requests_with_redactions": 0,
             "rejected": 0,
             "rejected_by_reason": {},
             "blocked": 0,
+            "blocked_by_status": {"413": 0, "422": 0, "503": 0},
             "secrets_total": 0,
             "redactions_total": 0,
             "by_kind": {},
+            "by_endpoint": {},
+            "vault": {},
+            "restoration": {
+                "responses_json": 0, "responses_sse": 0, "placeholders_restored_total": 0,
+                "fallbacks": {"decode_error": 0, "sse_abort": 0},
+            },
+            "performance": {
+                "bytes_scanned_total": 0, "scan_latency_ms": {"count": 0, "avg": 0.0, "p95": 0.0, "max": 0.0},
+                "span_cache": {},
+            },
+            "policy": None,
             "recent": [],
         }
 
@@ -119,6 +170,7 @@ class DLPStats:
         counts = count_redactions(mapping)
         total = sum(counts.values())
         self.data["requests"] += 1
+        self._apply_endpoint(endpoint, total)
         if total:
             self.data["requests_with_redactions"] += 1
             self.data["redactions_total"] += total
@@ -137,14 +189,60 @@ class DLPStats:
             if len(recent) > MAX_RECENT_EVENTS:
                 del recent[:-MAX_RECENT_EVENTS]
 
-    def _apply_outcome(self, field: str, *, reason: str | None) -> None:
+    def _apply_endpoint(self, endpoint: str, total: int) -> None:
+        endpoints = self.data["by_endpoint"]
+        labels = len(endpoints) - int("_other" in endpoints)
+        if not endpoint or (endpoint not in endpoints and labels >= MAX_ENDPOINT_ENTRIES - 1):
+            endpoint = "_other"
+        row = endpoints.setdefault(endpoint, {"requests": 0, "masked": 0, "redactions": 0})
+        row["requests"] += 1
+        row["masked"] += int(total > 0)
+        row["redactions"] += total
+
+    def _apply_outcome(self, field: str, *, reason: str | None, status: int) -> None:
         self.data[field] += 1
+        if field == RequestOutcome.FAILED:
+            self.data["blocked_by_status"][str(status)] += 1
         if field == RequestOutcome.REJECTED and reason:
             reasons: dict[str, int] = self.data.setdefault("rejected_by_reason", {})
             reasons[reason] = reasons.get(reason, 0) + 1
 
+    def begin_flow(self, scanner: Scanner) -> None:
+        with self.lock:
+            self._scanner = scanner
+            self.data["in_flight"] += 1
+
+    def end_flow(self) -> None:
+        with self.lock:
+            self.data["in_flight"] -= 1
+
+    def record_scan(self, size: int, elapsed_ms: float) -> None:
+        with self.lock:
+            performance = self.data["performance"]
+            performance["bytes_scanned_total"] += size
+            latency = performance["scan_latency_ms"]
+            latency["count"] += 1
+            self._scan_sum += elapsed_ms
+            self._scan_samples.append(elapsed_ms)
+            latency["max"] = max(latency["max"], elapsed_ms)
+
+    def _sample_metrics(self) -> None:
+        self.data["uptime_seconds"] = int(time.monotonic() - self._started)
+        scanner = self._scanner
+        vault = scanner.vault.metrics() if scanner else VaultMetrics(0, MAX_SESSION_MAPPINGS, 0, 0, 0)
+        cache = scanner.cache_metrics() if scanner else CacheMetrics(0, 0, 0, MAX_CACHE)
+        self.data["vault"] = {**asdict(vault), "occupancy_pct": vault.occupancy_pct}
+        performance = self.data["performance"]
+        performance["span_cache"] = {**asdict(cache), "hit_rate_pct": cache.hit_rate_pct}
+        latency = performance["scan_latency_ms"]
+        samples = sorted(self._scan_samples)
+        if samples:
+            latency["avg"] = self._scan_sum / latency["count"]
+            latency["p95"] = samples[math.ceil(0.95 * len(samples)) - 1]
+
     def _stage_snapshot(self) -> bool:
         try:
+            self._sample_metrics()
             snapshot = json.dumps(self.data, indent=2, sort_keys=True)
         except Exception:
             self._warn_write_failure()
@@ -178,12 +276,17 @@ class DLPStats:
                     self._pending_snapshot = None
                 self._warned = False
 
-    def reset(self) -> None:
+    def reset(self, *, policy: Policy | None = None, scanner: Scanner | None = None) -> None:
         with self.lock:
             self.data = self._empty()
+            self.data["policy"] = _policy_summary(policy) if policy is not None else None
+            self._scanner = scanner
+            self._started = time.monotonic()
+            self._scan_samples.clear()
+            self._scan_sum = 0.0
             staged = self._stage_snapshot()
         if staged:
-            self._flush_pending()
+            self._schedule_flush()
 
     def record_request(self, mapping: Mapping[str, str], *, endpoint: str = "") -> None:
         with self.lock:
@@ -199,19 +302,56 @@ class DLPStats:
         if staged:
             await asyncio.to_thread(self._flush_pending)
 
-    def record_outcome(self, field: str, *, reason: str | None = None) -> None:
+    def record_outcome(self, field: str, *, reason: str | None = None, status: int = 422) -> None:
         with self.lock:
-            self._apply_outcome(field, reason=reason)
+            self._apply_outcome(field, reason=reason, status=status)
             staged = self._stage_snapshot()
         if staged:
             self._flush_pending()
 
-    async def record_outcome_async(self, field: str, *, reason: str | None = None) -> None:
+    async def record_outcome_async(self, field: str, *, reason: str | None = None, status: int = 422) -> None:
         with self.lock:
-            self._apply_outcome(field, reason=reason)
+            self._apply_outcome(field, reason=reason, status=status)
             staged = self._stage_snapshot()
         if staged:
             await asyncio.to_thread(self._flush_pending)
+
+    def _stage_terminal(self, mime: str, result: Restoration) -> bool:
+        with self.lock:
+            if _is_restorable_mime(mime):
+                stats = self.data["restoration"]
+                field = "responses_sse" if mime == "text/event-stream" else "responses_json"
+                stats[field] += 1
+                stats["placeholders_restored_total"] += result.placeholders
+                stats["fallbacks"]["decode_error"] += result.decode_errors
+                stats["fallbacks"]["sse_abort"] += int(result.sse_abort)
+            return self._stage_snapshot()
+
+    async def record_terminal_async(self, mime: str = "", result: Restoration = Restoration()) -> None:
+        if self._stage_terminal(mime, result):
+            await asyncio.to_thread(self._flush_pending)
+
+    async def _flush_background(self) -> None:
+        while True:
+            with self.lock:
+                generation = self._generation
+            await asyncio.to_thread(self._flush_pending)
+            with self.lock:
+                if self._generation == generation:
+                    return
+
+    def record_terminal(self, mime: str, result: Restoration) -> None:
+        if self._stage_terminal(mime, result):
+            self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._flush_pending()
+        else:
+            if self._background_flush is None or self._background_flush.done():
+                self._background_flush = loop.create_task(self._flush_background())
 
     def _write(self, snapshot: str | None = None) -> None:
         if snapshot is None:
@@ -339,7 +479,11 @@ def _json_body(body: bytes) -> dict[str, Any]:
 def sanitize_request(
     scanner: Scanner, body: bytes | None, encoding: str = "identity", *, commit: bool = True,
 ) -> tuple[bytes, dict[str, str]]:
-    clean, mapping = scanner.sanitize(_json_body(_checked_body(body, encoding)), commit=commit)
+    return _sanitize_body(scanner, _checked_body(body, encoding), commit=commit)
+
+
+def _sanitize_body(scanner: Scanner, body: bytes, *, commit: bool) -> tuple[bytes, dict[str, str]]:
+    clean, mapping = scanner.sanitize(_json_body(body), commit=commit)
     try:
         content = dump(clean)
         if len(content) > MAX_BODY:
@@ -350,19 +494,24 @@ def sanitize_request(
     return content, mapping
 
 
-def _scan_uncommitted(scanner: Scanner, body: bytes | None, encoding: str) -> tuple[bytes, dict[str, str]]:
-    return sanitize_request(scanner, body, encoding, commit=False)
+type ScanResult = tuple[bytes, dict[str, str], int]
 
 
-def _discard_scan(task: asyncio.Task[tuple[bytes, dict[str, str]]]) -> None:
+def _scan_uncommitted(scanner: Scanner, body: bytes | None, encoding: str) -> ScanResult:
+    decoded = _checked_body(body, encoding)
+    content, mapping = _sanitize_body(scanner, decoded, commit=False)
+    return content, mapping, len(decoded)
+
+
+def _discard_scan(task: asyncio.Task[ScanResult]) -> None:
     if not task.cancelled() and task.exception() is None:
-        _, mapping = task.result()
+        _, mapping, _ = task.result()
         mapping.clear()
 
 
 async def _scan_request(
     scanner: Scanner, body: bytes | None, encoding: str = "identity",
-) -> tuple[bytes, dict[str, str]]:
+) -> ScanResult:
     task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding))
     try:
         return await asyncio.shield(task)
@@ -416,17 +565,23 @@ def _restore_response_body(
     mapping: dict[str, str],
     sorted_keys: tuple[str, ...] | None = None,
     max_key_len: int | None = None,
-) -> bytes:
+) -> tuple[bytes, Restoration]:
     body = _checked_body(raw, encoding)
     if mime == "text/event-stream":
         stream = SSE(mapping, sorted_keys=sorted_keys, max_key_len=max_key_len)
-        return stream(body) + stream(b"")
-    return dump(restore_json(json.loads(body), mapping))
+        restored = stream(body) + stream(b"")
+        return restored, Restoration.from_stream(stream)
+    count = ReplacementCount()
+    restored = dump(restore_json(json.loads(body), mapping, count=count))
+    return restored, Restoration(placeholders=count.total)
 
 
-def _clear_stream_mapping(response: http.Response | None) -> None:
+def _finish_stream(response: http.Response | None) -> Restoration:
     if response is not None and isinstance(response.stream, SSE):
-        response.stream.mapping.clear()
+        result = Restoration.from_stream(response.stream)
+        response.stream.clear()
+        return result
+    return Restoration()
 
 
 class DLP:
@@ -449,7 +604,8 @@ class DLP:
             scanner = Scanner(policy)
             scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."}, commit=False)
             scanner.clear_vault()
-            self.stats.reset()
+            scanner.reset_metrics()
+            self.stats.reset(policy=policy, scanner=scanner)
             self.scanner = scanner
         self.config = config
         print(config.mode.proxy_ready_message, flush=True)
@@ -492,34 +648,61 @@ class DLP:
             flow.response = None
 
     async def _protect(self, flow: http.HTTPFlow, port: int, scanner: Scanner, spec: RouteSpec | None) -> None:
-        request = flow.request
         # mitmproxy forwards when the request hook returns without a response.
         flow.response = http.Response.make(422, b"DLP could not sanitize the request")
+        flow.metadata[PROTECTED_FLOW] = True
+        self.stats.begin_flow(scanner)
+        try:
+            await self._forward_protected(flow, port, scanner, spec)
+        except asyncio.CancelledError:
+            if self._discard_protection(flow):
+                self.stats.record_terminal("", Restoration())
+            raise
+
+    def _discard_protection(self, flow: http.HTTPFlow) -> bool:
+        mapping = self.mappings.pop(flow.id, None)
+        if mapping is not None:
+            mapping.clear()
+        if flow.metadata.pop(PROTECTED_FLOW, False):
+            self.stats.end_flow()
+            return True
+        return False
+
+    async def _forward_protected(
+        self, flow: http.HTTPFlow, port: int, scanner: Scanner, spec: RouteSpec | None,
+    ) -> None:
+        request = flow.request
         mapping: dict[str, str] = {}
         try:
-            content, mapping = await _scan_request(scanner, request.raw_content, message_encoding(request))
+            started = time.perf_counter()
+            content, mapping, size = await _scan_request(scanner, request.raw_content, message_encoding(request))
+            self.stats.record_scan(size, (time.perf_counter() - started) * 1000)
+            if not flow.metadata.get(PROTECTED_FLOW):
+                mapping.clear()
+                await self.stats.record_terminal_async()
+                return
             endpoint = endpoint_label(request, spec, self.routes)
             self.forward(request, port, content, spec)
             scanner.commit_mappings(mapping)
             self.mappings[flow.id] = mapping
             flow.response = None
         except RequestTooLarge:
-            await self._reject(flow, RequestOutcome.FAILED, 413, b"DLP request body exceeds the size limit")
+            mapping.clear()
+            if self._discard_protection(flow):
+                await self._reject(flow, RequestOutcome.FAILED, 413, b"DLP request body exceeds the size limit")
         except Exception:
-            await self.stats.record_outcome_async(RequestOutcome.FAILED)
+            mapping.clear()
+            if self._discard_protection(flow):
+                await self.stats.record_outcome_async(RequestOutcome.FAILED, status=422)
         else:
             await self.stats.record_request_async(mapping, endpoint=endpoint)
-        finally:
-            if flow.response is not None:
-                self.mappings.pop(flow.id, None)
-                mapping.clear()
 
     async def _reject(
         self, flow: http.HTTPFlow, outcome: RequestOutcome, status: int, message: bytes, *, reason: str | None = None,
     ) -> None:
         flow.response = http.Response.make(status, message)
         if self.config.mode.dlp_enabled:
-            await self.stats.record_outcome_async(outcome, reason=reason)
+            await self.stats.record_outcome_async(outcome, reason=reason, status=status)
 
     def __init__(self, stats_file: Path | None = None, routes: RouteRegistry | None = None) -> None:
         self.scanner: Scanner | None = None
@@ -558,52 +741,67 @@ class DLP:
         mapping: dict[str, str],
         sorted_keys: tuple[str, ...],
         max_key_len: int,
-    ) -> None:
+    ) -> Restoration:
         encoding = message_encoding(response)
         raw = response.raw_content
         if _should_offload_response(raw, encoding):
-            restored = await asyncio.to_thread(
+            restored, result = await asyncio.to_thread(
                 _restore_response_body, raw, encoding, mime, mapping, sorted_keys, max_key_len,
             )
         else:
-            restored = _restore_response_body(raw, encoding, mime, mapping, sorted_keys, max_key_len)
+            restored, result = _restore_response_body(raw, encoding, mime, mapping, sorted_keys, max_key_len)
         response.headers.pop("content-encoding", None)
         response.content = restored
+        return result
 
     async def _restore_flow_response(
-        self, response: http.Response, flow_mapping: dict[str, str],
-    ) -> None:
-        mime = content_type(response)
+        self, response: http.Response, mime: str, flow_mapping: dict[str, str],
+    ) -> Restoration:
         mapping: dict[str, str] = {}
         try:
-            if not _is_restorable_mime(mime):
-                return
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping)
             if not mapping:
-                return
-            await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
+                return Restoration()
+            return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
         except (ValueError, TypeError, RecursionError, zlib.error, zstd_codec.ZstdError):
             LOG.warning("DLP could not decode the response")
+            return Restoration(decode_errors=1)
         finally:
-            flow_mapping.clear()
             mapping.clear()
 
     async def response(self, flow: http.HTTPFlow) -> None:
+        owned = bool(flow.metadata.pop(PROTECTED_FLOW, False))
         flow_mapping = self.mappings.pop(flow.id, None)
-        if flow_mapping is None:
+        if not owned and flow_mapping is None:
             return
         response = flow.response
-        if response is None or response.stream:
-            _clear_stream_mapping(response)
-            flow_mapping.clear()
-            return
-        await self._restore_flow_response(response, flow_mapping)
+        mime = content_type(response) if response is not None else ""
+        result = Restoration()
+        try:
+            if response is not None:
+                result = await self._response_result(response, mime, flow_mapping)
+        finally:
+            if flow_mapping is not None:
+                flow_mapping.clear()
+            if owned:
+                self.stats.end_flow()
+            await self.stats.record_terminal_async(mime, result)
+
+    async def _response_result(
+        self, response: http.Response, mime: str, mapping: dict[str, str] | None,
+    ) -> Restoration:
+        if response.stream:
+            return _finish_stream(response)
+        if mapping is not None and _is_restorable_mime(mime):
+            return await self._restore_flow_response(response, mime, mapping)
+        return Restoration()
 
     def error(self, flow: http.HTTPFlow) -> None:
-        mapping = self.mappings.pop(flow.id, None)
-        if mapping is not None:
-            mapping.clear()
-        _clear_stream_mapping(flow.response)
+        tracked = flow.id in self.mappings
+        if self._discard_protection(flow) or tracked:
+            response = flow.response
+            mime = content_type(response) if tracked and response is not None else ""
+            self.stats.record_terminal(mime, _finish_stream(response))
 
 
 addons = [DLP()]

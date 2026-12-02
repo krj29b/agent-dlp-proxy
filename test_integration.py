@@ -345,7 +345,7 @@ def child_environment(
         if key in allowed
     }
     env.update(
-        PYTHONPATH=str(SOURCE.parent), DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
+        PYTHONPATH=str(SOURCE.parent), PYTHONUNBUFFERED="1", DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
         DLP_TEST_PROVIDER_PORT=str(provider_port), DLP_POLICY_FILE=str(policy),
         HEADROOM_WORKSPACE_DIR=str(folder / "headroom"), HEADROOM_CONFIG_DIR=str(folder / "headroom-config"),
         HF_HOME=str(folder / "models"),
@@ -458,6 +458,7 @@ def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
     mode: Mode = Mode.COMBINED, trusted_upstream: bool = True, protocol_probe: bool = False,
     routes_file: Path | None = None, token_fixture: bool = False,
+    policy_file: Path | None = None,
     responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
     extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
 ) -> Iterator[RunningStack]:
@@ -476,7 +477,9 @@ def running_stack(
         with patch.object(stack, "STATE", config.state_dir / "processes.json"):
             processes: list[tuple[str, int, Popen[bytes]]] = []
             try:
-                env = child_environment(folder, config, provider.server_port, upstream_timeout_seconds, host_map=host_map)
+                env = child_environment(
+                    folder, config, provider.server_port, upstream_timeout_seconds, policy_file=policy_file, host_map=host_map,
+                )
                 configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
                 processes = stack.launch_services(
@@ -652,6 +655,62 @@ class FullStackTests(unittest.TestCase):
             self.assertEqual(len(placeholders), len(cases) + 1)
             self.assertEqual(len(set(placeholders)), 1)
             self._assert_stateful_multi_turn_restoration(services, placeholders[0])
+
+    def test_extended_stats_from_loopback_json_and_sse(self) -> None:
+        literal = "synthetic-project-literal"
+        model = "synthetic-private-model"
+        query = "synthetic-private-query"
+        with tempfile.TemporaryDirectory() as temp:
+            policy = Path(temp) / "policy.toml"
+            policy.write_text(f'[deny_terms]\nPROJECT = ["{literal}"]\n', encoding="utf-8")
+            with running_stack(mode=Mode.DLP_ONLY, policy_file=policy) as services:
+                self._send_stats_fixtures(services, literal, model, query)
+                path = services.folder / "logs" / "dlp-stats.json"
+                raw, saved = self._await_stats_snapshot(path)
+                with redirect_stdout(output := StringIO()):
+                    self.assertEqual(agent_dlp.main([
+                        "--mode", "dlp-only", "--state-dir", str(path.parent), "stats", "--json",
+                    ]), 0)
+                report = json.loads(output.getvalue())["dlp"]
+                self.assertEqual(report["stats_schema_version"], 2)
+                self.assertEqual(report["policy"]["deny_terms_count"], 1)
+                self.assertEqual(report["vault"]["minted_total"], 2)
+                self.assertEqual(report["vault"]["reused_total"], 1)
+                self.assertEqual(report["requests"], 2)
+                self.assertEqual(report["restoration"], saved["restoration"])
+                self.assertEqual(report["restoration"], {
+                    "responses_json": 1, "responses_sse": 1, "placeholders_restored_total": 3,
+                    "fallbacks": {"decode_error": 0, "sse_abort": 0},
+                })
+                self.assertIn("generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", report["by_endpoint"])
+                for content in (raw, output.getvalue()):
+                    for private in (CANARY, literal, model, query):
+                        self.assertNotIn(private, content)
+
+    def _send_stats_fixtures(self, services: RunningStack, literal: str, model: str, query: str) -> None:
+        gemini = ProviderCase(
+            "generativelanguage.googleapis.com", f"/v1beta/models/{model}:generateContent?key={query}",
+            {"contents": [{"role": "user", "parts": [{"text": f"{CANARY} {literal}"}]}]},
+        )
+        streaming = provider_cases(CANARY)[0]
+        streaming.body["stream"] = True
+        for case in (gemini, streaming):
+            status, body = services.request(case)
+            self.assertEqual(status, 200)
+            self.assertIn(CANARY.encode(), body)
+        upstream = json.dumps(services.provider.requests())
+        self.assertNotIn(CANARY, upstream)
+        self.assertNotIn(literal, upstream)
+
+    def _await_stats_snapshot(self, path: Path) -> tuple[str, dict[str, Any]]:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            raw = path.read_text(encoding="utf-8")
+            snapshot = json.loads(raw)
+            if snapshot["requests"] == 2 and snapshot["in_flight"] == 0:
+                return raw, snapshot
+            time.sleep(0.05)
+        raise AssertionError("DLP statistics did not record terminal cleanup")
 
     def _assert_stateful_multi_turn_restoration(self, services: RunningStack, expected_placeholder: str) -> None:
         turn1 = provider_cases(CANARY)[0]

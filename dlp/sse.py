@@ -127,19 +127,28 @@ def dump(payload: Any) -> bytes:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
-def restore(text: str, mapping: dict[str, str], *, json_escaped: bool = False) -> str:
+@dataclass
+class ReplacementCount:
+    total: int = 0
+
+
+def restore(
+    text: str, mapping: dict[str, str], *, json_escaped: bool = False, count: ReplacementCount | None = None,
+) -> str:
     if _MASK_PREFIX not in text:
         return text
-    if not json_escaped:
+    if not json_escaped and count is None:
         return TOKEN.sub(lambda match: mapping.get(match[0], match[0]), text)
 
-    def replace_escaped(match: re.Match[str]) -> str:
+    def replace(match: re.Match[str]) -> str:
         original = mapping.get(match[0])
         if original is None:
             return match[0]
-        return json.dumps(original, ensure_ascii=False)[1:-1]
+        if count is not None:
+            count.total += 1
+        return json.dumps(original, ensure_ascii=False)[1:-1] if json_escaped else original
 
-    return TOKEN.sub(replace_escaped, text)
+    return TOKEN.sub(replace, text)
 
 
 def _walk_dict(
@@ -176,6 +185,7 @@ def restore_json(
     mapping: dict[str, str],
     *,
     skip_fields: frozenset[tuple[int, str]] = frozenset(),
+    count: ReplacementCount | None = None,
 ) -> Any:
     if not mapping:
         return payload
@@ -187,10 +197,10 @@ def restore_json(
             try:
                 decoded = json.loads(text)
             except ValueError:
-                return restore(text, mapping)
-            restored = restore_json(decoded, mapping)
+                return restore(text, mapping, count=count)
+            restored = restore_json(decoded, mapping, count=count)
             return text if restored == decoded else dump(restored).decode()
-        return restore(text, mapping)
+        return restore(text, mapping, count=count)
 
     return _walk_all(payload, transform, skip_fields)
 
@@ -200,11 +210,12 @@ def _restore_non_slot_payload(
     slots: list[DeltaSlot],
     mapping: dict[str, str],
     raw: bytes,
+    count: ReplacementCount,
 ) -> Any:
     if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
         return payload
     skip_fields = frozenset((id(slot.target), slot.field) for slot in slots)
-    return restore_json(payload, mapping, skip_fields=skip_fields)
+    return restore_json(payload, mapping, skip_fields=skip_fields, count=count)
 
 
 def _has_sorted_prefix(sorted_keys: Sequence[str], tail: str) -> bool:
@@ -234,6 +245,7 @@ def split_safe_and_hold(
     *,
     json_escaped: bool = False,
     sorted_keys: Sequence[str] | None = None,
+    count: ReplacementCount | None = None,
 ) -> tuple[str, str]:
     """Split text into a safe restored prefix and any trailing proper prefix of a mapping key."""
     if not text or not mapping:
@@ -247,8 +259,8 @@ def split_safe_and_hold(
             break
         idx = text.find("[", idx + 1)
     if hold_at == -1:
-        return restore(text, mapping, json_escaped=json_escaped), ""
-    return restore(text[:hold_at], mapping, json_escaped=json_escaped), text[hold_at:]
+        return restore(text, mapping, json_escaped=json_escaped, count=count), ""
+    return restore(text[:hold_at], mapping, json_escaped=json_escaped, count=count), text[hold_at:]
 
 
 def _extract_anthropic(payload: dict[str, Any]) -> list[DeltaSlot]:
@@ -555,6 +567,13 @@ class SSE:
         self.pending: dict[ChannelKey, PendingBuffer] = {}
         self.pending_bytes = 0
         self.last_sep = b"\n\n"
+        self._replacements = ReplacementCount()
+        self.decode_fallbacks: int = 0
+        self.aborted: bool = False
+
+    @property
+    def restored_placeholders(self) -> int:
+        return self._replacements.total
 
     def __call__(self, chunk: bytes) -> bytes:
         if self.failed:
@@ -562,36 +581,43 @@ class SSE:
         self.buffer.extend(chunk)
         events: list[bytes] = []
         start = 0
+        before = (self.restored_placeholders, self.decode_fallbacks)
         while match := self.delimiter.search(self.buffer, self.search_from):
             if match.start() - start > MAX_BODY:
-                return self.abort()
+                return self._discard_chunk(before)
             self.last_sep = match[0]
             events.append(self.event(bytes(self.buffer[start:match.start()]), match[0]))
             if self.failed:
-                return b""
+                return self._discard_chunk(before)
             events.append(match[0])
             start = self.search_from = match.end()
         del self.buffer[:start]
         self.search_from = max(0, len(self.buffer) - 3)
         if len(self.buffer) > MAX_BODY:
-            return self.abort()
+            return self._discard_chunk(before)
         if not chunk:
             events.extend(self._flush_channels(list(self.pending), self.last_sep))
             events.append(bytes(self.buffer))
-            self.buffer.clear()
-            self._clear_pending()
-            self.mapping.clear()
-            self._sorted_keys = ()
+            self.clear()
         return b"".join(events)
+
+    def _discard_chunk(self, before: tuple[int, int]) -> bytes:
+        self._replacements.total, self.decode_fallbacks = before
+        return b"" if self.failed else self.abort()
 
     def abort(self, reason: str = "DLP stopped processing an oversized SSE event") -> bytes:
         self.failed = True
+        self.aborted = True
+        self.clear()
+        LOG.warning(reason)
+        return b""
+
+    def clear(self) -> None:
         self.buffer.clear()
         self._clear_pending()
         self.mapping.clear()
         self._sorted_keys = ()
-        LOG.warning(reason)
-        return b""
+        self.search_from = 0
 
     def _pop_pending(self, channel: ChannelKey) -> PendingBuffer | None:
         pending = self.pending.pop(channel, None)
@@ -623,12 +649,14 @@ class SSE:
             pending = self._pop_pending(channel)
             if pending is None or not pending.held:
                 continue
-            restored = restore(pending.held, self.mapping, json_escaped=pending.json_escaped)
+            count = ReplacementCount()
+            restored = restore(pending.held, self.mapping, json_escaped=pending.json_escaped, count=count)
             payload = pending.flush_template.build_payload(restored)
             flushed.append(pending.event_header + b"data: " + dump(payload) + sep)
+            self._replacements.total += count.total
         return flushed
 
-    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes) -> bool:
+    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes, count: ReplacementCount) -> bool:
         for slot in slots:
             prev = self._pop_pending(slot.channel)
             combined = (prev.held if prev is not None else "") + slot.text
@@ -638,9 +666,10 @@ class SSE:
                 self.max_key_len,
                 json_escaped=slot.json_escaped,
                 sorted_keys=self._sorted_keys,
+                count=count,
             )
             if slot.flush_after and held:
-                safe += restore(held, self.mapping, json_escaped=slot.json_escaped)
+                safe += restore(held, self.mapping, json_escaped=slot.json_escaped, count=count)
                 held = ""
             slot.set_text(safe)
             if held and not self._store_pending(slot, held, event_header):
@@ -676,13 +705,40 @@ class SSE:
         raw: bytes,
         sep: bytes,
     ) -> tuple[bytes, bytes] | None:
-        if not self._process_slots(slots, _extract_event_header(lines)):
+        count = ReplacementCount()
+        if not self._process_slots(slots, _extract_event_header(lines), count):
             return None
         handled = {slot.channel for slot in slots}
         remaining = [ch for ch in _flush_channels_for_payload(payload, list(self.pending)) if ch not in handled]
         prefix_bytes = b"".join(self._flush_channels(remaining, sep))
-        restored_payload = _restore_non_slot_payload(payload, slots, self.mapping, raw)
-        return prefix_bytes, dump(restored_payload)
+        restored_payload = _restore_non_slot_payload(payload, slots, self.mapping, raw, count)
+        transformed = dump(restored_payload)
+        self._replacements.total += count.total
+        return prefix_bytes, transformed
+
+    def _transform_plain_event(self, payload: Any, raw: bytes) -> bytes | None:
+        if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
+            return None
+        count = ReplacementCount()
+        try:
+            transformed = dump(restore_json(payload, self.mapping, count=count))
+        except (ValueError, RecursionError):
+            self.decode_fallbacks += 1
+            return None
+        self._replacements.total += count.total
+        return transformed
+
+    def _render_slot_event(
+        self, payload: dict[str, Any], lines: list[bytes], slots: list[DeltaSlot], raw: bytes, sep: bytes,
+    ) -> tuple[bytes, bytes] | None:
+        before = self.restored_placeholders
+        try:
+            return self._transform_slot_event(payload, lines, slots, raw, sep)
+        except (ValueError, RecursionError):
+            self._replacements.total = before
+            self._clear_pending()
+            self.decode_fallbacks += 1
+            return None
 
     def _transform_json_event(
         self,
@@ -695,20 +751,18 @@ class SSE:
         try:
             payload = json.loads(raw)
         except (ValueError, RecursionError):
+            self.decode_fallbacks += 1
             return event
         slots = extract_delta_slots(payload)
         if slots:
-            result = self._transform_slot_event(payload, lines, slots, raw, sep)
+            result = self._render_slot_event(payload, lines, slots, raw, sep)
             if result is None:
-                return b""
+                return b"" if self.failed else event
             prefix_bytes, transformed = result
         else:
             prefix_bytes = b"".join(self._flush_channels(_flush_channels_for_payload(payload, list(self.pending)), sep))
-            if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
-                return prefix_bytes + event
-            try:
-                transformed = dump(restore_json(payload, self.mapping))
-            except (ValueError, RecursionError):
+            transformed = self._transform_plain_event(payload, raw)
+            if transformed is None:
                 return prefix_bytes + event
         lines[data[0][0]] = b"data: " + transformed
         for index, _ in reversed(data[1:]):

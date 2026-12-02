@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import replace
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -603,10 +604,12 @@ def _log_lines(*paths: Path) -> Iterator[str]:
             continue
 
 
-def render_table(headers, rows, align_right=()):
+def render_table(
+    headers: Sequence[str], rows: Sequence[Sequence[str]], align_right: Collection[int] = (),
+) -> tuple[list[str], str]:
     widths = [max(len(header), *(len(row[i]) for row in rows)) for i, header in enumerate(headers)]
 
-    def fmt(row):
+    def fmt(row: Sequence[str]) -> str:
         return "  ".join(
             cell.rjust(width) if i in align_right else cell.ljust(width)
             for i, (cell, width) in enumerate(zip(row, widths, strict=True))
@@ -616,34 +619,45 @@ def render_table(headers, rows, align_right=()):
     return [fmt(headers), rule, *(fmt(row) for row in rows)], rule
 
 
-def format_headroom_stats(entries):
-    headers = ("Service", "Port", "Source", "Reqs", "Comp", "Tokens In", "Saved", "Ratio", "Saved $")
-    rows = []
-    total_req = total_comp = total_before = total_saved = 0
-    total_usd = 0.0
+type HeadroomEntry = tuple[str, int, dict[str, Any] | None]
+
+
+def _headroom_report(entries: Sequence[HeadroomEntry]) -> dict[str, Any]:
+    services: dict[str, dict[str, Any]] = {}
+    totals: dict[str, Any] = dict.fromkeys(("requests", "compressed", "tokens_before", "tokens_saved", "saved_usd"), 0)
     for name, port, item in entries:
         if item is None:
-            rows.append((name, str(port), "offline", "-", "-", "-", "-", "-", "-"))
+            services[name] = {"port": port, "source": "offline", **dict.fromkeys(totals), "compression_pct": None}
             continue
-        usd = float(item.get("saved_usd", 0.0))
-        total_req += item["requests"]
-        total_comp += item["compressed"]
-        total_before += item["tokens_before"]
-        total_saved += item["tokens_saved"]
-        total_usd += usd
-        rows.append((
-            name, str(port), item["source"], str(item["requests"]), str(item["compressed"]),
-            str(item["tokens_before"]), str(item["tokens_saved"]),
-            f"{item['compression_pct']:.2f}%", f"${usd:.4f}",
-        ))
-    total_pct = (total_saved * 100.0 / total_before) if total_before else 0.0
-    rows.append((
-        "total", "", "", str(total_req), str(total_comp),
-        str(total_before), str(total_saved), f"{total_pct:.2f}%", f"${total_usd:.4f}",
-    ))
+        services[name] = {"port": port, **item, "saved_usd": float(item.get("saved_usd", 0.0))}
+        for field in totals:
+            totals[field] += services[name].get(field, 0)
+    before = totals["tokens_before"]
+    totals["compression_pct"] = totals["tokens_saved"] * 100.0 / before if before else 0.0
+    return {"services": services, "totals": totals}
+
+
+def _headroom_row(name: str, item: dict[str, Any]) -> tuple[str, ...]:
+    if item.get("source") == "offline":
+        return (name, str(item["port"]), "offline", "-", "-", "-", "-", "-", "-")
+    return (
+        name, str(item.get("port", "")), item.get("source", ""), str(item["requests"]),
+        str(item["compressed"]), str(item["tokens_before"]), str(item["tokens_saved"]),
+        f"{item['compression_pct']:.2f}%", f"${item.get('saved_usd', 0.0):.4f}",
+    )
+
+
+def _render_headroom(report: dict[str, Any]) -> list[str]:
+    headers = ("Service", "Port", "Source", "Reqs", "Comp", "Tokens In", "Saved", "Ratio", "Saved $")
+    rows = [_headroom_row(name, item) for name, item in report["services"].items()]
+    rows.append(_headroom_row("total", report["totals"]))
     table, rule = render_table(headers, rows, align_right={1, 3, 4, 5, 6, 7, 8})
     table.insert(-1, rule)
     return ["Headroom", *table]
+
+
+def format_headroom_stats(entries: Sequence[HeadroomEntry]) -> list[str]:
+    return _render_headroom(_headroom_report(entries))
 
 
 MAX_DISPLAY_TOKENS = 2
@@ -675,60 +689,249 @@ def format_recent_redactions(events: list[dict[str, Any]], *, limit: int = 8) ->
     return ["", "Recent Redactions", *table]
 
 
-def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: int = 8) -> list[str]:
-    if not path.is_file():
-        return ["DLP", "No stats file (logs/dlp-stats.json)"]
+DLP_COUNTS = ("requests", "requests_with_redactions", "rejected", "blocked", "secrets_total", "redactions_total")
+
+
+def _read_dlp_report(path: Path, recent_limit: int) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        raise RuntimeError(f"DLP statistics file is unreadable or corrupt ({path.name}).") from None
+        return _dlp_report(data, recent_limit)
+    except FileNotFoundError:
+        return {"available": False}
+    except (OSError, ValueError, RecursionError, OverflowError):
+        raise RuntimeError("DLP statistics file is unreadable or corrupt (dlp-stats.json).") from None
+
+
+def _dlp_counts(data: dict[str, Any]) -> dict[str, int]:
+    counts = {key: data.get(key, 0) for key in DLP_COUNTS}
+    if any(type(value) is not int or value < 0 for value in counts.values()):
+        raise ValueError
+    return counts
+
+
+def _dlp_report(data: object, recent_limit: int) -> dict[str, Any]:
     if not isinstance(data, dict):
-        raise RuntimeError(f"DLP statistics file is unreadable or corrupt ({path.name}).")
-    headers = ("Reqs", "Masked", "415", "422", "Secrets", "Redactions")
-    row = (
-        str(data.get("requests", 0)),
-        str(data.get("requests_with_redactions", 0)),
-        str(data.get("rejected", 0)),
-        str(data.get("blocked", 0)),
-        str(data.get("secrets_total", 0)),
-        str(data.get("redactions_total", 0)),
-    )
-    table, _ = render_table(headers, [row], align_right={0, 1, 2, 3, 4, 5})
-    by_kind = data.get("by_kind", {})
-    categories = ", ".join(f"{kind}={count}" for kind, count in sorted(by_kind.items())) or "none"
-    by_reason = data.get("rejected_by_reason", {})
-    reason_lines = (
-        [f"415 reasons: {', '.join(f'{reason}={count}' for reason, count in sorted(by_reason.items()))}"]
-        if by_reason else []
-    )
-    recent = format_recent_redactions(data.get("recent", []), limit=recent_limit)
-    return ["DLP", *table, f"Categories: {categories}", *reason_lines, *recent]
+        raise ValueError
+    version = data.get("schema_version", 1)
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError
+    recent = data.get("recent", [])
+    if not _valid_recent(recent):
+        raise ValueError
+    return {
+        "available": True, "stats_schema_version": version, **_dlp_counts(data),
+        "by_kind": _counter_map(data.get("by_kind", {})),
+        "rejected_by_reason": _counter_map(data.get("rejected_by_reason", {})),
+        "recent": [_project_event(event) for event in recent[-recent_limit:]] if recent_limit else [],
+        **_dlp_extensions(data),
+    }
 
 
-def _probe_headroom_entry(name: str, port: int, config: RuntimeConfig) -> tuple[str, int, dict[str, Any] | None]:
+def _counter_map(value: object) -> dict[str, int]:
+    if not isinstance(value, dict) or any(type(count) is not int or count < 0 for count in value.values()):
+        raise ValueError
+    return value
+
+
+def _project_event(event: dict[str, Any]) -> dict[str, Any]:
+    return {key: event[key] for key in ("ts", "endpoint", "total", "by_kind", "tokens") if key in event}
+
+
+def _valid_recent(recent: object) -> bool:
+    return isinstance(recent, list) and all(_valid_event(event) for event in recent)
+
+
+def _valid_event(event: object) -> bool:
+    if not isinstance(event, dict):
+        return False
+    tokens = event.get("tokens", [])
+    _counter_map(event.get("by_kind", {}))
+    return (
+        isinstance(tokens, list) and all(isinstance(token, str) for token in tokens)
+        and _valid_stat(event.get("total", 0), int)
+        and isinstance(event.get("endpoint", ""), str)
+        and isinstance(event.get("ts", ""), str)
+    )
+
+
+DLP_RECORDS: dict[str, dict[str, Any]] = {
+    "blocked_by_status": dict.fromkeys(("413", "422", "503"), int),
+    "vault": {
+        **dict.fromkeys(("entries", "capacity", "minted_total", "reused_total", "evictions_total"), int),
+        "occupancy_pct": float,
+    },
+    "restoration": {
+        **dict.fromkeys(("responses_sse", "responses_json", "placeholders_restored_total"), int),
+        "fallbacks": {"decode_error": int, "sse_abort": int},
+    },
+    "performance": {
+        "bytes_scanned_total": int,
+        "scan_latency_ms": {"count": int, "avg": float, "p95": float, "max": float},
+        "span_cache": {**dict.fromkeys(("hits", "misses", "entries", "capacity"), int), "hit_rate_pct": float},
+    },
+    "policy": {
+        "fingerprint_prefix": str,
+        **dict.fromkeys(("deny_terms_count", "internal_domains_count", "allow_terms_count"), int),
+        **dict.fromkeys(("mask_local_usernames", "mask_private_ips", "prose_ner_enabled"), bool),
+    },
+}
+
+
+def _project_stat(value: Any, shape: Any) -> Any:
+    if isinstance(shape, dict):
+        if not isinstance(value, dict):
+            raise ValueError
+        return {key: _project_stat(value.get(key), field_type) for key, field_type in shape.items()}
+    if not _valid_stat(value, shape):
+        raise ValueError
+    return value
+
+
+def _valid_stat(value: Any, shape: type) -> bool:
+    if shape is float:
+        return type(value) in (float, int) and math.isfinite(value) and value >= 0
+    return type(value) is shape and (shape is not int or value >= 0)
+
+
+def _dlp_extensions(data: dict[str, Any]) -> dict[str, Any]:
+    shapes = {**DLP_RECORDS, "started_at": str, "uptime_seconds": int, "in_flight": int}
+    out = {key: _project_stat(value, shape) if (value := data.get(key)) is not None else None
+           for key, shape in shapes.items()}
+    endpoints = data.get("by_endpoint")
+    if endpoints is not None and not isinstance(endpoints, dict):
+        raise ValueError
+    endpoint_shape = dict.fromkeys(("requests", "masked", "redactions"), int)
+    out["by_endpoint"] = (
+        {label: _project_stat(row, endpoint_shape) for label, row in endpoints.items()}
+        if endpoints is not None else None
+    )
+    return out
+
+def _dlp_summary(data: dict[str, Any]) -> str:
+    fields = []
+    if (uptime := data["uptime_seconds"]) is not None:
+        minutes, seconds = divmod(uptime, 60)
+        fields.append(f"uptime {minutes}m {seconds:02d}s")
+    if data["in_flight"] is not None:
+        fields.append(f"in-flight {data['in_flight']}")
+    if policy := data["policy"]:
+        fields.append(
+            f"policy {policy['fingerprint_prefix']}: {policy['deny_terms_count']} deny, "
+            f"{policy['internal_domains_count']} domains, {policy['allow_terms_count']} allow"
+        )
+    return f"DLP ({' | '.join(fields)})" if fields else "DLP"
+
+
+def _dlp_details(data: dict[str, Any]) -> list[str]:
+    lines = []
+    if vault := data["vault"]:
+        reuse = vault["reused_total"] / max(1, vault["reused_total"] + vault["minted_total"])
+        lines.append(
+            f"Vault: {vault['entries']} / {vault['capacity']} ({vault['occupancy_pct']:.2f}%) | "
+            f"reused {vault['reused_total']}, minted {vault['minted_total']} ({reuse:.1%} reuse)\n"
+            f"  Evictions: {vault['evictions_total']}"
+        )
+    if restoration := data["restoration"]:
+        fallbacks = restoration["fallbacks"]
+        lines.append(
+            f"Restoration: {restoration['responses_sse']} SSE, {restoration['responses_json']} JSON | "
+            f"{restoration['placeholders_restored_total']} placeholders restored\n"
+            f"  Fallbacks: {fallbacks['decode_error']} decode, {fallbacks['sse_abort']} SSE abort"
+        )
+    if performance := data["performance"]:
+        latency, cache = performance["scan_latency_ms"], performance["span_cache"]
+        lines.append(
+            f"Performance: {performance['bytes_scanned_total']:,} bytes scanned | "
+            f"scan avg {latency['avg']:.1f}ms, p95 {latency['p95']:.1f}ms, max {latency['max']:.1f}ms\n"
+            f"  Span cache: {cache['hit_rate_pct']:.1f}% ({cache['hits']}/{cache['hits'] + cache['misses']})"
+        )
+    return lines
+
+
+def _render_dlp(data: dict[str, Any]) -> list[str]:
+    if not data["available"]:
+        return ["DLP", "No stats file (logs/dlp-stats.json)"]
+    statuses = data["blocked_by_status"] or {}
+    headers = ("Reqs", "Masked", "415", "413", "422", "503", "Blocked", "Secrets", "Redactions")
+    values = (
+        data["requests"], data["requests_with_redactions"], data["rejected"],
+        *(statuses.get(status, "-") for status in ("413", "422", "503")),
+        data["blocked"], data["secrets_total"], data["redactions_total"],
+    )
+    table, _ = render_table(headers, [tuple(map(str, values))], align_right=range(len(headers)))
+    categories = _format_counts(data["by_kind"]) or "none"
+    lines = [_dlp_summary(data), *table, f"Categories: {categories}"]
+    if reasons := _format_counts(data["rejected_by_reason"]):
+        lines.append(f"415 reasons: {reasons}")
+    lines.extend(_dlp_details(data))
+    if endpoints := data["by_endpoint"]:
+        rows = [(label, str(row["requests"]), str(row["masked"]), str(row["redactions"]))
+                for label, row in sorted(endpoints.items())]
+        endpoint_table, _ = render_table(("Endpoint", "Reqs", "Masked", "Redactions"), rows, align_right=(1, 2, 3))
+        lines.extend(["", "Endpoints", *endpoint_table])
+    return lines + format_recent_redactions(data["recent"], limit=len(data["recent"]))
+
+
+def _format_counts(values: dict[str, int]) -> str:
+    return ", ".join(f"{key}={count}" for key, count in sorted(values.items()))
+
+
+def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: int = 8) -> list[str]:
+    return _render_dlp(_read_dlp_report(path, recent_limit))
+
+
+def _probe_headroom_entry(name: str, port: int, config: RuntimeConfig) -> HeadroomEntry:
     return (name, port, headroom_live_stats(port) or headroom_log_stats(name, config))
 
 
-def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
-    lines = [config.mode.summary]
+def _collect_stats(recent_limit: int, config: RuntimeConfig) -> dict[str, Any]:
+    dlp = _read_dlp_report(config.stats_file, recent_limit) if config.mode.dlp_enabled else None
+    headroom = None
     if config.mode.uses_headroom:
         items = list(config.headroom.items())
         with ThreadPoolExecutor(max_workers=len(items)) as pool:
             entries = list(pool.map(lambda item: _probe_headroom_entry(item[0], item[1], config), items))
-        lines.extend(["", *format_headroom_stats(entries)])
-    if config.mode.dlp_enabled:
-        lines.extend(["", *format_dlp_stats(config.stats_file, recent_limit=recent_limit)])
+        headroom = _headroom_report(entries)
+    return {
+        "schema_version": 1, "mode": config.mode.value, "dlp_enabled": config.mode.dlp_enabled,
+        "uses_headroom": config.mode.uses_headroom, "headroom": headroom, "dlp": dlp,
+    }
+
+
+def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
+    report = _collect_stats(recent_limit, config)
+    lines = [config.mode.summary]
+    if report["headroom"] is not None:
+        lines.extend(["", *_render_headroom(report["headroom"])])
+    if report["dlp"] is not None:
+        lines.extend(["", *_render_dlp(report["dlp"])])
     return "\n".join(lines)
 
 
-def stats(watch: float | None = None, *, recent: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+class StatsUsageError(RuntimeError):
+    """A statistics option has an invalid value."""
+
+
+def validate_stats_options(watch: float | None, recent: int, json_output: bool) -> None:
+    if json_output and watch is not None:
+        raise StatsUsageError("--json cannot be combined with --watch")
     if recent < 0:
-        raise RuntimeError("--recent must be 0 or greater")
+        raise StatsUsageError("--recent must be 0 or greater")
+    if watch is not None and (not math.isfinite(watch) or watch <= 0):
+        raise StatsUsageError("--watch interval must be a positive finite number")
+
+
+def stats(
+    watch: float | None = None, *, recent: int = 8, config: RuntimeConfig = DEFAULT_CONFIG,
+    json_output: bool = False,
+) -> None:
+    validate_stats_options(watch, recent, json_output)
+    if json_output:
+        print(json.dumps(_collect_stats(recent, config), allow_nan=False))
+        return
     if watch is None:
         print(format_stats_snapshot(recent_limit=recent, config=config))
         return
-    if watch <= 0:
-        raise RuntimeError("--watch interval must be greater than 0")
     clear = "\x1b[2J\x1b[H" if sys.stdout.isatty() else ""
     try:
         while True:
@@ -748,7 +951,7 @@ def _print_agent_env(config: RuntimeConfig, output_format: str) -> None:
 
 def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
     if args.action == "stats":
-        stats(watch=args.watch, recent=args.recent, config=config)
+        stats(watch=args.watch, recent=args.recent, config=config, json_output=args.json)
         return
     launch_output = args.agent_env or ("text" if args.action == "agent-env" else None)
     if launch_output and not config.mode.dlp_enabled:
@@ -778,6 +981,7 @@ def _legacy_agent_env(action: str, config: RuntimeConfig) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("start", "stop", "ensure", "stats", "agent-env"))
+    parser.add_argument("--json", action="store_true", help="Print versioned JSON (stats action only)")
     parser.add_argument("--agent-env", nargs="?", const="text", choices=("text", "json"), help=argparse.SUPPRESS)
     parser.add_argument(
         "--watch", nargs="?", const=2.0, type=float, metavar="SECONDS",
@@ -790,7 +994,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.agent_env and args.action not in ("ensure", "agent-env"):
         parser.error("--agent-env requires ensure or agent-env")
+    if args.json and args.action != "stats":
+        parser.error("--json requires stats")
     try:
+        if args.action == "stats":
+            validate_stats_options(args.watch, args.recent, args.json)
         _legacy_action(args, load_runtime_config())
+    except StatsUsageError as exc:
+        parser.exit(2, f"{exc}\n")
     except RuntimeError as exc:
         parser.exit(1, f"{exc}\n")
