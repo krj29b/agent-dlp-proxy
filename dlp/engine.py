@@ -5,7 +5,7 @@ from collections.abc import Callable
 import hashlib
 import secrets
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 from dlp.pii import scan_pii
 from dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
@@ -13,33 +13,131 @@ from dlp.secrets import scan_secrets
 from dlp.types import PRIO_LITERAL, Span, TOKEN, apply_spans, resolve_spans
 
 
-SKIP = frozenset({
-    "role", "type", "model", "id", "tool_use_id", "tool_call_id", "name", "mimeType",
-    "tool_choice", "call_id", "status", "prompt_cache_key", "encrypted_content",
-    "service_tier", "truncation", "include", "previous_response_id", "conversation_id",
-    "cache_control", "stop_reason", "finish_reason", "object", "created_at", "usage", "effort", "verbosity",
-    "client_metadata", "internal_chat_message_metadata_passthrough", "access_programs", "reasoning",
+type WalkContext = Literal["root", "envelope", "tool_def", "schema", "config", "payload"]
+
+ROOT_SKIP = frozenset({
+    "model", "id", "object", "service_tier", "truncation", "prompt_cache_key",
+    "previous_response_id", "conversation_id", "tool_choice", "status",
+    "stop_reason", "finish_reason", "effort", "verbosity", "mimeType",
 })
+ENVELOPE_SKIP = frozenset({
+    "role", "type", "id", "name", "tool_use_id", "tool_call_id", "call_id",
+    "status", "stop_reason", "finish_reason", "object", "mimeType", "encrypted_content",
+})
+TOOL_DEF_SKIP = frozenset({"type", "name"})
+SCHEMA_SKIP = frozenset({"type"})
+CONFIG_SKIP = frozenset({"type", "name", "effort", "verbosity"})
+
+_CONTEXT_SKIP: dict[WalkContext, frozenset[str]] = {
+    "root": ROOT_SKIP,
+    "envelope": ENVELOPE_SKIP,
+    "tool_def": TOOL_DEF_SKIP,
+    "schema": SCHEMA_SKIP,
+    "config": CONFIG_SKIP,
+    "payload": frozenset(),
+}
+_ROOT_LIST_ENVELOPES = frozenset({"messages", "input", "contents", "system", "choices", "candidates"})
+_ROOT_DICT_ENVELOPES = frozenset({"systemInstruction", "system_instruction"})
+_ROOT_TOOL_DEFS = frozenset({"tools", "functions"})
+_ROOT_CONFIGS = frozenset({
+    "tool_choice", "reasoning", "text", "response_format",
+    "cache_control", "generationConfig", "generation_config",
+})
+_ENVELOPE_LIST_CONTAINERS = frozenset({"content", "parts", "summary", "tool_calls"})
+_ENVELOPE_DICT_CONTAINERS = frozenset({
+    "function", "function_call", "functionCall", "functionResponse",
+    "message", "delta", "inlineData", "fileData", "source", "cache_control",
+})
+_TOOL_DEF_CONTAINERS = frozenset({"function", "functionDeclarations", "function_declarations"})
+_SCHEMA_KEYS = frozenset({"parameters", "input_schema", "schema", "responseSchema", "response_schema"})
+_CONFIG_CONTAINERS = frozenset({"function", "format", "json_schema"})
+
 SECRET_KEYS = frozenset({
-    "password", "passwd", "hasło", "haslo", "api_key", "apikey", "client_secret", "authorization",
+    "password", "passwd", "hasło", "haslo", "api_key", "apikey",
+    "x-api-key", "api-key", "client_secret", "authorization",
 })
 MAX_CACHE = 1024
 MAX_MAPPINGS = 8192
 
 
-def walk(value: Any, transform: Callable[[str, str], str]) -> Any:
+def _root_child_context(key: str, value: Any) -> WalkContext:
+    if isinstance(value, list):
+        if key in _ROOT_LIST_ENVELOPES:
+            return "envelope"
+        return "tool_def" if key in _ROOT_TOOL_DEFS else "payload"
+    if isinstance(value, dict):
+        if key in _ROOT_DICT_ENVELOPES:
+            return "envelope"
+        if key in _ROOT_TOOL_DEFS:
+            return "tool_def"
+        return "config" if key in _ROOT_CONFIGS else "payload"
+    return "payload"
+
+
+def _envelope_child_context(key: str, value: Any) -> WalkContext:
+    if key in _ENVELOPE_LIST_CONTAINERS and isinstance(value, list):
+        return "envelope"
+    if key in _ENVELOPE_DICT_CONTAINERS and isinstance(value, dict):
+        return "envelope"
+    return "payload"
+
+
+def _tool_def_child_context(key: str, value: Any) -> WalkContext:
+    if key in _TOOL_DEF_CONTAINERS and isinstance(value, (list, dict)):
+        return "tool_def"
+    if key in _SCHEMA_KEYS and isinstance(value, dict):
+        return "schema"
+    return "payload"
+
+
+def _config_child_context(key: str, value: Any) -> WalkContext:
+    if not isinstance(value, dict):
+        return "payload"
+    if key in _CONFIG_CONTAINERS:
+        return "config"
+    return "schema" if key in _SCHEMA_KEYS else "payload"
+
+
+def _child_context(context: WalkContext, key: str, value: Any) -> WalkContext:
+    if context == "root":
+        return _root_child_context(key, value)
+    if context == "envelope":
+        return _envelope_child_context(key, value)
+    if context == "tool_def":
+        return _tool_def_child_context(key, value)
+    if context == "config":
+        return _config_child_context(key, value)
+    if context == "schema" and isinstance(value, (dict, list)):
+        return "schema"
+    return "payload"
+
+
+def _walk_entry(
+    key: str,
+    item: Any,
+    transform: Callable[[str, str], str],
+    context: WalkContext,
+    skip: frozenset[str],
+) -> Any:
+    if isinstance(item, str):
+        return item if key in skip else transform(item, key)
+    return _walk(item, transform, _child_context(context, key, item))
+
+
+def _walk(value: Any, transform: Callable[[str, str], str], context: WalkContext) -> Any:
     if isinstance(value, str):
         return transform(value, "")
     if isinstance(value, list):
-        return [walk(item, transform) for item in value]
+        return [_walk(item, transform, context) for item in value]
     if isinstance(value, dict):
-        return {
-            key: item if key in SKIP else (
-                transform(item, key) if isinstance(item, str) else walk(item, transform)
-            )
-            for key, item in value.items()
-        }
+        skip = _CONTEXT_SKIP[context]
+        return {key: _walk_entry(key, item, transform, context, skip) for key, item in value.items()}
     return value
+
+
+def walk(value: Any, transform: Callable[[str, str], str]) -> Any:
+    """Recursively transform JSON string values while skipping only known scalar protocol metadata."""
+    return _walk(value, transform, "root")
 
 
 class Scanner:

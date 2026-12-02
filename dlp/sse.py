@@ -7,7 +7,6 @@ import logging
 import re
 from typing import Any
 
-from dlp.engine import walk
 from dlp.types import TOKEN
 
 
@@ -130,12 +129,25 @@ def restore(text: str, mapping: dict[str, str], *, json_escaped: bool = False) -
     return TOKEN.sub(replace_escaped, text)
 
 
+def _walk_all(value: Any, transform: Callable[[str, str], str]) -> Any:
+    if isinstance(value, str):
+        return transform(value, "")
+    if isinstance(value, list):
+        return [_walk_all(item, transform) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: transform(item, key) if isinstance(item, str) else _walk_all(item, transform)
+            for key, item in value.items()
+        }
+    return value
+
+
 def restore_json(payload: Any, mapping: dict[str, str]) -> Any:
     if not mapping:
         return payload
 
     def transform(text: str, key: str) -> str:
-        if TOKEN.search(text) is None:
+        if "[REDACTED_" not in text or TOKEN.search(text) is None:
             return text
         if key in {"arguments", "input"} and text.lstrip().startswith(("{", "[")):
             try:
@@ -146,7 +158,7 @@ def restore_json(payload: Any, mapping: dict[str, str]) -> Any:
             return text if restored == decoded else dump(restored).decode()
         return restore(text, mapping)
 
-    return walk(payload, transform)
+    return _walk_all(payload, transform)
 
 
 def split_safe_and_hold(
