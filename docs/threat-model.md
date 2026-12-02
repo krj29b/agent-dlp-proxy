@@ -25,6 +25,12 @@ After sanitization in combined mode, the proxy routes the request to its configu
 
 Detectors can miss unfamiliar or encoded values and can redact benign text. Local policy and optional prose NER change the detection scope. This proxy provides no comprehensive enforcement guarantee against deliberate exfiltration or a compromised local account, machine, or dependency.
 
+## Standalone local scanner
+
+`agent-dlp scan` and `agent-dlp sanitize` read a single regular file or stdin. The commands run locally without loading the proxy stack, consulting the CA, or writing proxy telemetry. Optional prose NER uses locally available model files. Windows link and reparse-point checks are best effort because path inspection precedes opening the file. On POSIX, the reader uses `O_NOFOLLOW` where available and verifies the opened descriptor is a regular file.
+
+Scan reports contain categories, line numbers, counts, and fixed diagnostics. Sanitization replaces detected spans with irreversible category markers and writes the buffered result to stdout. Treat sanitized content according to what the detectors can recognize. The caller controls where stdout is sent and whether it is persisted. The local commands cover only the supplied text. Agent traffic protection still depends on proxy configuration and route coverage. See [CLI inputs, reports, and exit codes](../README.md#scanning-local-files-and-stdin).
+
 ## Local diagnostics and verification
 
 The stack writes service logs and DLP statistics locally. Service logs are opened afresh at launch and retain up to two 1 MiB segments per managed service after shutdown. The v2 statistics snapshot records session start time and elapsed seconds, in-flight flows, request outcomes, redaction categories, vault and span-cache counts, scanned bytes and latency, response restoration and fallback counts, and a policy summary containing a 12-character fingerprint prefix, term counts, and flags. The snapshot uses fixed route labels derived from built-in operation templates or static route metadata. Dynamic path segments, query strings, policy literals, raw sensitive values, cache digests, and restoration mappings are excluded.

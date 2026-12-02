@@ -146,6 +146,52 @@ DLP_PROSE_NER=1 bash ./agent-dlp.sh start
 
 You can override the default prose NER models with any HuggingFace token-classification model (including commercial-friendly Apache-2.0/MIT models) via `DLP_PROSE_EN_MODEL` / `DLP_PROSE_PL_MODEL` or `[prose_ner]` in `dlp-policy.toml`.
 
+### Scanning local files and stdin
+
+`agent-dlp scan` reports detections in a single UTF-8 file or on stdin. `agent-dlp sanitize` writes UTF-8 text with detected spans replaced by markers such as `[REDACTED:EMAIL_ADDRESS]`. Both commands work with the stack stopped and use the local DLP policy without requiring a CA or proxy.
+
+```bash
+agent-dlp scan --json config.py
+agent-dlp scan --stdin < input.txt
+agent-dlp --dlp-policy-file team-policy.toml sanitize input.txt > sanitized.txt
+agent-dlp sanitize -- --leading-dash.txt
+```
+
+Use one file path or `--stdin`. Input is limited to 8 MiB and must be strict UTF-8. An optional UTF-8 BOM is removed. File input must be a regular file. Final-component symlinks, Windows reparse points, and input containing NUL bytes are rejected. Sanitization preserves other text and line endings, and the command never rewrites the input file.
+
+Policy selection uses `--dlp-policy-file` (relative to the working directory), then `DLP_POLICY_FILE`, then the optional `dlp_policy_file` key under `[paths]` in the selected runtime TOML. That key is used by the local commands. Relative paths from the environment or TOML resolve from the checkout root. Select the runtime TOML with `--config-file` or `DLP_CONFIG_FILE`; the default is the checkout's optional `agent-dlp.toml`. When there is no policy override, the commands use the optional checkout policy and built-in defaults described above. Explicitly enabled prose NER requires its dependencies and model files to be available locally.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Scan completed with decision `allow`, or sanitization succeeded. |
+| `1` | Scan found data to redact. Reserved for a future policy block in `sanitize`. |
+| `2` | Usage, configuration, policy, or execution error. |
+| `3` | Input cannot be read, is unsupported, or exceeds the size limit. |
+
+`scan --json` writes a single schema v1 report for a completed scan or a scan-time error. Usage and policy-loading errors write a diagnostic to stderr. Here is a report for one detection on line 2.
+
+```json
+{
+  "schema_version": 1,
+  "status": "completed",
+  "decision": "redact",
+  "summary": {
+    "inputs_scanned": 1,
+    "inputs_failed": 0,
+    "findings": 1,
+    "truncated": false
+  },
+  "findings": [
+    {"input_id": "input-1", "category": "EMAIL_ADDRESS", "action": "redact", "line": 2}
+  ],
+  "errors": []
+}
+```
+
+With zero detections, the decision is `allow`. A scan-time error sets `status` to `error` and `decision` to `indeterminate`. Its `errors` array contains a fixed `input_id`, a stable `code`, and a diagnostic `message`. Error codes are `input_too_large`, `invalid_utf8`, `unsupported_file_type`, `symlink_rejected`, `unreadable_input`, and `internal_error`. Reports omit source paths and matched values. The findings array shows up to 10,000 entries. The summary retains the full count and sets `truncated` when entries are omitted.
+
+`sanitize` applies every resolved detection and buffers the result before writing it to stdout. Usage, policy, input, and scanning errors produce a diagnostic on stderr and leave stdout empty. The commands process the supplied text as plain text, so sanitization can change the syntax of structured files. Their coverage depends on the configured detectors and is limited to the supplied input. See the [standalone scanner trust boundary](docs/threat-model.md#standalone-local-scanner).
+
 ### Configuring ports and local paths
 
 Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.

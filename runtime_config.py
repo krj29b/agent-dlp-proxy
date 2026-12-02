@@ -21,7 +21,9 @@ SECTIONS = {
     "proxy": {"port": "proxy_port"},
     "headroom": {"anthropic_port": "anthropic_port", "openai_port": "openai_port", "google_port": "google_port"},
     "lifecycle": {"startup_timeout_seconds": "startup_timeout_seconds", "shutdown_timeout_seconds": "shutdown_timeout_seconds"},
-    "paths": {"state_dir": "state_dir", "ca_dir": "ca_dir", "routes_files": "routes_files"},
+    "paths": {
+        "state_dir": "state_dir", "ca_dir": "ca_dir", "routes_files": "routes_files", "dlp_policy_file": "dlp_policy_file",
+    },
 }
 
 
@@ -194,10 +196,14 @@ def _read_toml(path: Path, explicit: bool) -> dict[str, object]:
         raise ConfigError("The runtime configuration file must be readable UTF-8 TOML.") from None
 
 
-def _flatten(data: Mapping[str, object]) -> dict[str, object]:
+def _check_version(data: Mapping[str, object]) -> None:
     version = data.get("schema_version", 1)
     if type(version) is not int or version != 1:
         raise ConfigError("Runtime configuration schema_version must be 1.")
+
+
+def _flatten(data: Mapping[str, object]) -> dict[str, object]:
+    _check_version(data)
     if data.keys() - (SECTIONS.keys() | {"mode", "schema_version"}):
         raise ConfigError("The runtime configuration contains an unknown top-level setting.")
     result = {"mode": data["mode"]} if "mode" in data else {}
@@ -226,14 +232,36 @@ def _parse_overrides(values: Mapping[str, str]) -> dict[str, object]:
     return result
 
 
+def _config_data(config_file: str | None, env: Mapping[str, str]) -> dict[str, object]:
+    selected = config_file if config_file is not None else env.get("DLP_CONFIG_FILE")
+    path = DEFAULT_CONFIG_FILE if selected is None else _path(selected, "The config file")
+    return _read_toml(path, selected is not None)
+
+
+def local_policy_path(config_file: str | None, policy_file: str | None) -> Path | None:
+    """Resolve the standalone policy selection without loading operational settings."""
+    data = _config_data(config_file, os.environ)
+    _check_version(data)
+    if policy_file is not None:
+        if not policy_file.strip():
+            raise ConfigError("The policy file must be a nonempty path.")
+        return Path(policy_file)
+    if os.getenv("DLP_POLICY_FILE", "").strip():
+        return None  # Let load_policy resolve its usual environment override.
+    paths = data.get("paths", {})
+    if not isinstance(paths, dict):
+        raise ConfigError("Runtime configuration paths must be a table.")
+    if "dlp_policy_file" in paths:
+        return _path(paths["dlp_policy_file"], "paths.dlp_policy_file")
+    return None
+
+
 def load_runtime_config(
     *, config_file: str | None = None, overrides: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> RuntimeConfig:
     env = os.environ if environ is None else environ
-    selected = config_file if config_file is not None else env.get("DLP_CONFIG_FILE")
-    path = DEFAULT_CONFIG_FILE if selected is None else _path(selected, "The config file")
-    file_values = _flatten(_read_toml(path, selected is not None))
+    file_values = _flatten(_config_data(config_file, env))
     env_values = {key: env[name] for key, name in ENV_KEYS.items() if name in env}
     supplied = env_values | dict(overrides or {})
     if supplied.keys() - ENV_KEYS.keys():

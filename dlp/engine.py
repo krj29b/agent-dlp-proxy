@@ -314,7 +314,7 @@ def walk(value: Any, transform: Callable[[str, str], str]) -> Any:
 class Scanner:
     """Code-first DLP scanner with deterministic Layers 1-3 and opt-in Layer 4 prose NER."""
 
-    def __init__(self, policy: Policy | None = None) -> None:
+    def __init__(self, policy: Policy | None = None, *, local_models_only: bool = False) -> None:
         self.policy = policy if policy is not None else load_policy()
         self.lock = Lock()
         self.vault = SessionVault()
@@ -326,7 +326,7 @@ class Scanner:
         if self.policy.prose_ner.enabled:
             from dlp.prose import ProseNerScanner
 
-            self.prose_ner = ProseNerScanner(self.policy.prose_ner)
+            self.prose_ner = ProseNerScanner(self.policy.prose_ner, local_files_only=local_models_only)
 
     def commit_mappings(self, mapping: Mapping[str, str]) -> None:
         self.vault.commit(mapping)
@@ -355,10 +355,11 @@ class Scanner:
         if len(self.sanitize_cache) > MAX_CACHE:
             self.sanitize_cache.popitem(last=False)
 
-    def _detect(self, text: str) -> list[Span]:
+    def detect_text(self, text: str, *, include_literals: bool = False) -> tuple[Span, ...]:
+        """Resolve detections without updating the vault or the span cache."""
         spans = (
             [Span(m.start(), m.end(), "LITERAL", PRIO_LITERAL, 1.0) for m in TOKEN.finditer(text)]
-            if "[REDACTED_" in text
+            if include_literals and "[REDACTED_" in text
             else []
         )
         spans.extend(scan_secrets(text))
@@ -366,7 +367,10 @@ class Scanner:
         spans.extend(scan_policy(text, self._deny_patterns, self._domain_pattern))
         if self.prose_ner is not None:
             spans.extend(self.prose_ner.scan(text))
-        return resolve_spans(text, spans, self.policy.allow_terms)
+        return tuple(resolve_spans(text, spans, self.policy.allow_terms))
+
+    def _detect(self, text: str) -> list[Span]:
+        return list(self.detect_text(text, include_literals=True))
 
     def _resolve_cached(self, text: str) -> list[Span]:
         digest = hashlib.sha256(text.encode("utf-8")).digest()

@@ -11,11 +11,15 @@ from shutil import which
 import subprocess
 import sys
 import tomllib
+from typing import Never
 
-from dlp.policy import PolicyError
-from diagnostics import doctor
-from runtime_config import ENV_KEYS, LOOPBACK, ConfigError, RuntimeConfig, load_runtime_config
-import stack
+from dlp.engine import Scanner
+from dlp.local import (
+    ScanReport, UnsupportedInputError, error_report, format_scan_report, read_bounded_file, read_bounded_stdin,
+    sanitize_text_input, scan_text_input,
+)
+from dlp.policy import PolicyError, load_policy
+from runtime_config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RuntimeConfig, load_runtime_config, local_policy_path
 
 
 NPM_TARGET = re.compile(
@@ -29,10 +33,28 @@ class AgentUnavailable(RuntimeError):
     """The selected agent has no supported executable."""
 
 
+LOCAL_COMMANDS = ("scan", "sanitize")
+LOCAL_USAGE_ERROR = "specify --stdin or one file path. See the command's --help."
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Never:
+        if self.prog.rsplit(" ", 1)[-1] in LOCAL_COMMANDS:
+            message = LOCAL_USAGE_ERROR
+        super().error(message)
+
+
+def _add_local_arguments(command: argparse.ArgumentParser) -> None:
+    source = command.add_mutually_exclusive_group(required=True)
+    source.add_argument("--stdin", action="store_true", help="Read UTF-8 bytes from standard input")
+    source.add_argument("path", nargs="?", help="Read a single local file")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-dlp", description="Manage the local DLP and Headroom stack.")
+    parser = _ArgumentParser(prog="agent-dlp", description="Scan local text or manage the DLP and Headroom stack.")
     parser.add_argument("--version", action="store_true", help="Show the project version")
     parser.add_argument("--config-file", help="Select the runtime configuration TOML file")
+    parser.add_argument("--dlp-policy-file", help="Select the policy TOML file for scan or sanitize")
     for key, variable in ENV_KEYS.items():
         parser.add_argument("--" + key.replace("_", "-"), help=f"Override {variable} and the configuration file")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
@@ -56,6 +78,10 @@ def _parser() -> argparse.ArgumentParser:
     config_actions = config.add_subparsers(dest="config_action", required=True)
     show = config_actions.add_parser("show", help="Print effective configuration")
     show.add_argument("--json", action="store_true", help="Print versioned JSON")
+    scan = commands.add_parser("scan", help="Check UTF-8 text locally for sensitive data")
+    _add_local_arguments(scan)
+    scan.add_argument("--json", action="store_true", help="Print a versioned JSON report")
+    _add_local_arguments(commands.add_parser("sanitize", help="Write redacted UTF-8 text to standard output"))
     return parser
 
 
@@ -109,6 +135,8 @@ def _agent_environment(config: RuntimeConfig) -> dict[str, str]:
 
 
 def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig, *, legacy_wrapper: bool) -> int:
+    import stack
+
     command = _agent_command(agent)
     if legacy_wrapper and not config.mode.dlp_enabled:
         raise ConfigError("Legacy safe-* launchers require DLP. Use agent-dlp run for compression-only mode.")
@@ -140,6 +168,8 @@ def _child_exit_status(returncode: int) -> int:
 
 
 def _show_status(config: RuntimeConfig, json_output: bool) -> None:
+    import stack
+
     report = stack.status(config)
     if json_output:
         print(json.dumps(report))
@@ -165,9 +195,13 @@ def _show_config(config: RuntimeConfig, json_output: bool) -> None:
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
     if args.command == "doctor":
+        from diagnostics import doctor
+
         return doctor(
             config_file=args.config_file, overrides=overrides, protocol_probe=args.protocol_probe, json_output=args.json,
         )
+    import stack
+
     if args.command == "stats":
         stack.validate_stats_options(args.watch, args.recent, args.json)
         config = load_runtime_config(config_file=args.config_file, overrides=overrides)
@@ -193,15 +227,83 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = _parser()
-    args = parser.parse_args(argv)
-    if args.version:
-        with (stack.ROOT / "pyproject.toml").open("rb") as metadata:
-            print(f"agent-dlp {tomllib.load(metadata)['project']['version']}")
-        return 0
-    if args.command is None:
-        parser.error("a command is required")
+def _write_local_stdout(output: str) -> None:
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:
+        print(output, end="", flush=True)
+        return
+    # A failed write must not leave data queued for a flush at interpreter shutdown.
+    stream = getattr(buffer, "raw", buffer)
+    remaining = memoryview(output.encode("utf-8"))
+    while remaining:
+        written = stream.write(remaining)
+        if not written:
+            raise OSError("Could not write scanner output.")
+        remaining = remaining[written:]
+    stream.flush()
+
+
+def _emit_scan(report: ScanReport, *, json_output: bool) -> None:
+    if json_output:
+        _write_local_stdout(json.dumps(report.to_dict(), sort_keys=True) + "\n")
+    elif report.errors:
+        print(format_scan_report(report), file=sys.stderr)
+    else:
+        _write_local_stdout(format_scan_report(report) + "\n")
+
+
+def _local_error(args: argparse.Namespace, code: str, message: str, exit_code: int) -> int:
+    if args.command == "scan":
+        _emit_scan(error_report(code, message), json_output=args.json)
+    else:
+        print(f"agent-dlp: {message}", file=sys.stderr)
+    return exit_code
+
+
+def _sanitize_to_stdout(scanner: Scanner, text: str) -> int:
+    result = sanitize_text_input(scanner, text)
+    if result.output is None:
+        print("agent-dlp: Policy blocked the input.", file=sys.stderr)
+        return 1
+    _write_local_stdout(result.output)
+    return 0
+
+
+def _scan_or_sanitize(args: argparse.Namespace) -> int:
+    try:
+        scanner = Scanner(load_policy(local_policy_path(args.config_file, args.dlp_policy_file)), local_models_only=True)
+    except (ConfigError, PolicyError):
+        print("agent-dlp: Could not load the scan configuration or DLP policy.", file=sys.stderr)
+        return 2
+    except Exception:
+        print("agent-dlp: Could not initialize the local scanner.", file=sys.stderr)
+        return 2
+    try:
+        text = read_bounded_stdin(sys.stdin.buffer) if args.stdin else read_bounded_file(Path(args.path))
+        if args.command == "sanitize":
+            return _sanitize_to_stdout(scanner, text)
+        report = scan_text_input(scanner, text)
+    except UnsupportedInputError as exc:
+        return _local_error(args, exc.code, str(exc), 3)
+    except Exception:
+        return _local_error(args, "internal_error", "Local scan or sanitization failed.", 2)
+    _emit_scan(report, json_output=args.json)
+    return 0 if report.decision == "allow" else 1
+
+
+def _run_local(args: argparse.Namespace) -> int:
+    try:
+        return _scan_or_sanitize(args)
+    except (OSError, UnicodeError):
+        print("agent-dlp: Could not write scanner output.", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+def _run_stack(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    import stack
+
     try:
         return _dispatch(args, parser)
     except (stack.StatsUsageError, PolicyError, ConfigError) as exc:
@@ -221,6 +323,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args, unrecognized = parser.parse_known_args(argv)
+    if unrecognized:
+        parser.error(LOCAL_USAGE_ERROR if args.command in LOCAL_COMMANDS else f"unrecognized arguments: {' '.join(unrecognized)}")
+    if args.version:
+        with (ROOT / "pyproject.toml").open("rb") as metadata:
+            print(f"agent-dlp {tomllib.load(metadata)['project']['version']}")
+        return 0
+    if args.command in LOCAL_COMMANDS:
+        return _run_local(args)
+    if args.command is None:
+        parser.error("a command is required")
+    if args.dlp_policy_file is not None:
+        parser.error("--dlp-policy-file requires scan or sanitize")
+    return _run_stack(args, parser)
 
 
 if __name__ == "__main__":
