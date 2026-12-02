@@ -150,12 +150,13 @@ def _optional_import(module_name: str) -> Any:
         ) from exc
 
 
-def _load_english_pipeline(config: ProseNerConfig):
+def _load_english_pipeline(config: ProseNerConfig, *, local_files_only: bool) -> Any:
     hf_hub = _optional_import("huggingface_hub")
     transformers = _optional_import("transformers")
     model_id = config.english_model or DEFAULT_EN_MODEL
     revision = None if config.english_model else DEFAULT_EN_REVISION
-    tokenizer = transformers.AutoTokenizer.from_pretrained(model_id, revision=revision)
+    options = {"revision": revision, "local_files_only": local_files_only}
+    tokenizer = transformers.AutoTokenizer.from_pretrained(model_id, **options)
     if tokenizer.model_max_length > 512:
         tokenizer.model_max_length = 512
     model: Any
@@ -163,21 +164,26 @@ def _load_english_pipeline(config: ProseNerConfig):
         ort = _optional_import("optimum.onnxruntime")
         cached = hf_hub.try_to_load_from_cache(model_id, "onnx/model.onnx", revision=revision)
         if isinstance(cached, str):
-            model = ort.ORTModelForTokenClassification.from_pretrained(str(Path(cached).parent), file_name="model.onnx")
+            model = ort.ORTModelForTokenClassification.from_pretrained(
+                str(Path(cached).parent), file_name="model.onnx", local_files_only=local_files_only,
+            )
+        elif local_files_only:
+            raise RuntimeError("The English ONNX prose NER model is missing from the local cache.")
         else:
-            model = ort.ORTModelForTokenClassification.from_pretrained(model_id, revision=revision, subfolder="onnx")
+            model = ort.ORTModelForTokenClassification.from_pretrained(model_id, subfolder="onnx", **options)
     else:
-        model = transformers.AutoModelForTokenClassification.from_pretrained(model_id, revision=revision)
+        model = transformers.AutoModelForTokenClassification.from_pretrained(model_id, **options)
     return transformers.pipeline("token-classification", model=model, tokenizer=tokenizer, aggregation_strategy="simple")
 
 
-def _load_polish_pipeline(config: ProseNerConfig):
+def _load_polish_pipeline(config: ProseNerConfig, *, local_files_only: bool) -> Any:
     transformers = _optional_import("transformers")
     model_id = config.polish_model or DEFAULT_PL_MODEL
     revision = None if config.polish_model else DEFAULT_PL_REVISION
-    tokenizer = transformers.AutoTokenizer.from_pretrained(model_id, revision=revision)
+    options = {"revision": revision, "local_files_only": local_files_only}
+    tokenizer = transformers.AutoTokenizer.from_pretrained(model_id, **options)
     model: Any = transformers.AutoModelForTokenClassification.from_pretrained(
-        model_id, revision=revision, use_safetensors=True,
+        model_id, use_safetensors=True, **options,
     )
     return transformers.pipeline("token-classification", model=model, tokenizer=tokenizer, aggregation_strategy="simple")
 
@@ -200,10 +206,10 @@ def _span_from_pred(pred: dict, chunk: str, offset: int, threshold: float) -> Sp
 class ProseNerScanner:
     """Optional direct-transformers NER restricted to non-code prose and PERSON/ORG/LOC."""
 
-    def __init__(self, config: ProseNerConfig):
+    def __init__(self, config: ProseNerConfig, *, local_files_only: bool = False) -> None:
         self.threshold = config.threshold
-        self.english = _load_english_pipeline(config)
-        self.polish = _load_polish_pipeline(config)
+        self.english = _load_english_pipeline(config, local_files_only=local_files_only)
+        self.polish = _load_polish_pipeline(config, local_files_only=local_files_only)
 
     def _run_pipeline(self, pipe, segment: str, base_offset: int) -> list[Span]:
         spans: list[Span] = []

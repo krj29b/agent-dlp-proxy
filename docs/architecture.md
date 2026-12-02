@@ -103,6 +103,12 @@ Default scanning runs strictly on the Python 3.12+ standard library for instant 
 
 ---
 
+### Standalone text scanning
+
+`agent_dlp.py` dispatches `scan` and `sanitize` directly to [the local scanner service](../dlp/local.py). The command resolves the DLP policy independently of route packs and stack lifecycle settings. The input adapter reads up to 8 MiB, checks UTF-8 encoding, and validates file types before passing text to `Scanner.detect_text()`.
+
+The local service uses the same detectors, allowlist rules, and overlap resolution as the proxy. The proxy's JSON field rules and placeholder literal guard run on the proxy path. The local service reports categories and one-based line numbers or applies category markers directly to the text. Local calls leave the scanner cache and vault empty and produce no restoration mapping. The metadata report caps displayed findings at 10,000. Sanitization applies all resolved spans. See [the standalone CLI contract](../README.md#scanning-local-files-and-stdin).
+
 ## 4. Request, Forwarding, and Restoration Flow
 
 ```mermaid

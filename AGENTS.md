@@ -76,6 +76,7 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S603` | `agent_dlp.py`, `_run_agent` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |
 | ruff | `S101,S105,S106` | `test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
 | ruff | `S603` | `test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
+| ruff | `S603` | `test_dlp.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
 | unref | `unused-method` | `test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
 | unref | `unused-method` | `test_integration.py`, `IntegrationDLP.server_connect` | mitmproxy dispatches the fixture hook by name to connect to the loopback TLS provider. |
 
