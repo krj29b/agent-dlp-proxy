@@ -85,6 +85,8 @@ safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --w
 safe-ai-stop
 ```
 
+After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed `safe-codex` and `safe-claude` launchers. For a direct PowerShell launch from the checkout, run `& .\.venv\Scripts\python.exe .\agent_dlp.py run codex` or substitute `claude`.
+
 You can also use the unified CLI directly from the checkout:
 
 ```bash

@@ -186,14 +186,33 @@ class AgentCliTests(unittest.TestCase):
                   patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
                   patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
                 self.assertEqual(agent_dlp.main(args), 0)
+                self.assertEqual(agent_dlp.main([*args[:-1], "--legacy-wrapper", "codex"]), 2)
                 launch.assert_called_once()
+                cast(Mock, stack.ensure).assert_called_once()
             self.assertIn("DLP disabled (unprotected)", output.getvalue())
+            self.assertIn("Legacy safe-* launchers require DLP", output.getvalue())
         config = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY)
         for action in ("ensure", "agent-env"):
             with self.subTest(action=action), patch.object(stack, "stack_lock") as lock:
                 with self.assertRaisesRegex(ConfigError, "Legacy safe-.* require DLP"):
                     stack._legacy_action(argparse.Namespace(action=action, agent_env="text"), config)
                 lock.assert_not_called()
+
+    def test_legacy_wrapper_reports_stats_and_preserves_agent_exit(self) -> None:
+        with (tempfile.TemporaryDirectory() as folder, redirect_stderr(StringIO()) as stderr,
+              redirect_stdout(StringIO()) as stdout,
+              patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
+              patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+              patch.object(stack, "format_stats_snapshot", side_effect=["session stats", OSError()]) as stats,
+              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=27)) as launch):
+            (Path(folder) / "ca-bundle.pem").touch()
+            args = ["--state-dir", folder, "run", "--legacy-wrapper", "claude", "--", "--", "two words"]
+            self.assertEqual(agent_dlp.main(args), 27)
+            self.assertEqual(agent_dlp.main(args), 27)
+            self.assertEqual(launch.call_args.args[0], ["claude", "--", "two words"])
+            self.assertEqual(stats.call_count, 2)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "\nsession stats\n")
 
     def test_windows_child_status_preserves_all_bits(self) -> None:
         with (tempfile.TemporaryDirectory() as folder, patch.object(agent_dlp.sys, "platform", "win32"),
@@ -219,43 +238,38 @@ class AgentCliTests(unittest.TestCase):
                 with self.assertRaises(agent_dlp.AgentUnavailable):
                     agent_dlp._agent_command("codex")
 
-    def test_bash_launchers_preserve_legacy_exit_and_arguments(self) -> None:
+    def test_installed_bash_launchers_preserve_exit_and_arguments(self) -> None:
         bash = which("bash")
         if bash is None:
             self.skipTest("Bash is unavailable")
         with tempfile.TemporaryDirectory(prefix="dlp cli ") as folder:
             root = Path(folder)
-            for name in ("agent-dlp.sh", "codex.sh", "run-agent.sh"):
-                launcher = root / name
-                copyfile(ROOT / name, launcher)
-                launcher.chmod(0o755)
-            for name, body in (
-                (".venv/bin/python", 'case "$2" in\n'
-                 'ensure) printf "%s\\n" http://127.0.0.1:19080 "$PWD/ca-bundle.pem"; exit 0;;\n'
-                 'stats) exit 0;;\nesac\nprintf "%s\\n" "$@"'),
-                ("bin/codex", '[[ "$HTTPS_PROXY" == http://127.0.0.1:19080 ]] || exit 99; printf "%s\\n" "$@"; exit 27'),
-            ):
-                executable = root / name
-                executable.parent.mkdir(parents=True, exist_ok=True)
-                executable.write_bytes(("#!/usr/bin/env bash\n" + body + "\n").encode("utf-8"))
-                executable.chmod(0o755)
-            (root / "ca-bundle.pem").touch()
-            env = dict(os.environ, PATH=f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}")
-            for script, args, status in (
-                ("codex.sh", ["two words", "zażółć", ""], 27),
-                ("agent-dlp.sh", ["--version"], 0),
-            ):
-                self._check_bash_launcher(bash, root, env, script, args, status)
+            for name in ("install-wrappers.sh", "agent-dlp.sh", "stats.sh", "stop-stack.sh"):
+                copyfile(ROOT / name, root / name)
+            python = root / ".venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nif [[ "$2" == run ]]; then exit 27; fi\n')
+            python.chmod(0o755)
+            self._check_bash_launcher(bash, root, ["install-wrappers.sh", "--bin-dir", "wrapper bin", "--no-path-update"], 0)
+            version = self._check_bash_launcher(bash, root, ["wrapper bin/agent-dlp", "--version"], 0)
+            self.assertEqual(version[1:], ["--version"])
+            self.assertTrue(version[0].endswith("/agent_dlp.py"))
+            args = ["--", "two words", "zażółć", ""]
+            for agent in ("codex", "claude"):
+                with self.subTest(agent=agent):
+                    lines = self._check_bash_launcher(bash, root, [f"wrapper bin/safe-{agent}", *args], 27)
+                    self.assertTrue(lines[0].endswith("/agent_dlp.py"))
+                    self.assertEqual(lines[1:], ["run", "--legacy-wrapper", agent, "--", *args])
+                    cmd = root / "wrapper bin" / f"safe-{agent}.cmd"
+                    if cmd.is_file():
+                        self.assertIn(f'\\agent_dlp.py" run --legacy-wrapper {agent} -- %*', cmd.read_text())
 
     def _check_bash_launcher(
-        self, bash: str, root: Path, env: dict[str, str], script: str, args: list[str], status: int,
-    ) -> None:
-        result = run([bash, script, *args], cwd=root, env=env, check=False, capture_output=True, encoding="utf-8")  # noqa: S603
+        self, bash: str, root: Path, command: list[str], status: int,
+    ) -> list[str]:
+        result = run([bash, *command], cwd=root, check=False, capture_output=True, encoding="utf-8")  # noqa: S603
         self.assertEqual(result.returncode, status, result.stderr)
-        lines = result.stdout.splitlines()
-        if script == "agent-dlp.sh":
-            self.assertTrue(lines.pop(0).endswith("/agent_dlp.py"))
-        self.assertEqual(lines, args)
+        return result.stdout.splitlines()
 
 
 class RuntimeConfigTests(unittest.TestCase):

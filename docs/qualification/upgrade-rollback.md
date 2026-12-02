@@ -7,13 +7,13 @@ Use this procedure for an existing Git checkout of the proxy. The installer recr
 1. Finish active agent sessions. Record the current revision, configured mode, and the paths reported by `agent-dlp config show --json`. Back up `agent-dlp.toml`, `dlp-policy.toml` or the explicit policy file, external route packs, and the CA directory. Keep the CA backup private.
 2. Run `agent-dlp stop` using the currently installed version. Confirm `agent-dlp status --json` reports `STOPPED` and the managed listeners are closed before switching the source or recreating environments.
 3. Check out the verified target tag in the same Git checkout. Run `bash install.sh --recreate --no-start --no-wrappers`. In an archive installation, copy the backed-up operator configuration into the new directory, confirm its policy and route-pack paths resolve there, and point it at the existing CA directory.
-4. Run `agent-dlp doctor --protocol-probe --json`, then `agent-dlp start` and `agent-dlp status --json`. Confirm the configured mode matches the old installation, the state is `READY`, and protected modes report `enabled_on_mapped_routes`. Use the selected release's runtime Python and `agent_dlp.py` for these commands if the wrapper still points to a different directory. For an archive upgrade, repoint the wrappers with the new release's `install-wrappers.sh` after verification.
+4. Run `agent-dlp doctor --protocol-probe --json`, then `agent-dlp start` and `agent-dlp status --json`. Confirm the configured mode matches the old installation, the state is `READY`, and protected modes report `enabled_on_mapped_routes`. Use the selected release's runtime Python and `agent_dlp.py` for these commands if the wrapper still points to a different directory. After verification, run the new release's `install-wrappers.sh` with your usual wrapper directory to refresh the installed launchers.
 
 ## Roll back after a failure
 
 Keep agent sessions closed. If the candidate stack started, stop it with the candidate CLI and verify the tracked processes and listeners stopped before switching sources. If installation failed before the stack started, confirm the previous listeners remain closed. If shutdown cannot be verified, resolve the reported lifecycle error before continuing.
 
-Return to the recorded revision or previous archive directory. Restore backed-up operator files if needed, recreate the previous release's environments with `bash install.sh --recreate --no-start --no-wrappers`, and repeat the doctor, start, and status checks. Restore the original wrapper target for an archive rollback. Confirm the original mode and CA are in use before resuming agent sessions.
+Return to the recorded revision or previous archive directory. Restore backed-up operator files if needed, recreate the previous release's environments with `bash install.sh --recreate --no-start --no-wrappers`, and repeat the doctor, start, and status checks. Run the restored release's `install-wrappers.sh` to regenerate the installed launchers. Confirm the original mode and CA are in use before resuming agent sessions.
 
 ## Automated coverage
 
