@@ -2,7 +2,9 @@
 
 from bisect import bisect_left
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from heapq import heappop, heappush
+from itertools import pairwise
 import re
 
 
@@ -39,21 +41,57 @@ def is_allowed(snippet: str, allow_terms: frozenset[str]) -> bool:
     return bool(non_empty) and all(part in allow_terms for part in non_empty)
 
 
+def _rank(span: Span) -> tuple[int, float, int, int, str]:
+    return -span.priority, -span.score, span.start - span.end, span.start, span.kind
+
+
+def _required_coverage(ranked: list[Span]) -> list[Span]:
+    """Assign each covered interval to the strongest active detection."""
+    if len(ranked) <= 1:
+        return ranked
+    starts: dict[int, list[int]] = {}
+    boundaries: set[int] = set()
+    for rank, span in enumerate(ranked):
+        starts.setdefault(span.start, []).append(rank)
+        boundaries.update((span.start, span.end))
+
+    active: list[int] = []
+    accepted: list[Span] = []
+    previous_rank: int | None = None
+    for start, end in pairwise(sorted(boundaries)):
+        for rank in starts.get(start, ()):
+            heappush(active, rank)
+        while active and ranked[active[0]].end <= start:
+            heappop(active)
+        if active:
+            winner = active[0]
+            if winner == previous_rank:
+                accepted[-1] = replace(accepted[-1], end=end)
+            else:
+                accepted.append(replace(ranked[winner], start=start, end=end))
+            previous_rank = winner
+    return accepted
+
+
 def resolve_spans(text: str, spans: list[Span], allow_terms: frozenset[str]) -> list[Span]:
-    """Filter allowlisted spans and greedily resolve overlaps by priority, score, and length."""
-    candidates: list[Span] = []
+    """Cover structured detections fully and accept disjoint prose detections whole."""
+    required: list[Span] = []
+    prose: list[Span] = []
     for span in spans:
         if span.end <= span.start:
             continue
-        if span.priority <= PRIO_PROSE and is_allowed(text[span.start:span.end], allow_terms):
-            continue
-        candidates.append(span)
-    candidates.sort(key=lambda s: (-s.priority, -s.score, -(s.end - s.start), s.start))
-    starts: list[int] = []
-    accepted: list[Span] = []
-    for span in candidates:
+        if span.priority > PRIO_PROSE:
+            required.append(span)
+        elif not is_allowed(text[span.start:span.end], allow_terms):
+            prose.append(span)
+    return _add_disjoint_prose(_required_coverage(sorted(required, key=_rank)), prose)
+
+
+def _add_disjoint_prose(accepted: list[Span], prose: list[Span]) -> list[Span]:
+    starts = [span.start for span in accepted]
+    for span in sorted(prose, key=_rank):
         index = bisect_left(starts, span.start)
-        # Accepted spans are sorted and disjoint, so only the two neighbors can overlap.
+        # Either neighbor suffices to detect a conflict in this ordered list.
         if index > 0 and accepted[index - 1].end > span.start:
             continue
         if index < len(starts) and starts[index] < span.end:
