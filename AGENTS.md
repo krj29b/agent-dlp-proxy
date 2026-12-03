@@ -38,6 +38,18 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - Run tests via `.venv`:
   - `.venv/bin/python test_dlp.py` (Windows: `.venv/Scripts/python.exe test_dlp.py`)
   - Add `--transport-only` for fast transport/hook checks.
+  - Use repeatable `--case Class` or `--case Class.test_method` for isolated test runs.
+- Start repository discovery with [the architecture map](docs/architecture-map.md) and the `architecture-navigation` skill.
+- Use the `targeted-testing` skill and [test selection guide](docs/test-impact-map.md) to plan local checks. Run the full required validation before commit.
+
+## Optimization priorities
+
+1. Security and confidentiality.
+2. Protocol correctness.
+3. Task completion quality.
+4. Prompt cache efficiency.
+5. Token consumption.
+6. Processing latency.
 
 # Quality checks
 
@@ -77,6 +89,9 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S101,S105,S106` | `test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
 | ruff | `S603` | `test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
 | ruff | `S603` | `test_dlp.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
+| ruff | `S603` | `test_dlp.py`, `RepositoryToolTests._fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
+| ruff | `S603` | `scripts/select_tests.py`, `_git` | Runs fixed Git operations without a shell. The user-supplied ref is verified as a commit with option parsing disabled. |
+| ruff | `S603` | `scripts/select_tests.py`, `run_plan` | Runs the repository test runner through the project runtime with validated test selectors and no shell. |
 | unref | `unused-method` | `test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
 | unref | `unused-method` | `test_integration.py`, `IntegrationDLP.server_connect` | mitmproxy dispatches the fixture hook by name to connect to the loopback TLS provider. |
 

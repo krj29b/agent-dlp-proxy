@@ -67,6 +67,8 @@ include = [
     "quality_gate.py",
     "scripts/check-licenses.py",
     "scripts/release-notes.py",
+    "scripts/repo_map.py",
+    "scripts/select_tests.py",
     "test_dlp.py",
     "test_integration.py",
 ]

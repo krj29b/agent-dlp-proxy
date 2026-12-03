@@ -82,6 +82,7 @@ from stack import format_dlp_stats, format_headroom_stats
 from stack_state import Phase, StackState, read_state, write_state
 import runtime_config
 import service_runner
+from scripts import repo_map, select_tests
 from route_registry import (
     DEFAULT_ROUTES,
     AgentSpec,
@@ -5137,6 +5138,122 @@ class QualityGateTests(unittest.TestCase):
         self.assertIn("FAIL: expired pip-audit exception for .venv", exp_err.getvalue())
 
 
+class RepositoryToolTests(unittest.TestCase):
+    def test_selects_class_and_method_once_in_suite_order(self) -> None:
+        cls = RepositoryToolTests
+        method = "RepositoryToolTests.test_selects_class_and_method_once_in_suite_order"
+        suite = _selected_suite([cls], [method, cls.__name__, method], argparse.ArgumentParser())
+        self.assertEqual(suite.countTestCases(), len(unittest.defaultTestLoader.getTestCaseNames(cls)))
+        suite = _selected_suite([cls], [method, method], argparse.ArgumentParser())
+        self.assertEqual(list(suite), [cls(method.split(".", 1)[1])])
+
+    def test_rejects_unknown_selector_and_non_test_method(self) -> None:
+        for case in ("UnknownTest", "RepositoryToolTests.setUp"):
+            with self.subTest(case=case), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as raised:
+                _selected_suite([RepositoryToolTests], [case], argparse.ArgumentParser())
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_selected_runner_keeps_configuration_isolated(self) -> None:
+        def verify_isolation(suite: unittest.TestSuite) -> unittest.TestResult:
+            self.assertEqual(suite.countTestCases(), 1)
+            self.assertNotIn("DLP_POLICY_FILE", os.environ)
+            self.assertNotEqual(policy_module.ROOT, ROOT)
+            self.assertEqual(runtime_config.DEFAULT_CONFIG_FILE.parent, policy_module.ROOT)
+            return unittest.TestResult()
+
+        with (
+            patch.dict(os.environ, {"DLP_POLICY_FILE": "fixture-policy.toml"}),
+            patch.object(unittest.TextTestRunner, "run", side_effect=verify_isolation),
+        ):
+            self.assertEqual(main(["--case", "RepositoryToolTests.test_selected_runner_keeps_configuration_isolated"]), 0)
+            self.assertEqual(os.environ["DLP_POLICY_FILE"], "fixture-policy.toml")
+
+    def test_mapping_validates_selectors_and_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            mapping = Path(folder) / "impact.toml"
+            for entry in ("bad toml", '[impact]\n"x" = []', '[impact]\n"x" = ["NonexistentTests"]'):
+                with self.subTest(entry=entry), self.assertRaises(ValueError):
+                    mapping.write_text(entry, encoding="utf-8")
+                    select_tests.load_impact(mapping, ROOT / "test_dlp.py")
+            mapping.write_text('[impact]\n"x" = ["RepositoryToolTests.test_mapping_validates_selectors_and_syntax"]',
+                               encoding="utf-8")
+            self.assertEqual(len(select_tests.load_impact(mapping, ROOT / "test_dlp.py")["x"]), 1)
+
+    def test_known_paths_are_sorted_and_unknown_paths_widen_scope(self) -> None:
+        impact = {"folder/": ("TransportTests.test_example", "TransportTests"), "folder/a": ("DlpHookTests",)}
+        known = select_tests.select_tests({"folder/z", "folder/a"}, impact)
+        self.assertEqual(known.cases, ("DlpHookTests", "TransportTests"))
+        unknown = select_tests.select_tests({"folder/a", "other.py"}, impact)
+        self.assertEqual(unknown.cases, ())
+        self.assertIn("other.py", unknown.fallback)
+
+    @staticmethod
+    def _fixture_git(root: Path, *args: str) -> None:
+        executable = which("git")
+        if executable is None:
+            raise FileNotFoundError("Git executable not found")
+        run([executable, *args], cwd=root, capture_output=True, check=True)  # noqa: S603
+
+    @unittest.skipUnless(which("git"), "Git is required for the change detection fixture")
+    def test_git_finds_base_staged_unstaged_and_untracked_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            git = self._fixture_git
+            git(root, "init", "-q")
+            git(root, "config", "user.email", "fixture@example.invalid")
+            git(root, "config", "user.name", "Fixture")
+            git(root, "config", "commit.gpgsign", "false")
+            (root / "old.py").touch()
+            (root / "unstaged.py").touch()
+            git(root, "add", "old.py", "unstaged.py")
+            git(root, "commit", "-qm", "base")
+            git(root, "mv", "old.py", "new.py")
+            git(root, "commit", "-qm", "rename")
+            (root / "new.py").write_text("# staged edit\n", encoding="utf-8")
+            git(root, "add", "new.py")
+            (root / "new.py").write_bytes(b"")
+            (root / "staged.py").touch()
+            git(root, "add", "staged.py")
+            (root / "unstaged.py").write_text("# local edit\n", encoding="utf-8")
+            (root / "old.py").touch()
+            (root / "untracked file.py").touch()
+            self.assertEqual(
+                select_tests.changed_paths(root, None),
+                {"staged.py", "new.py", "old.py", "unstaged.py", "untracked file.py"},
+            )
+            (root / "old.py").unlink()
+            self.assertEqual(
+                select_tests.changed_paths(root, "HEAD~1"),
+                {"old.py", "new.py", "staged.py", "unstaged.py", "untracked file.py"},
+            )
+            plan = select_tests.build_plan(root, root / "missing.toml", "invalid-ref")
+            self.assertIn("Git change detection failed", plan.fallback)
+            plan = select_tests.build_plan(root, root / "missing.toml", None)
+            self.assertIn("impact mapping unavailable", plan.fallback)
+
+    def test_dry_run_and_failure_propagation(self) -> None:
+        with patch.object(select_tests.subprocess, "run", return_value=SimpleNamespace(returncode=7)) as child:
+            with redirect_stdout(StringIO()):
+                plan = select_tests.TestPlan(("TransportTests",))
+                self.assertEqual(select_tests.run_plan(ROOT, plan, execute=False), 0)
+                child.assert_not_called()
+                self.assertEqual(select_tests.run_plan(ROOT, plan, execute=True), 7)
+            command = child.call_args.args[0]
+            self.assertEqual(Path(command[0]).parents[1], ROOT / ".venv")
+            self.assertEqual(command[2:], ["--quiet", "--case", "TransportTests"])
+
+    def test_ast_reports_locations_without_source_or_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "fixture.py"
+            source.write_text("raise RuntimeError\nclass Example:\n    async def method(self): ...\n", encoding="utf-8")
+            symbols = repo_map.read_symbols(source)
+            self.assertEqual([(item.name, item.line) for item in symbols], [("Example", 2), ("Example.method", 3)])
+            source.write_text("invalid_fixture_text = (", encoding="utf-8")
+            with self.assertRaises(ValueError) as raised:
+                repo_map.read_symbols(source)
+            self.assertNotIn("invalid_fixture_text", str(raised.exception))
+
+
 class ProseNerTests(unittest.TestCase):
     def test_prose_ner_masks_names_in_prose_but_skips_code(self):
         policy = Policy(prose_ner=ProseNerConfig(enabled=True, threshold=0.80))
@@ -5159,31 +5276,48 @@ class ProseNerTests(unittest.TestCase):
         self.assertEqual(restore_json(masked, mapping), payload)
 
 
-if __name__ == "__main__":
+def _selected_suite(
+    classes: Sequence[type[unittest.TestCase]], selectors: Sequence[str], parser: argparse.ArgumentParser,
+) -> unittest.TestSuite:
+    loader = unittest.defaultTestLoader
+    requested = set(selectors)
+    remaining = set(requested)
+    suite = unittest.TestSuite()
+    for cls in classes:
+        remaining.discard(cls.__name__)
+        for method in loader.getTestCaseNames(cls):
+            qualified = f"{cls.__name__}.{method}"
+            remaining.discard(qualified)
+            if not requested or cls.__name__ in requested or qualified in requested:
+                suite.addTest(cls(method))
+    if remaining:
+        parser.error(f"unknown or unavailable --case: {', '.join(sorted(remaining))}")
+    return suite
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--transport-only", action="store_true")
     parser.add_argument("--with-prose-ner", action="store_true")
-    args = parser.parse_args()
-    loader = unittest.defaultTestLoader
-    tests = loader.loadTestsFromTestCase(TransportTests)
-    tests.addTests(loader.loadTestsFromTestCase(CrossEventSseTests))
-    tests.addTests(loader.loadTestsFromTestCase(DlpHookTests))
+    parser.add_argument("--quiet", action="store_true", help="Summarize results and show failing test output")
+    parser.add_argument(
+        "--case",
+        action="append",
+        default=[],
+        metavar="TEST",
+        help="Run Class or Class.test_method (repeatable)",
+    )
+    args = parser.parse_args(argv)
+    classes: list[type[unittest.TestCase]] = [TransportTests, CrossEventSseTests, DlpHookTests]
     if not args.transport_only:
-        tests.addTests(loader.loadTestsFromTestCase(AgentCliTests))
-        tests.addTests(loader.loadTestsFromTestCase(LocalScannerTests))
-        tests.addTests(loader.loadTestsFromTestCase(RuntimeConfigTests))
-        tests.addTests(loader.loadTestsFromTestCase(RouteRegistryTests))
-        tests.addTests(loader.loadTestsFromTestCase(LifecycleTests))
-        tests.addTests(loader.loadTestsFromTestCase(CodeFirstScannerTests))
-        tests.addTests(loader.loadTestsFromTestCase(PolicyLoadingTests))
-        tests.addTests(loader.loadTestsFromTestCase(BenchmarkHarnessTests))
-        tests.addTests(loader.loadTestsFromTestCase(RegressionGateTests))
-        tests.addTests(loader.loadTestsFromTestCase(TokenMetricTests))
-        tests.addTests(loader.loadTestsFromTestCase(CodingFidelityTests))
-        tests.addTests(loader.loadTestsFromTestCase(DetectorAccuracyTests))
-        tests.addTests(loader.loadTestsFromTestCase(QualityGateTests))
+        classes.extend((
+            AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
+            CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
+            TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
+        ))
     if args.with_prose_ner:
-        tests.addTests(loader.loadTestsFromTestCase(ProseNerTests))
+        classes.append(ProseNerTests)
+    tests = _selected_suite(classes, args.case, parser)
     operational_keys = {
         *ENV_KEYS.values(), "DLP_CONFIG_FILE", SNAPSHOT_ENV, POLICY_FINGERPRINT_ENV,
         "DLP_POLICY_FILE", "DLP_PROSE_NER", "DLP_ONNX", "DLP_PROSE_EN_MODEL", "DLP_PROSE_PL_MODEL",
@@ -5195,4 +5329,9 @@ if __name__ == "__main__":
         patch.object(runtime_config, "DEFAULT_CONFIG_FILE", Path(folder) / "agent-dlp.toml"),
         patch.object(policy_module, "ROOT", Path(folder)),
     ):
-        raise SystemExit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
+        runner = unittest.TextTestRunner(verbosity=0 if args.quiet else 2, buffer=args.quiet)
+        return int(not runner.run(tests).wasSuccessful())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
