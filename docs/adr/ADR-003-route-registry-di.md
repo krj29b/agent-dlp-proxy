@@ -21,6 +21,7 @@ Two requirements conflicted under that hardcoded model:
 3. **Cross-process propagation & config drift detection**: `RuntimeConfig` resolves packs once in the parent process, serializes the normalized `RouteRegistry` into `_AGENT_DLP_RUNTIME_SNAPSHOT` for child `mitmdump` processes, and includes it in `RuntimeConfig.fingerprint()` so route changes trigger `CONFIG_MISMATCH` detection.
 4. **OpenAI-/Anthropic-compatible path rewriting & reasoning SSE**: Support optional `headroom_path` rewriting in `combined` mode (while stripping any client-supplied `x-headroom-base-url` / `x-headroom-original-path` headers in `prepare_origin()`), and restore `reasoning_content` / `reasoning` streaming deltas in `dlp/sse.py`.
 5. **Defer Python code plugins**: Do not load arbitrary third-party Python route plugins unless a concrete provider requires wire/SSE framing that `dlp/sse.py` cannot support declaratively.
+6. **Explicit priority and request-time ambiguity checks**: Built-in routes and entries without a priority use zero. The highest matching priority wins. Tied definitions must agree on forwarding and label settings or the proxy returns HTTP 503. See [Route precedence](../../README.md#route-precedence) for the selection rules and local diagnostic.
 
 ## Alternatives Considered
 

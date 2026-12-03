@@ -227,6 +227,14 @@ Ports in use for the selected mode must be distinct, and listeners bind to `127.
 
 Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effective settings. This output contains operational settings only. Use the same settings when starting the stack and launching an agent. For settings you share with the `safe-*` wrappers, use a TOML file or environment variables. Use `agent-dlp restart` to apply new settings to a running stack after finishing active agent sessions.
 
+### Route precedence
+
+Routes match a normalized DNS host and the full request path before the query string. Built-in routes and route pack entries default to `priority = 0`. Set an integer `priority` on a route pack entry to override lower-priority matches or to provide a fallback below the built-ins. Pack and declaration order have no effect. Exact duplicate host and pattern pairs are rejected at configuration load even when their priorities differ.
+
+If several rules share the highest priority, they must agree on backend, upstream override, original-path forwarding, Headroom path, and label settings. Equivalent rules are resolved by sorting their configured patterns lexicographically. Conflicting rules return HTTP 503 before forwarding in combined, compression-only, and DLP-only modes. Overlaps between distinct regular expressions are evaluated against the actual request path. Review any custom forwarding origins when approving a route pack.
+
+Run `agent-dlp --routes-files routes.toml config explain-route api.openai.com /v1/responses` to check a route locally. The JSON result lists matching configured definitions in precedence order and shows the selection, if any. An ambiguous result exits with status 2. The diagnostic outputs configured patterns and settings. It omits the supplied request host, path, and query as input fields. Use a representative path without credentials when running the command.
+
 ## Installation from scratch
 
 Use a Bash shell on Linux or macOS, or Git Bash on Windows. Install `uv` and make it available on `PATH`. The installer needs network access to download managed Python and packages. Select available loopback ports before installing if the defaults are occupied. The installer creates the environments for the selected mode, runs `test_dlp.py`, installs the wrappers and starts the stack. See the [installation and lifecycle qualification record](docs/qualification/p1-qualification.md) for results by platform and mode.

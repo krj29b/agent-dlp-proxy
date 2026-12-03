@@ -85,6 +85,7 @@ import service_runner
 from route_registry import (
     DEFAULT_ROUTES,
     AgentSpec,
+    AmbiguousRouteError,
     RouteError,
     RouteRegistry,
     RouteSpec,
@@ -753,6 +754,83 @@ class RuntimeConfigTests(unittest.TestCase):
 
 
 class RouteRegistryTests(unittest.TestCase):
+    def test_priority_and_equivalent_overlaps(self) -> None:
+        host = "api.openai.com"
+        equivalent = RouteSpec(host, "/v1/responses", "openai")
+        conflicting = replace(equivalent, headroom_path="/v1/chat/completions")
+        registry = DEFAULT_ROUTES.merge((equivalent,), ())
+        self.assertEqual(registry.match(host, "/v1/responses"), DEFAULT_ROUTES.routes[1])
+        self.assertEqual(replace(registry, routes=registry.routes[::-1]).match(host, "/v1/responses"),
+                         DEFAULT_ROUTES.routes[1])
+        with self.assertRaises(AmbiguousRouteError):
+            DEFAULT_ROUTES.merge((conflicting,), ()).match(host, "/v1/responses")
+        winner = replace(conflicting, priority=1)
+        registry = DEFAULT_ROUTES.merge((winner,), ())
+        self.assertEqual(registry.match("API.OPENAI.COM.", "/v1/responses?k=private"), winner)
+        self.assertEqual(registry.match(host, "/v1/responses/compact"), DEFAULT_ROUTES.routes[1])
+        fallback = DEFAULT_ROUTES.merge((replace(conflicting, priority=-1),), ())
+        self.assertEqual(fallback.match(host, "/v1/responses"), DEFAULT_ROUTES.routes[1])
+        with self.assertRaises(RouteError):
+            registry.merge((replace(winner, priority=2),), ())
+        self.assertEqual(RouteRegistry.from_dict(registry.to_dict()), registry)
+
+    def test_explain_route_reports_only_configured_definitions(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            pack = Path(folder) / "routes.toml"
+            definition = (
+                'schema_version = 1\n[[routes]]\nhost = "api.openai.com"\n'
+                'path_pattern = "/v1/responses.*"\nbackend = "openai"\nlabel = "custom"\n'
+            )
+            for setting, expected_status, outcome in (
+                ("priority = 2\n", 0, "selected"),
+                ("", 2, "ambiguous"),
+            ):
+                pack.write_text(definition + setting, encoding="utf-8")
+                with redirect_stdout(output := StringIO()):
+                    status = agent_dlp.main([
+                        "--routes-files", str(pack), "config", "explain-route", "api.openai.com",
+                        "/v1/responses?token=private-query",
+                    ])
+                report = json.loads(output.getvalue())
+                self.assertEqual(status, expected_status)
+                self.assertEqual(report["outcome"], outcome)
+                self.assertEqual(len(report["matches"]), 2)
+                self.assertNotIn("private-query", output.getvalue())
+                if expected_status:
+                    self.assertIsNone(report["selected"])
+                else:
+                    self.assertEqual(report["selected"]["priority"], 2)
+            report = DEFAULT_ROUTES.explain("private.example", "/private-segment?token=private-query")
+            self.assertEqual(report, {"outcome": "unmapped", "selected": None, "matches": []})
+            pack.write_text(definition + "priority = true\n", encoding="utf-8")
+            with self.assertRaisesRegex(RouteError, "priority must be an integer"):
+                load_route_registry((pack,))
+
+    def test_overlapping_routes_fail_closed_or_forward_by_priority_in_every_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            custom = RouteSpec("api.openai.com", "/v1/responses", "openai", headroom_path="/v1/chat/completions")
+            for mode in Mode:
+                for priority in (0, 1):
+                    with self.subTest(mode=mode, priority=priority):
+                        registry = DEFAULT_ROUTES.merge((replace(custom, priority=priority),), ())
+                        config = replace(DEFAULT_CONFIG, state_dir=root, mode=mode, routes=registry)
+                        addon = DLP(root / "dlp-stats.json", routes=registry)
+                        with patch.dict(os.environ, {SNAPSHOT_ENV: config.snapshot()}):
+                            addon.running()
+                        req = FakeRequest(path="/v1/responses?token=private-query", content=b'{"input":"sample"}')
+                        flow = FakeFlow(request=req)
+                        asyncio.run(addon.request(cast(HTTPFlow, flow)))
+                        if priority == 0:
+                            self.assertEqual(flow.response.status_code, 503)
+                            self.assertNotIn(b"private-query", flow.response.content)
+                        else:
+                            self.assertIsNone(flow.response)
+                        expected_host = "127.0.0.1" if priority and mode.uses_headroom else "api.openai.com"
+                        expected_path = "/v1/chat/completions" if priority and mode.uses_headroom else "/v1/responses"
+                        self.assertEqual((req.host, req.path), (expected_host, expected_path + "?token=private-query"))
+                        addon.done()
+
     def test_default_registry_snapshot_and_pack_precedence(self) -> None:
         self.assertEqual(RouteRegistry.from_dict(DEFAULT_ROUTES.to_dict()), DEFAULT_ROUTES)
         self.assertIn("api.openai.com", DEFAULT_ROUTES.hosts())

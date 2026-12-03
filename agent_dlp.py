@@ -79,6 +79,9 @@ def _parser() -> argparse.ArgumentParser:
     config_actions = config.add_subparsers(dest="config_action", required=True)
     show = config_actions.add_parser("show", help="Print effective configuration")
     show.add_argument("--json", action="store_true", help="Print versioned JSON")
+    explain = config_actions.add_parser("explain-route", help="Show route matches for a host and request path")
+    explain.add_argument("host", help="DNS hostname without a port")
+    explain.add_argument("path", help="Request path")
     scan = commands.add_parser("scan", help="Check UTF-8 text locally for sensitive data")
     _add_local_arguments(scan)
     scan.add_argument("--json", action="store_true", help="Print a versioned JSON report")
@@ -206,6 +209,15 @@ def _show_config(config: RuntimeConfig, json_output: bool) -> None:
             print(f"{key} = {value}")
 
 
+def _inspect_config(args: argparse.Namespace, config: RuntimeConfig) -> int:
+    if args.config_action == "show":
+        _show_config(config, args.json)
+        return 0
+    result = config.routes.explain(args.host, args.path)
+    print(json.dumps({"schema_version": 1, "mode": config.mode, **result}, sort_keys=True))
+    return 2 if result["outcome"] == "ambiguous" else 0
+
+
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
     if args.command == "doctor":
@@ -229,7 +241,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error(f"argument agent: invalid choice: {args.agent!r} (choose from {choices})")
         return _run_agent(args.agent, args.agent_args, config, legacy_wrapper=args.legacy_wrapper)
     if args.command == "config":
-        _show_config(config, args.json)
+        return _inspect_config(args, config)
     elif args.command == "status":
         _show_status(config, args.json)
     else:

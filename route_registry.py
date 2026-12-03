@@ -92,12 +92,17 @@ ROUTE_KEYS = frozenset({
     "headroom_path",
     "label_mode",
     "label",
+    "priority",
 })
 PACK_KEYS = frozenset({"schema_version", "routes", "agents"})
 
 
 class RouteError(ValueError):
     """External route or agent configuration is invalid."""
+
+
+class AmbiguousRouteError(RouteError):
+    """Matching route definitions disagree at the highest priority."""
 
 
 @lru_cache(maxsize=256)
@@ -198,6 +203,7 @@ class RouteSpec:
     headroom_path: str | None = None
     label_mode: LabelMode = "exact"
     label: str | None = None
+    priority: int = 0
 
     @property
     def upstream_override(self) -> str | None:
@@ -209,6 +215,12 @@ class RouteSpec:
     def compiled(self) -> re.Pattern[str]:
         return _compile_pattern(self.path_pattern)
 
+    def behavior(self) -> tuple[Backend, str | None, bool, str | None, LabelMode, str | None]:
+        return (
+            self.backend, self.upstream_override, self.forward_original_path,
+            self.headroom_path, self.label_mode, self.label,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "host": self.host,
@@ -219,6 +231,7 @@ class RouteSpec:
             "headroom_path": self.headroom_path,
             "label_mode": self.label_mode,
             "label": self.label,
+            "priority": self.priority,
         }
 
 
@@ -236,12 +249,32 @@ class RouteRegistry:
     agents: tuple[AgentSpec, ...] = ()
 
     def match(self, host: str, path: str) -> RouteSpec | None:
+        return _select_route(self._matches(host, path))
+
+    def _matches(self, host: str, path: str) -> list[RouteSpec]:
         normalized_host = host.lower().rstrip(".")
         clean_path = path.split("?", 1)[0]
-        for spec in self.routes:
-            if spec.host == normalized_host and spec.compiled().fullmatch(clean_path):
-                return spec
-        return None
+        matches = [
+            spec for spec in self.routes
+            if spec.host == normalized_host and spec.compiled().fullmatch(clean_path)
+        ]
+        return sorted(matches, key=lambda spec: (-spec.priority, spec.path_pattern))
+
+    def explain(self, host: str, path: str) -> dict[str, Any]:
+        """Describe matching definitions without echoing any request values."""
+        matches = self._matches(host, path)
+        try:
+            selected = _select_route(matches)
+        except AmbiguousRouteError:
+            selected = None
+            outcome = "ambiguous"
+        else:
+            outcome = "selected" if selected is not None else "unmapped"
+        return {
+            "outcome": outcome,
+            "selected": None if selected is None else selected.to_dict(),
+            "matches": [spec.to_dict() for spec in matches],
+        }
 
     def hosts(self) -> tuple[str, ...]:
         return tuple(sorted({spec.host for spec in self.routes}))
@@ -307,6 +340,16 @@ class RouteRegistry:
         return cls().merge(routes, agents)
 
 
+def _select_route(matches: Sequence[RouteSpec]) -> RouteSpec | None:
+    if not matches:
+        return None
+    first = matches[0]
+    behavior = first.behavior()
+    if any(spec.priority == first.priority and spec.behavior() != behavior for spec in matches[1:]):
+        raise AmbiguousRouteError("Conflicting route definitions share the highest priority.")
+    return first
+
+
 def _builtin_label(spec: RouteSpec, clean_path: str) -> str | None:
     if (fixed := _BUILTIN_FIXED_LABELS.get((spec.host, clean_path))) is not None:
         return fixed
@@ -359,6 +402,9 @@ def _parse_route_entry(entry: object, index: int) -> RouteSpec:
     forward_original = entry.get("forward_original_path", False)
     if type(forward_original) is not bool:
         raise RouteError(f"{prefix}.forward_original_path must be a boolean.")
+    priority = entry.get("priority", 0)
+    if type(priority) is not int:
+        raise RouteError(f"{prefix}.priority must be an integer.")
     host = _validate_host(entry.get("host"), f"{prefix}.host")
     path_pattern = _validate_path_pattern(entry.get("path_pattern"), f"{prefix}.path_pattern")
     backend = _validate_backend(entry.get("backend"), f"{prefix}.backend")
@@ -382,6 +428,7 @@ def _parse_route_entry(entry: object, index: int) -> RouteSpec:
         ),
         label_mode=_validate_label_mode(entry.get("label_mode", "exact"), f"{prefix}.label_mode"),
         label=None if raw_label is None else _validate_label(raw_label, f"{prefix}.label"),
+        priority=priority,
     )
 
 
