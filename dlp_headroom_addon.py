@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
 from dlp.engine import DEFAULT_SCOPE, MAX_CACHE, MAX_SESSION_MAPPINGS, CacheMetrics, Scanner, VaultMetrics  # noqa: E402
 from dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy  # noqa: E402
 from dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, OutputLimit, ReplacementCount, dump, output_budget, restoration_slot, restore_json  # noqa: E402
-from route_registry import DEFAULT_ROUTES, RouteRegistry, RouteSpec  # noqa: E402
+from route_registry import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec  # noqa: E402
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, VaultScope, child_runtime_config  # noqa: E402
 from session_scope import session_exists, verify_proxy_authorization  # noqa: E402
 
@@ -424,7 +424,12 @@ def rejection_reason(request: http.Request) -> str:
 def classify_request(
     request: http.Request, config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None,
 ) -> tuple[RequestOutcome, int | None]:
-    port = route(request.host, request.path, config, routes)
+    return _classify_request(request, config, route(request.host, request.path, config, routes))
+
+
+def _classify_request(
+    request: http.Request, config: RuntimeConfig, port: int | None,
+) -> tuple[RequestOutcome, int | None]:
     if port is None:
         return RequestOutcome.UNSUPPORTED, None
     if not is_supported_request(request) or request.trailers:
@@ -630,7 +635,14 @@ class DLP:
 
     async def request(self, flow: http.HTTPFlow) -> None:
         request = flow.request
-        outcome, port = classify_request(request, self.config, self.routes)
+        try:
+            spec = self.routes.match(request.host, request.path)
+        except AmbiguousRouteError:
+            await self._reject(
+                flow, RequestOutcome.FAILED, 503, b"Proxy route configuration is ambiguous",
+            )
+            return
+        outcome, port = _classify_request(request, self.config, self.config.headroom[spec.backend] if spec else None)
         if port is None:
             return
         if outcome is RequestOutcome.REJECTED:
@@ -641,7 +653,6 @@ class DLP:
                 reason=rejection_reason(request),
             )
             return
-        spec = self.routes.match(request.host, request.path)
         if outcome is RequestOutcome.COMPRESSION_ONLY:
             await self._compress(flow, port, spec)
             return
