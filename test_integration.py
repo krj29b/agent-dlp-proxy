@@ -30,7 +30,7 @@ from mitmproxy import http as mitm_http
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
 from benchmarks.token_metrics import prompt_units, shared_prefix
-from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, encode_stream, stream_contract
+from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, decode_stream, encode_stream, stream_contract
 import agent_dlp
 from dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
 from dlp_headroom_addon import DLP, ENDPOINTS, route
@@ -539,6 +539,22 @@ class FullStackTests(unittest.TestCase):
                     with self.subTest(mode=mode, path=case.path, fixture_revision=REVISION):
                         self._assert_provider_stream(services, case, mode)
 
+    def test_clients_receive_explicit_errors_on_truncated_provider_streams(self) -> None:
+        def truncated(path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+            mime, wire = provider_protocol_stream(path, body)
+            frames = decode_stream(wire)
+            return mime, encode_stream(frames[:-1])
+
+        with running_stack(mode=Mode.DLP_ONLY, responder=truncated) as services:
+            for case in self._provider_stream_cases():
+                with self.subTest(path=case.path):
+                    status, raw = services.request(case)
+                    self.assertEqual(status, 200)
+                    frames = decode_stream(raw)
+                    self.assertEqual(frames[-1], ("error", {
+                        "type": "error", "error": {"type": "restoration_error", "message": "DLP restoration failed"},
+                    }))
+
     def _provider_stream_cases(self) -> list[ProviderCase]:
         cases = []
         for case in provider_cases(CANARY):
@@ -702,7 +718,7 @@ class FullStackTests(unittest.TestCase):
                 self.assertEqual(report["restoration"], saved["restoration"])
                 self.assertEqual(report["restoration"], {
                     "responses_json": 1, "responses_sse": 1, "placeholders_restored_total": 3,
-                    "fallbacks": {"decode_error": 0, "sse_abort": 0},
+                    "fallbacks": {"decode_error": 0, "sse_abort": 0, "output_limit": 0},
                 })
                 self.assertIn("generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", report["by_endpoint"])
                 for content in (raw, output.getvalue()):

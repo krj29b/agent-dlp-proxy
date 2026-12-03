@@ -59,6 +59,7 @@ from dlp.secrets import _scan_structured, scan_secrets
 import dlp.sse as sse_module
 from dlp.sse import split_safe_and_hold
 from dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, is_allowed, resolve_spans
+import dlp_headroom_addon
 from dlp_headroom_addon import (
     DLP,
     DLPStats,
@@ -1517,6 +1518,84 @@ class TransportTests(unittest.TestCase):
             self.assertEqual((len(endpoints), endpoints["_other"]["requests"]), (64, 3))
             self.assertEqual(sum(row["requests"] for row in endpoints.values()), stats.data["requests"])
 
+    def test_restored_wire_byte_limits(self) -> None:
+        token = "[REDACTED_SECRET_123]"
+        original = chr(0x2615) + chr(10) + chr(34)
+        payload = {"arguments": json.dumps({"key": token}), "other": token}
+        expected = sse_module.dump(restore_json(payload, {token: original}))
+        body = json.dumps(payload).encode()
+        with patch("dlp_headroom_addon.MAX_RESTORED_BYTES", len(expected)):
+            restored, result = dlp_headroom_addon._restore_response_body(body, "identity", "application/json", {token: original})
+            self.assertEqual((restored, result.placeholders), (expected, 2))
+        with patch("dlp_headroom_addon.MAX_RESTORED_BYTES", len(expected) - 1), self.assertRaises(sse_module.OutputLimit):
+            dlp_headroom_addon._restore_response_body(body, "identity", "application/json", {token: original})
+
+    def test_restoration_capacity_recovers_after_overload(self) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as active:
+            for _ in range(4):
+                active.enter_context(sse_module.restoration_slot())
+            with self.assertRaises(sse_module.OutputLimit), sse_module.restoration_slot():
+                self.fail("over-capacity restoration was admitted")
+        with sse_module.restoration_slot():
+            self.assertEqual(sse_module.dump({"ok": True}), b'{"ok":true}')
+
+    def test_over_budget_substitution_bounds_peak_allocation(self) -> None:
+        import tracemalloc
+
+        token = "[REDACTED_SECRET_123]"
+        limit = 64 * 1024
+        raw = json.dumps([token] * 100).encode()
+        mapping = {token: "x" * (limit // 2)}
+        tracemalloc.start()
+        try:
+            with patch("dlp_headroom_addon.MAX_RESTORED_BYTES", limit), self.assertRaises(sse_module.OutputLimit):
+                dlp_headroom_addon._restore_response_body(raw, "identity", "application/json", mapping)
+            _, peak = tracemalloc.get_traced_memory()
+            self.assertLess(peak, 8 * limit)
+        finally:
+            tracemalloc.stop()
+
+    def test_buffered_sse_failure_replaces_entire_response(self) -> None:
+        token = "[REDACTED_SECRET_123]"
+        with tempfile.TemporaryDirectory() as folder:
+            addon = DLP(Path(folder) / "stats.json")
+            wire = b'data: {"text":"[REDACTED_SECRET_123]"}\n\ndata: [DONE]\n\n'
+            message = FakeMessage(gzip.compress(wire), {"content-type": "text/event-stream", "content-encoding": "gzip"})
+            flow = FakeFlow(response=message)
+            addon.mappings[flow.id] = {token: "synthetic" * 20}
+            with patch("dlp.sse.MAX_RESTORED_BYTES", len(wire)):
+                asyncio.run(addon.response(cast(HTTPFlow, flow)))
+            response = cast(HTTPFlow, flow).response
+            assert response is not None
+            self.assertEqual(response.status_code, 502)
+            assert message.content is not None
+            self.assertEqual(json.loads(message.content), {"error": {"code": "restoration_limit"}})
+            self.assertNotIn("content-encoding", message.headers)
+
+    def test_stream_budget_includes_prior_events_and_terminal_frame(self) -> None:
+        data = b'data: {"text":"fixture"}\n\n'
+        end = b"data: [DONE]\n\n"
+        for split in range(1, len(data + end)):
+            with patch("dlp.sse.MAX_RESTORED_BYTES", len(data + end) - 1):
+                stream = SSE({}, require_terminal=True)
+            wire = data + end
+            result = stream(wire[:split]) + stream(wire[split:]) + stream(b"")
+            self.assertTrue(result.startswith(data + b"event: error"))
+            self.assertNotIn(end, result)
+            self.assertTrue(stream.limit_exceeded)
+
+    def test_provider_streams_require_completion(self) -> None:
+        for transcript in TRANSCRIPTS.values():
+            frames = transcript("example")
+            stream = SSE({}, require_terminal=True)
+            stream(encode_stream(frames[:-1]))
+            self.assertIn(b"event: error", stream(b""))
+            complete = SSE({}, require_terminal=True)
+            wire = encode_stream(frames)
+            self.assertEqual(complete(wire) + complete(b""), wire)
+
     def test_sse_all_network_boundaries(self):
         person = "[REDACTED_PERSON_1]"
         secret = "[REDACTED_SECRET_2]"
@@ -1807,7 +1886,7 @@ class DlpHookTests(unittest.TestCase):
             output = stream(self._stats_delta(token[cut:], extra=token))
             self.assertEqual(output.count(b"synthetic fixture"), 2)
             malformed = f"data: {{ {token}\n\n".encode()
-            self.assertEqual(stream(malformed), malformed)
+            self.assertIn(b"event: error", stream(malformed))
             addon.error(cast(HTTPFlow, first))
             addon.error(cast(HTTPFlow, first))
             await addon.response(cast(HTTPFlow, first))
@@ -1822,7 +1901,7 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(persisted["performance"]["bytes_scanned_total"], len(body) + 2)
             self.assertEqual(persisted["restoration"], {
                 "responses_json": 1, "responses_sse": 1, "placeholders_restored_total": 2,
-                "fallbacks": {"decode_error": 1, "sse_abort": 0},
+                "fallbacks": {"decode_error": 1, "sse_abort": 1, "output_limit": 0},
             })
 
         with tempfile.TemporaryDirectory() as folder:
@@ -1850,8 +1929,8 @@ class DlpHookTests(unittest.TestCase):
             for overflow in (b"x" * (len(frame) + 1), self._stats_delta(token[:12])):
                 self._assert_aborted_stream(addon, token, frame, overflow)
             self.assertEqual(addon.stats.data["restoration"], {
-                "responses_json": 0, "responses_sse": 2, "placeholders_restored_total": 2,
-                "fallbacks": {"decode_error": 0, "sse_abort": 2},
+                "responses_json": 0, "responses_sse": 2, "placeholders_restored_total": 4,
+                "fallbacks": {"decode_error": 0, "sse_abort": 2, "output_limit": 2},
             })
 
     def _assert_aborted_stream(self, addon: DLP, token: str, frame: bytes, overflow: bytes) -> None:
@@ -1862,12 +1941,14 @@ class DlpHookTests(unittest.TestCase):
         addon.mappings[flow.id] = {}
         with patch("dlp.sse.MAX_BODY", len(frame)), self.assertLogs("ai-dlp"):
             self.assertIn(b"synthetic fixture", stream(frame))
-            self.assertEqual(stream(frame + overflow), b"")
+            failed = stream(frame + overflow)
+            self.assertIn(b"synthetic fixture", failed)
+            self.assertIn(b"event: error", failed)
             self.assertEqual(stream(frame), b"")
         addon.error(flow)
         asyncio.run(addon.response(flow))
         self.assertTrue(stream.aborted)
-        self.assertEqual(stream.restored_placeholders, 1)
+        self.assertEqual(stream.restored_placeholders, 2)
         self.assertFalse(stream.mapping or stream.pending or stream.buffer or addon.mappings)
 
     def _make_addon(self, folder: str) -> DLP:
@@ -2411,11 +2492,11 @@ class DlpHookTests(unittest.TestCase):
             )
             with self.assertLogs("ai-dlp", level="WARNING"):
                 asyncio.run(dlp_addon.response(cast(HTTPFlow, bomb_flow)))
-            self.assertEqual(bomb_flow.response.content, bomb_payload)
+            self.assertEqual(json.loads(bomb_flow.response.content)["error"]["code"], "restoration_failed")
             self.assertNotIn("gzip-bomb", dlp_addon.mappings)
             self.assertEqual(dlp_addon.stats.data["restoration"], {
                 "responses_json": 2, "responses_sse": 2, "placeholders_restored_total": 2,
-                "fallbacks": {"decode_error": 2, "sse_abort": 0},
+                "fallbacks": {"decode_error": 2, "sse_abort": 1, "output_limit": 0},
             })
 
             dlp_addon.mappings["plain-resp"] = {tok: secret}
@@ -3627,9 +3708,9 @@ class CrossEventSseTests(unittest.TestCase):
         self.assertEqual("".join(ev["choices"][0]["delta"].get("content", "") for ev in done_events if isinstance(ev, dict)), "Hi [RED")
         self.assertEqual(SSE({})(done_wire), done_wire)
         bad_json = b"data: {not-json}\n\n"
-        self.assertEqual(SSE(mapping.copy())(bad_json), bad_json)
+        self.assertIn(b"event: error", SSE(mapping.copy())(bad_json))
         oversized = SSE(mapping.copy())
-        self.assertEqual(oversized(b"x" * (MAX_BODY + 1)), b"")
+        self.assertIn(b"event: error", oversized(b"x" * (MAX_BODY + 1)))
         self.assertTrue(oversized.failed)
         self.assertEqual(oversized(b"more"), b"")
 
@@ -3839,7 +3920,7 @@ class CrossEventSseTests(unittest.TestCase):
         self.assertTrue(concurrent(delta_wire("ok1", tok[:8])))
         with self.assertLogs("ai-dlp", level="WARNING") as logs:
             overflow_out = limited_channels(delta_wire("c3", tok[:6]))
-        self.assertEqual(overflow_out, b"")
+        self.assertIn(b"event: error", overflow_out)
         self.assertTrue(limited_channels.failed)
         self.assertEqual(limited_channels.pending, {})
         self.assertEqual(limited_channels.pending_bytes, 0)
@@ -3874,7 +3955,7 @@ class CrossEventSseTests(unittest.TestCase):
 
         too_small = SSE(mapping.copy(), max_pending_channels=10, max_pending_bytes=one_entry_bytes - 1)
         with self.assertLogs("ai-dlp", level="WARNING"):
-            self.assertEqual(too_small(delta_wire("b1", tok[:6])), b"")
+            self.assertIn(b"event: error", too_small(delta_wire("b1", tok[:6])))
         self.assertTrue(too_small.failed)
         self.assertEqual(too_small.pending_bytes, 0)
 
@@ -4053,7 +4134,7 @@ class CrossEventSseTests(unittest.TestCase):
             start = time.perf_counter()
             out = stream(chat_chunk * 1000 + gemini_chunk * 1000) + stream(b"")
             elapsed = time.perf_counter() - start
-            self.assertEqual(mock_loads.call_count, 0)
+            self.assertEqual(mock_loads.call_count, 2000)
             self.assertEqual(out, chat_chunk * 1000 + gemini_chunk * 1000)
             self.assertLess(elapsed, 0.5)
 
@@ -4074,7 +4155,7 @@ class CrossEventSseTests(unittest.TestCase):
         esc_wire = b'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"\\u005bREDACTED_SECRET_44800001]"},"finish_reason":"stop"}]}\n\n'
         self.assertEqual(self._parse_sse_events(SSE(mapping.copy())(esc_wire))[0]["choices"][0]["delta"]["content"], "top-secret")
         bad_redacted = b"data: {not-json-[REDACTED_SECRET_44800001]\n\n"
-        self.assertEqual(SSE(mapping.copy())(bad_redacted), bad_redacted)
+        self.assertIn(b"event: error", SSE(mapping.copy())(bad_redacted))
 
 
 class PolicyLoadingTests(unittest.TestCase):

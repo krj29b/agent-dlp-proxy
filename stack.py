@@ -800,6 +800,9 @@ def _dlp_extensions(data: dict[str, Any]) -> dict[str, Any]:
     shapes = {**DLP_RECORDS, "started_at": str, "uptime_seconds": int, "in_flight": int}
     out = {key: _project_stat(value, shape) if (value := data.get(key)) is not None else None
            for key, shape in shapes.items()}
+    if out["restoration"] is not None:
+        count = data["restoration"]["fallbacks"].get("output_limit", 0)
+        out["restoration"]["fallbacks"]["output_limit"] = _project_stat(count, int)
     endpoints = data.get("by_endpoint")
     if endpoints is not None and not isinstance(endpoints, dict):
         raise ValueError
@@ -839,7 +842,8 @@ def _dlp_details(data: dict[str, Any]) -> list[str]:
         lines.append(
             f"Restoration: {restoration['responses_sse']} SSE, {restoration['responses_json']} JSON | "
             f"{restoration['placeholders_restored_total']} placeholders restored\n"
-            f"  Fallbacks: {fallbacks['decode_error']} decode, {fallbacks['sse_abort']} SSE abort"
+            f"  Fallbacks: {fallbacks['decode_error']} decode, {fallbacks['sse_abort']} SSE abort, "
+            f"{fallbacks['output_limit']} restoration limits"
         )
     if performance := data["performance"]:
         latency, cache = performance["scan_latency_ms"], performance["span_cache"]

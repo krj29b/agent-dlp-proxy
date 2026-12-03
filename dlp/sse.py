@@ -1,11 +1,14 @@
 """JSON restoration and cross-event SSE delta placeholder restoration."""
 
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import logging
 import re
+from threading import BoundedSemaphore
 from typing import Any
 
 from dlp.types import TOKEN
@@ -123,7 +126,82 @@ def _pending_entry_bytes(
     return total
 
 
+class OutputLimit(ValueError):
+    """Restoration exceeded the available output capacity."""
+
+
+MAX_RESTORED_BYTES = MAX_BODY
+_RESTORE_SLOTS = BoundedSemaphore(4)
+
+
+@dataclass
+class OutputBudget:
+    limit: int
+    replacements: int = 0
+
+    def charge(self, original: str, nested: bool) -> None:
+        if len(original) > self.limit - self.replacements:
+            raise OutputLimit("restored text exceeds output limit")
+        for offset in range(0, len(original), 4096):
+            escaped = json.dumps(original[offset:offset + 4096], ensure_ascii=False)[1:-1]
+            if nested:
+                escaped = json.dumps(escaped, ensure_ascii=False)[1:-1]
+            self.replacements += len(escaped.encode())
+            if self.replacements > self.limit:
+                raise OutputLimit("restored text exceeds output limit")
+
+
+_ACTIVE: ContextVar[OutputBudget | None] = ContextVar("restore_budget", default=None)
+
+
+@contextmanager
+def restoration_slot() -> Iterator[None]:
+    if not _RESTORE_SLOTS.acquire(blocking=False):
+        raise OutputLimit("restoration capacity exhausted")
+    try:
+        yield
+    finally:
+        _RESTORE_SLOTS.release()
+
+
+@contextmanager
+def output_budget(limit: int) -> Iterator[None]:
+    token = _ACTIVE.set(OutputBudget(limit))
+    try:
+        yield
+    finally:
+        _ACTIVE.reset(token)
+
+
+def _json_parts(value: Any) -> Iterator[bytes]:
+    if isinstance(value, str):
+        yield b'"'
+        for offset in range(0, len(value), 4096):
+            yield json.dumps(value[offset:offset + 4096], ensure_ascii=False)[1:-1].encode()
+        yield b'"'
+    elif isinstance(value, (list, dict)):
+        yield b"{" if isinstance(value, dict) else b"["
+        for index, item in enumerate(value):
+            if index:
+                yield b","
+            if isinstance(value, dict):
+                yield from _json_parts(item)
+                yield b":"
+                item = value[item]
+            yield from _json_parts(item)
+        yield b"}" if isinstance(value, dict) else b"]"
+    else:
+        yield json.dumps(value, allow_nan=False).encode()
+
+
 def dump(payload: Any) -> bytes:
+    if budget := _ACTIVE.get():
+        result = bytearray()
+        for part in _json_parts(payload):
+            if len(result) + len(part) > budget.limit:
+                raise OutputLimit("restored JSON exceeds output limit")
+            result.extend(part)
+        return bytes(result)
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
@@ -137,16 +215,18 @@ def restore(
 ) -> str:
     if _MASK_PREFIX not in text:
         return text
-    if not json_escaped and count is None:
+    if not json_escaped and count is None and _ACTIVE.get() is None:
         return TOKEN.sub(lambda match: mapping.get(match[0], match[0]), text)
 
     def replace(match: re.Match[str]) -> str:
         original = mapping.get(match[0])
         if original is None:
             return match[0]
+        if budget := _ACTIVE.get():
+            budget.charge(original, json_escaped)
         if count is not None:
             count.total += 1
-        return json.dumps(original, ensure_ascii=False)[1:-1] if json_escaped else original
+        return dump(original)[1:-1].decode() if json_escaped else original
 
     return TOKEN.sub(replace, text)
 
@@ -551,9 +631,14 @@ class SSE:
         *,
         sorted_keys: tuple[str, ...] | None = None,
         max_key_len: int | None = None,
+        require_terminal: bool = False,
         max_pending_channels: int = MAX_PENDING_CHANNELS,
         max_pending_bytes: int = MAX_PENDING_BYTES,
     ) -> None:
+        self.require_terminal = require_terminal
+        self.terminal = False
+        self.open_candidates: set[int] = set()
+        self.remaining_output = MAX_RESTORED_BYTES
         self.mapping = mapping
         self._sorted_keys: tuple[str, ...] = tuple(sorted(mapping)) if sorted_keys is None else sorted_keys
         self.max_key_len = (
@@ -570,49 +655,79 @@ class SSE:
         self._replacements = ReplacementCount()
         self.decode_fallbacks: int = 0
         self.aborted: bool = False
+        self.limit_exceeded = False
 
     @property
     def restored_placeholders(self) -> int:
         return self._replacements.total
 
     def __call__(self, chunk: bytes) -> bytes:
+        return self.transform(chunk, final=not chunk)
+
+    def transform(self, chunk: bytes, *, final: bool) -> bytes:
         if self.failed:
             return b""
-        self.buffer.extend(chunk)
-        events: list[bytes] = []
+        output = bytearray()
+        try:
+            with restoration_slot():
+                self.buffer.extend(chunk)
+                self._read_events(output)
+                if final:
+                    self._finish(output)
+                return bytes(output)
+        except (ValueError, TypeError, AttributeError, RecursionError) as exc:
+            self.limit_exceeded = isinstance(exc, OutputLimit)
+            self.decode_fallbacks += int(not self.limit_exceeded)
+            output.extend(self.abort("DLP restoration limit" if isinstance(exc, OutputLimit) else "DLP malformed stream"))
+        return bytes(output)
+
+    def _emit(self, output: bytearray, data: bytes) -> None:
+        if len(data) > self.remaining_output:
+            raise OutputLimit("stream exceeds output limit")
+        output.extend(data)
+        self.remaining_output -= len(data)
+
+    def _read_events(self, output: bytearray) -> None:
         start = 0
-        before = (self.restored_placeholders, self.decode_fallbacks)
         while match := self.delimiter.search(self.buffer, self.search_from):
             if match.start() - start > MAX_BODY:
-                return self._discard_chunk(before)
+                raise OutputLimit("oversized event")
             self.last_sep = match[0]
-            events.append(self.event(bytes(self.buffer[start:match.start()]), match[0]))
-            if self.failed:
-                return self._discard_chunk(before)
-            events.append(match[0])
+            before = self.restored_placeholders
+            try:
+                with output_budget(min(MAX_BODY, self.remaining_output)):
+                    event = self.event(bytes(self.buffer[start:match.start()]), match[0])
+                if len(event) > MAX_BODY:
+                    raise OutputLimit("oversized output event")
+                self._emit(output, event + match[0])
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                self._replacements.total = before
+                raise
             start = self.search_from = match.end()
         del self.buffer[:start]
         self.search_from = max(0, len(self.buffer) - 3)
         if len(self.buffer) > MAX_BODY:
-            return self._discard_chunk(before)
-        if not chunk:
-            events.extend(self._flush_channels(list(self.pending), self.last_sep))
-            events.append(bytes(self.buffer))
-            self.clear()
-        return b"".join(events)
+            raise OutputLimit("oversized event")
 
-    def _discard_chunk(self, before: tuple[int, int]) -> bytes:
-        self._replacements.total, self.decode_fallbacks = before
-        return b"" if self.failed else self.abort()
+    def _finish(self, output: bytearray) -> None:
+        if self.require_terminal and not self.terminal:
+            raise ValueError("missing terminal SSE event")
+        if self.buffer.strip():
+            raise ValueError("incomplete SSE frame")
+        with output_budget(min(MAX_BODY, self.remaining_output)):
+            for frame in self._flush_channels(list(self.pending), self.last_sep):
+                self._emit(output, frame)
+        self.clear()
 
-    def abort(self, reason: str = "DLP stopped processing an oversized SSE event") -> bytes:
+    def abort(self, reason: str) -> bytes:
         self.failed = True
         self.aborted = True
         self.clear()
         LOG.warning(reason)
-        return b""
+        return b'event: error\ndata: {"type":"error","error":{"type":"restoration_error","message":"DLP restoration failed"}}\n\n'
 
     def clear(self) -> None:
+        self.open_candidates.clear()
         self.buffer.clear()
         self._clear_pending()
         self.mapping.clear()
@@ -656,7 +771,7 @@ class SSE:
             self._replacements.total += count.total
         return flushed
 
-    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes, count: ReplacementCount) -> bool:
+    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes, count: ReplacementCount) -> None:
         for slot in slots:
             prev = self._pop_pending(slot.channel)
             combined = (prev.held if prev is not None else "") + slot.text
@@ -673,9 +788,7 @@ class SSE:
                 held = ""
             slot.set_text(safe)
             if held and not self._store_pending(slot, held, event_header):
-                self.abort("DLP stopped processing an SSE stream that exceeded pending buffer limits")
-                return False
-        return True
+                raise OutputLimit("pending buffer limit")
 
     def _can_bypass(self, event: bytes) -> bool:
         return (
@@ -686,14 +799,13 @@ class SSE:
         )
 
     def event(self, event: bytes, sep: bytes = b"\n\n") -> bytes:
-        if not self.mapping or self._can_bypass(event):
-            return event
         lines = re.split(rb"(\r?\n)", event)
         data = _extract_data_lines(lines)
         if not data:
             return event
         raw = b"\n".join(value for _, value in data)
         if raw.strip() == b"[DONE]":
+            self.terminal = True
             return b"".join(self._flush_channels(list(self.pending), sep)) + event
         return self._transform_json_event(event, lines, data, raw, sep)
 
@@ -704,10 +816,9 @@ class SSE:
         slots: list[DeltaSlot],
         raw: bytes,
         sep: bytes,
-    ) -> tuple[bytes, bytes] | None:
+    ) -> tuple[bytes, bytes]:
         count = ReplacementCount()
-        if not self._process_slots(slots, _extract_event_header(lines), count):
-            return None
+        self._process_slots(slots, _extract_event_header(lines), count)
         handled = {slot.channel for slot in slots}
         remaining = [ch for ch in _flush_channels_for_payload(payload, list(self.pending)) if ch not in handled]
         prefix_bytes = b"".join(self._flush_channels(remaining, sep))
@@ -720,25 +831,24 @@ class SSE:
         if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
             return None
         count = ReplacementCount()
-        try:
-            transformed = dump(restore_json(payload, self.mapping, count=count))
-        except (ValueError, RecursionError):
-            self.decode_fallbacks += 1
-            return None
+        transformed = dump(restore_json(payload, self.mapping, count=count))
         self._replacements.total += count.total
         return transformed
 
-    def _render_slot_event(
-        self, payload: dict[str, Any], lines: list[bytes], slots: list[DeltaSlot], raw: bytes, sep: bytes,
-    ) -> tuple[bytes, bytes] | None:
-        before = self.restored_placeholders
-        try:
-            return self._transform_slot_event(payload, lines, slots, raw, sep)
-        except (ValueError, RecursionError):
-            self._replacements.total = before
-            self._clear_pending()
-            self.decode_fallbacks += 1
-            return None
+    def _observe_completion(self, payload: dict[str, Any]) -> None:
+        if payload.get("type") in ("response.completed", "response.failed", "response.incomplete", "message_stop", "error"):
+            self.terminal = True
+        if "error" in payload or (payload.get("promptFeedback") or {}).get("blockReason"):
+            self.terminal = True
+        for candidate in payload.get("candidates", []):
+            index = candidate.get("index", 0)
+            if candidate.get("finishReason"):
+                self.open_candidates.discard(index)
+            else:
+                self.open_candidates.add(index)
+            if len(self.open_candidates) > MAX_PENDING_CHANNELS:
+                raise OutputLimit("too many stream candidates")
+            self.terminal = not self.open_candidates
 
     def _transform_json_event(
         self,
@@ -748,17 +858,14 @@ class SSE:
         raw: bytes,
         sep: bytes,
     ) -> bytes:
-        try:
-            payload = json.loads(raw)
-        except (ValueError, RecursionError):
-            self.decode_fallbacks += 1
+        payload = json.loads(raw)
+        if self.require_terminal and isinstance(payload, dict):
+            self._observe_completion(payload)
+        if not self.mapping or self._can_bypass(event):
             return event
         slots = extract_delta_slots(payload)
         if slots:
-            result = self._render_slot_event(payload, lines, slots, raw, sep)
-            if result is None:
-                return b"" if self.failed else event
-            prefix_bytes, transformed = result
+            prefix_bytes, transformed = self._transform_slot_event(payload, lines, slots, raw, sep)
         else:
             prefix_bytes = b"".join(self._flush_channels(_flush_channels_for_payload(payload, list(self.pending)), sep))
             transformed = self._transform_plain_event(payload, raw)
