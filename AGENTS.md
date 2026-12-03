@@ -10,7 +10,7 @@
 - `src/agent_dlp/cli.py`, `src/agent_dlp/config.py`, `src/agent_dlp/diagnostics.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI (`python -m agent_dlp`), runtime configuration, diagnostics, Bash entry point, and PATH wrapper installer.
 - `tests/` — test suites (`tests/test_dlp.py`, `tests/test_integration.py`, `tests/test_install.sh`).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venvs/runtime/bin/python -m benchmarks.runner`).
-- `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/` and `.specs/proposals/{pending,accepted}/`.
+- `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/plans/` and `.specs/proposals/{pending,accepted}/`.
 - `scripts/quality_gate.py` — pre-commit quality gate runner.
 
 Environments:
@@ -33,7 +33,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - **Branching & PRs**: `main` is protected by an active GitHub ruleset (`Protect main` — requires a PR and all 19 CI checks on an up-to-date branch). Always cut a short-lived branch from `main` (`feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `chore/<topic>`) and open a pull request instead of committing or pushing directly to `main`.
 - **Commit messages**: Use Conventional Commits (`<type>(<scope>): <imperative summary>`, e.g., `feat(dlp): ...`, `fix(ci): ...`, `docs: ...`, `test(install): ...`, `chore(release): ...`; lowercase type/scope, `<= 72` chars, no trailing period, optional milestone ID in parentheses such as `(P2-03)`).
 - Check `DEAD_ENDS.md` (if present locally) before attempting non-obvious workarounds, and log any abandoned approach there so subsequent agents do not repeat it.
-- Check `.specs/` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`, `status.md`), and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
+- Check `.specs/plans/` and `.specs/status.md` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`) and status, and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
 - **Protect local untracked workspaces**: Never run destructive untracked cleanups (`git clean -f`, `git clean -fd`, `git clean -fdx`) and never delete `.specs/` or `.build/` (they are gitignored local state with no Git history).
 - Run tests via `.venvs/runtime`:
   - `.venvs/runtime/bin/python -m tests.test_dlp` (Windows: `.venvs/runtime/Scripts/python.exe -m tests.test_dlp`)
