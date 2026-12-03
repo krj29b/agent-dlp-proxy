@@ -29,7 +29,7 @@ if str(ROOT) not in sys.path:
 
 from dlp.engine import DEFAULT_SCOPE, MAX_CACHE, MAX_SESSION_MAPPINGS, CacheMetrics, Scanner, VaultMetrics  # noqa: E402
 from dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy  # noqa: E402
-from dlp.sse import MAX_BODY, SSE, ReplacementCount, dump, restore_json  # noqa: E402
+from dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, OutputLimit, ReplacementCount, dump, output_budget, restoration_slot, restore_json  # noqa: E402
 from route_registry import DEFAULT_ROUTES, RouteRegistry, RouteSpec  # noqa: E402
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, VaultScope, child_runtime_config  # noqa: E402
 from session_scope import session_exists, verify_proxy_authorization  # noqa: E402
@@ -67,10 +67,11 @@ class Restoration:
     placeholders: int = 0
     decode_errors: int = 0
     sse_abort: bool = False
+    output_limit: bool = False
 
     @classmethod
     def from_stream(cls, stream: SSE) -> "Restoration":
-        return cls(stream.restored_placeholders, stream.decode_fallbacks, stream.aborted)
+        return cls(stream.restored_placeholders, stream.decode_fallbacks, stream.aborted, stream.limit_exceeded)
 
 
 def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
@@ -152,7 +153,7 @@ class DLPStats:
             "vault": {},
             "restoration": {
                 "responses_json": 0, "responses_sse": 0, "placeholders_restored_total": 0,
-                "fallbacks": {"decode_error": 0, "sse_abort": 0},
+                "fallbacks": {"decode_error": 0, "sse_abort": 0, "output_limit": 0},
             },
             "performance": {
                 "bytes_scanned_total": 0, "scan_latency_ms": {"count": 0, "avg": 0.0, "p95": 0.0, "max": 0.0},
@@ -325,6 +326,7 @@ class DLPStats:
                 stats[field] += 1
                 stats["placeholders_restored_total"] += result.placeholders
                 stats["fallbacks"]["decode_error"] += result.decode_errors
+                stats["fallbacks"]["output_limit"] += int(result.output_limit)
                 stats["fallbacks"]["sse_abort"] += int(result.sse_abort)
             return self._stage_snapshot()
 
@@ -571,11 +573,16 @@ def _restore_response_body(
 ) -> tuple[bytes, Restoration]:
     body = _checked_body(raw, encoding)
     if mime == "text/event-stream":
-        stream = SSE(mapping, sorted_keys=sorted_keys, max_key_len=max_key_len)
-        restored = stream(body) + stream(b"")
+        stream = SSE(mapping, require_terminal=True, sorted_keys=sorted_keys, max_key_len=max_key_len)
+        restored = stream.transform(body, final=True)
+        if stream.limit_exceeded:
+            raise OutputLimit("buffered SSE limit")
+        if stream.failed:
+            raise ValueError("buffered SSE restoration failed")
         return restored, Restoration.from_stream(stream)
     count = ReplacementCount()
-    restored = dump(restore_json(json.loads(body), mapping, count=count))
+    with restoration_slot(), output_budget(MAX_RESTORED_BYTES):
+        restored = dump(restore_json(json.loads(body), mapping, count=count))
     return restored, Restoration(placeholders=count.total)
 
 
@@ -800,7 +807,7 @@ class DLP:
             scope = self._flow_scopes.get(flow.id)
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id], scope=scope)
             flow.response.headers.pop("content-length", None)
-            flow.response.stream = SSE(mapping, sorted_keys=sorted_keys, max_key_len=max_key_len)
+            flow.response.stream = SSE(mapping, require_terminal=True, sorted_keys=sorted_keys, max_key_len=max_key_len)
 
     async def _restore_buffered(
         self,
@@ -828,12 +835,20 @@ class DLP:
         mapping: dict[str, str] = {}
         try:
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope)
-            if not mapping:
+            if not mapping and mime != "text/event-stream":
                 return Restoration()
             return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
-        except (ValueError, TypeError, RecursionError, zlib.error, zstd_codec.ZstdError):
-            LOG.warning("DLP could not decode the response")
-            return Restoration(decode_errors=1)
+        except (ValueError, TypeError, RecursionError, zlib.error, zstd_codec.ZstdError) as exc:
+            LOG.warning("DLP response restoration failed")
+            response.status_code = 502
+            response.headers.clear()
+            response.headers["content-type"] = "application/json"
+            reason = "restoration_limit" if isinstance(exc, OutputLimit) else "restoration_failed"
+            response.content = dump({"error": {"code": reason}})
+            return Restoration(
+                decode_errors=int(not isinstance(exc, OutputLimit)), sse_abort=mime == "text/event-stream",
+                output_limit=isinstance(exc, OutputLimit),
+            )
         finally:
             mapping.clear()
 

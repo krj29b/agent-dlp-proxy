@@ -175,7 +175,9 @@ sequenceDiagram
 
 ### Cross-event SSE restoration (`dlp/sse.py`)
 
-Streaming responses can split a single `[REDACTED_...]` placeholder across arbitrary TCP chunks or JSON `delta` events (including escaped JSON strings inside tool-call arguments). `SSE` buffers only the bounded pending suffix needed to complete a potential placeholder match, flushes non-matching text immediately, scopes delta/part/item completion events to their protocol identifiers, caps per-stream pending state at 64 channels and 64 KiB, and flushes remaining buffered channels on response termination or stream EOF.
+Streaming responses can split a single `[REDACTED_...]` placeholder across arbitrary TCP chunks or JSON `delta` events (including escaped JSON strings inside tool-call arguments). `SSE` buffers only the bounded pending suffix needed to complete a potential placeholder match, flushes non-matching text immediately, scopes delta/part/item completion events to their protocol identifiers, caps per-stream pending state at 64 channels and 64 KiB, and flushes remaining buffered channels at protocol completion.
+
+Protected restoration limits each buffered JSON response, SSE event, and cumulative SSE response to 8 MiB of UTF-8 output. The count includes JSON escaping, SSE framing, and flushed fragments. Four concurrent transformations may expand data. A buffered failure returns HTTP 502 with a fixed error code. After streaming headers have been sent, completed events remain visible and one fixed SSE error frame signals failure. This control frame can exceed the remaining data allowance. The proxy discards later upstream bytes and releases pending mappings. A truncated frame or EOF before provider completion also produces an error.
 
 ---
 
