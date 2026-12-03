@@ -5,8 +5,8 @@ from pathlib import Path
 import re
 from typing import Any
 
-from dlp.policy import ProseNerConfig
-from dlp.types import PRIO_PROSE, Span
+from agent_dlp.dlp.policy import ProseNerConfig
+from agent_dlp.dlp.types import PRIO_PROSE, Span
 
 
 DEFAULT_EN_MODEL = "Isotonic/deberta-v3-base_finetuned_ai4privacy_v2"

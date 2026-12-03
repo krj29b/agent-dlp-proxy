@@ -5,7 +5,7 @@ from collections import Counter
 import math
 import re
 
-from dlp.types import PRIO_SECRET, Span
+from agent_dlp.dlp.types import PRIO_SECRET, Span
 
 
 PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")

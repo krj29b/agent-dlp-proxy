@@ -10,8 +10,8 @@ import re
 import stat
 from typing import Any, BinaryIO, Literal
 
-from dlp.engine import Scanner
-from dlp.types import Span, apply_spans
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.types import Span, apply_spans
 
 
 SCHEMA_VERSION = 1

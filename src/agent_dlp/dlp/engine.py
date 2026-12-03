@@ -9,10 +9,10 @@ import secrets
 from threading import Lock
 from typing import Any, Literal
 
-from dlp.pii import scan_pii
-from dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
-from dlp.secrets import scan_secrets
-from dlp.types import PRIO_LITERAL, Span, TOKEN, apply_spans, resolve_spans
+from agent_dlp.dlp.pii import scan_pii
+from agent_dlp.dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
+from agent_dlp.dlp.secrets import scan_secrets
+from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, apply_spans, resolve_spans
 
 
 type WalkContext = Literal["root", "envelope", "tool_def", "schema", "config", "payload"]
@@ -436,7 +436,7 @@ class Scanner:
         self._deny_patterns, self._domain_pattern = compile_policy_patterns(self.policy)
         self.prose_ner = None
         if self.policy.prose_ner.enabled:
-            from dlp.prose import ProseNerScanner
+            from agent_dlp.dlp.prose import ProseNerScanner
 
             self.prose_ner = ProseNerScanner(self.policy.prose_ner, local_files_only=local_models_only)
 

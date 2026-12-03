@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from typing import Any
 
-from runtime_config import Mode
+from agent_dlp.config import Mode
 
 SERVICE_NAMES = {"mitmdump", "anthropic", "openai", "google"}
 

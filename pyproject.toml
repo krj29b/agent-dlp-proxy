@@ -6,12 +6,12 @@ build-backend = "uv_build"
 cache-dir = ".cache/uv"
 
 [tool.uv.build-backend]
-module-name = "dlp"
-module-root = ""
+module-name = "agent_dlp"
+module-root = "src"
 
 [project]
 name = "agent-dlp-proxy"
-version = "0.3.0"
+version = "0.4.0"
 description = "Local code-first DLP and token-compression proxy stack for CLI coding agents"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -21,6 +21,9 @@ dependencies = [
     "psutil==7.2.2",
     "certifi==2026.11.20",
 ]
+
+[project.scripts]
+agent-dlp = "agent_dlp.cli:main"
 
 [dependency-groups]
 headroom = [
@@ -49,7 +52,7 @@ cache-dir = ".cache/ruff"
 select = ["E4", "E7", "E9", "F", "B", "S", "UP", "RUF", "PTH", "SIM", "C4", "PIE", "ASYNC"]
 
 [tool.ruff.lint.per-file-ignores]
-"test_dlp.py" = ["S101", "S105", "S106"]
+"tests/test_dlp.py" = ["S101", "S105", "S106"]
 
 [tool.pyright]
 pythonVersion = "3.12"
@@ -57,47 +60,25 @@ typeCheckingMode = "standard"
 reportUnnecessaryTypeIgnoreComment = "error"
 reportMissingTypeStubs = "none"
 include = [
+    "src",
+    "tests",
+    "scripts",
     "benchmarks",
-    "dlp",
-    "agent_dlp.py",
-    "diagnostics.py",
-    "route_registry.py",
-    "runtime_config.py",
-    "session_scope.py",
-    "service_runner.py",
-    "stack_state.py",
-    "dlp_headroom_addon.py",
-    "stack.py",
-    "quality_gate.py",
-    "scripts/check-licenses.py",
-    "scripts/release-notes.py",
-    "scripts/repo_map.py",
-    "scripts/select_tests.py",
-    "test_dlp.py",
-    "test_integration.py",
 ]
 extraPaths = [
+    "src",
+    ".venvs/runtime/Lib/site-packages",
+    ".venvs/runtime/lib/python3.12/site-packages",
     ".venvs/quality/Lib/site-packages",
     ".venvs/quality/lib/python3.12/site-packages",
 ]
 
 [tool.coverage.run]
 branch = true
-source = [
-    "dlp",
-    "dlp_headroom_addon",
-    "route_registry",
-    "runtime_config",
-    "session_scope",
-    "stack_state",
-    "service_runner",
-    "agent_dlp",
-    "stack",
-    "diagnostics",
-]
+source = ["src/agent_dlp"]
 
 [tool.coverage.report]
-omit = ["dlp/prose.py"]
+omit = ["src/agent_dlp/dlp/prose.py"]
 show_missing = true
 fail_under = 80
 

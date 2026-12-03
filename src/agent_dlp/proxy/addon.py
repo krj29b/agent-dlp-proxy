@@ -12,7 +12,6 @@ import math
 import os
 from pathlib import Path
 import re
-import sys
 from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
@@ -22,17 +21,12 @@ import zlib
 from backports import zstd as zstd_codec
 from mitmproxy import connection, ctx, exceptions, http
 
-
-ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES, CacheMetrics, Scanner, VaultMetrics, mapping_bytes  # noqa: E402
-from dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy  # noqa: E402
-from dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, OutputLimit, ReplacementCount, dump, output_budget, restoration_slot, restore_json  # noqa: E402
-from route_registry import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec  # noqa: E402
-from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, VaultScope, child_runtime_config  # noqa: E402
-from session_scope import session_exists, verify_proxy_authorization  # noqa: E402
+from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, VaultScope, child_runtime_config
+from agent_dlp.dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES, CacheMetrics, Scanner, VaultMetrics, mapping_bytes
+from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
+from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, OutputLimit, ReplacementCount, dump, output_budget, restoration_slot, restore_json
+from agent_dlp.proxy.routes import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec
+from agent_dlp.proxy.session import session_exists, verify_proxy_authorization
 
 
 LOG = logging.getLogger("ai-dlp")

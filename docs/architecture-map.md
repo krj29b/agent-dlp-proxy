@@ -4,24 +4,24 @@
 
 | Path | Responsibility |
 |---|---|
-| dlp/engine.py | Scanner, vault, JSON traversal |
-| dlp/types.py | Detection spans, conflict resolution |
-| dlp/secrets.py | Credential detection |
-| dlp/pii.py | Structured PII detection |
-| dlp/policy.py | Policy loading and validation |
-| dlp/prose.py | Optional prose NER |
-| dlp/local.py | Standalone scanning |
-| dlp/sse.py | JSON and streaming restoration |
-| dlp_headroom_addon.py | HTTP interception and transport |
-| route_registry.py | Provider and gateway routing |
-| runtime_config.py | Runtime configuration |
-| stack.py, stack_state.py, service_runner.py | Stack lifecycle, persistent state and bounded service logging |
-| session_scope.py | Run-scoped proxy authorization and session cleanup |
-| diagnostics.py | Runtime diagnostics |
-| agent_dlp.py | CLI interface |
-| test_dlp.py, test_integration.py, test_install.sh | Unit, protocol integration, and installer tests |
+| src/agent_dlp/dlp/engine.py | Scanner, vault, JSON traversal |
+| src/agent_dlp/dlp/types.py | Detection spans, conflict resolution |
+| src/agent_dlp/dlp/secrets.py | Credential detection |
+| src/agent_dlp/dlp/pii.py | Structured PII detection |
+| src/agent_dlp/dlp/policy.py | Policy loading and validation |
+| src/agent_dlp/dlp/prose.py | Optional prose NER |
+| src/agent_dlp/dlp/local.py | Standalone scanning |
+| src/agent_dlp/dlp/sse.py | JSON and streaming restoration |
+| src/agent_dlp/proxy/addon.py | HTTP interception and transport |
+| src/agent_dlp/proxy/routes.py | Provider and gateway routing |
+| src/agent_dlp/proxy/session.py | Run-scoped proxy authorization and session cleanup |
+| src/agent_dlp/config.py | Runtime configuration |
+| src/agent_dlp/stack/manager.py, state.py, runner.py | Stack lifecycle, persistent state and bounded service logging |
+| src/agent_dlp/diagnostics.py | Runtime diagnostics |
+| src/agent_dlp/cli.py | CLI interface |
+| tests/test_dlp.py, tests/test_integration.py, tests/test_install.sh | Unit, protocol integration, and installer tests |
 | scripts/repo_map.py, scripts/select_tests.py | Symbol locations and test planning |
-| quality_gate.py | Full local quality gate |
+| scripts/quality_gate.py | Full local quality gate |
 | benchmarks/ | Accuracy, fidelity and performance |
 
 ## Documentation routing

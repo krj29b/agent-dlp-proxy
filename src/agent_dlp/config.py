@@ -10,10 +10,10 @@ import os
 from pathlib import Path
 import tomllib
 
-from route_registry import DEFAULT_ROUTES, RouteError, RouteRegistry, load_route_registry, validate_routes_for_mode
+from agent_dlp.proxy.routes import DEFAULT_ROUTES, RouteError, RouteRegistry, load_route_registry, validate_routes_for_mode
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_FILE = ROOT / "agent-dlp.toml"
 LOOPBACK = "127.0.0.1"
 SNAPSHOT_ENV = "_AGENT_DLP_RUNTIME_SNAPSHOT"

@@ -18,7 +18,7 @@ For the CLI, 0 indicates command success, 1 an operational failure, 2 invalid us
 
 ## Verify a tagged release
 
-Use this procedure for releases built with the provenance workflow. The historical `v0.2.0` qualification record predates it. The source tarball contains the CLI, installer, dependency locks and tests. The wheel contains the importable `dlp` library. Each release also includes inventories, license reports and CycloneDX SBOMs for the two Linux runtime profiles.
+Use this procedure for releases built with the provenance workflow. The historical `v0.2.0` qualification record predates it. The source tarball contains the CLI, installer, dependency locks and tests. The wheel contains the importable `agent_dlp` package (including `agent_dlp.dlp`). Each release also includes inventories, license reports and CycloneDX SBOMs for the two Linux runtime profiles.
 
 In Bash, set `TAG` to the desired release tag and `EXPECTED_COMMIT` to the full commit SHA from the reviewed release revision. Use an empty directory and a recent authenticated GitHub CLI. Fetching the tag and peeling it to a commit works with both annotated and lightweight tags. For a maintainer-signed annotated tag, also run `git --git-dir=source.git verify-tag "$TAG"` with the maintainer's trusted public key.
 

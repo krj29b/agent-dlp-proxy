@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (implemented on `feat/deterministic-session-placeholders`)
 - **Date:** 2026-12-02
-- **Related:** [System Architecture](../architecture.md) · [Threat Model](../threat-model.md) · [P0 Requirements](../qualification/p0-requirements.md) · [dlp/engine.py](../../dlp/engine.py) · [dlp/sse.py](../../dlp/sse.py) · [dlp_headroom_addon.py](../../dlp_headroom_addon.py)
+- **Related:** [System Architecture](../architecture.md) · [Threat Model](../threat-model.md) · [P0 Requirements](../qualification/p0-requirements.md) · [dlp/engine.py](../../src/agent_dlp/dlp/engine.py) · [dlp/sse.py](../../src/agent_dlp/dlp/sse.py) · [dlp_headroom_addon.py](../../src/agent_dlp/proxy/addon.py)
 
 ---
 

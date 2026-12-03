@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (implemented in `f5f7d2e`)
 - **Date:** 2026-11-28
-- **Related:** [System Architecture](../architecture.md#2-operating-modes-and-route-scope) · [Threat Model](../threat-model.md) · [runtime_config.py](../../runtime_config.py)
+- **Related:** [System Architecture](../architecture.md#2-operating-modes-and-route-scope) · [Threat Model](../threat-model.md) · [runtime_config.py](../../src/agent_dlp/config.py)
 
 ---
 

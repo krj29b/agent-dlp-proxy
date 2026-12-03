@@ -16,9 +16,9 @@ import tracemalloc
 from typing import Any, Literal
 
 from benchmarks.corpus import CLEAN_SNIPPET
-from dlp.engine import Scanner
-from dlp.policy import Policy
-from dlp.sse import SSE, dump, restore_json
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.sse import SSE, dump, restore_json
 
 
 SCHEMA_VERSION = 1

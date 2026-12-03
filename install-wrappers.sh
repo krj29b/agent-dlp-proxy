@@ -81,8 +81,8 @@ fi
 install_cmd_launcher() {
     local name="$1"
     shift
-    printf '@echo off\r\nif not exist "%s\\.venvs\\runtime\\Scripts\\python.exe" (\r\n    >&2 echo agent-dlp: The DLP runtime is missing. Run ./install.sh.\r\n    exit /b 3\r\n)\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" "%s\\agent_dlp.py" %s%%*\r\n' \
-        "$win_stack" "$win_stack" "$win_stack" "$*${1:+ }" > "$bin_dir/$name.cmd"
+    printf '@echo off\r\nif not exist "%s\\.venvs\\runtime\\Scripts\\python.exe" (\r\n    >&2 echo agent-dlp: The DLP runtime is missing. Run ./install.sh.\r\n    exit /b 3\r\n)\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -m agent_dlp %s%%*\r\n' \
+        "$win_stack" "$win_stack" "$*${1:+ }" > "$bin_dir/$name.cmd"
 }
 
 if command -v cygpath >/dev/null 2>&1 && command -v powershell.exe >/dev/null 2>&1; then
@@ -93,10 +93,10 @@ if command -v cygpath >/dev/null 2>&1 && command -v powershell.exe >/dev/null 2>
     for agent in codex claude; do
         install_cmd_launcher "safe-$agent" run --legacy-wrapper "$agent" --
     done
-    printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" "%s\\stack.py" stats %%*\r\n' \
-        "$win_stack" "$win_stack" > "$bin_dir/safe-ai-stats.cmd"
-    printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" "%s\\stack.py" stop %%*\r\n' \
-        "$win_stack" "$win_stack" > "$bin_dir/safe-ai-stop.cmd"
+    printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -m agent_dlp.stack.manager stats %%*\r\n' \
+        "$win_stack" > "$bin_dir/safe-ai-stats.cmd"
+    printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -m agent_dlp.stack.manager stop %%*\r\n' \
+        "$win_stack" > "$bin_dir/safe-ai-stop.cmd"
 
     if [[ "$update_path" -eq 1 ]]; then
         WIN_BIN_DIR="$win_bin" powershell.exe -NoProfile -Command '

@@ -11,7 +11,7 @@ import re
 from threading import BoundedSemaphore
 from typing import Any
 
-from dlp.types import TOKEN
+from agent_dlp.dlp.types import TOKEN
 
 
 LOG = logging.getLogger("ai-dlp")

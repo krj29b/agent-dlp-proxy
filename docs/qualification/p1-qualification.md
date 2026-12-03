@@ -20,7 +20,7 @@ The test uses an empty managed Python directory, disables uv's package cache and
 
 | STAB-07 criterion | Evidence |
 | --- | --- |
-| Fresh install on declared platforms and deployment modes | [Smoke test](../../test_install.sh) and [CI matrix](../../.github/workflows/ci.yml). See the platform results below. |
+| Fresh install on declared platforms and deployment modes | [Smoke test](../../tests/test_install.sh) and [CI matrix](../../.github/workflows/ci.yml). See the platform results below. |
 | Management, legacy launchers, precedence, mode, status, stats and shutdown | The smoke test uses the installed management CLI and legacy stats and stop launchers. `AgentCliTests` and `RuntimeConfigTests` exercise legacy agent arguments and exit codes, configuration precedence and mode selection. |
 | Missing runtime, invalid config, occupied ports and unavailable services | The smoke test expects exit `3` for the absent runtime and exit `2` with `CONFIG_INVALID` for invalid mode. `RuntimeConfigTests.test_occupied_port_prevents_launch` and `LifecycleTests.test_status_detects_unowned_listener_and_dependency_crash` cover port conflicts and service failure. Lifecycle status supplies the service diagnostic, and doctor supplies preflight diagnostics. |
 | Partial startup, repeated start/stop, ownership and cleanup | The smoke test requires matching start to leave the stack ready, repeated stop to succeed and the process registry to be removed. `LifecycleTests` covers lock contention, stale and reused process identities and shutdown failure. `FullStackTests` checks real loopback readiness, partial-start cleanup and restart. |

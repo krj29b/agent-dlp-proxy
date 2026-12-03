@@ -20,16 +20,16 @@ import time
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.request import ProxyHandler, build_opener
 
-from dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
-from route_registry import BACKEND_DEFAULT_ORIGINS, RouteRegistry
-from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, ConfigError, Mode, RuntimeConfig, load_runtime_config
-from session_scope import clear_sessions
-from stack_state import Phase, StackState, StateError, read_state, write_state
+from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, Mode, RuntimeConfig, load_runtime_config
+from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
+from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
+from agent_dlp.proxy.session import clear_sessions
+from agent_dlp.stack.state import Phase, StackState, StateError, read_state, write_state
 
 if TYPE_CHECKING:
     from psutil import Process
 
-ROOT = Path(__file__).resolve().parent
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 STATE = DEFAULT_CONFIG.state_dir / "processes.json"
 PERF_RE = re.compile(r"\bPERF\b.*\btok_before=(\d+)\b.*\btotal_saved=(\d+)\b")
 STATUS_REMEDIES = {
@@ -242,7 +242,7 @@ def _bounded_command(name: str, command: list[str], log: Path) -> list[str]:
     if not Path(command[0]).is_file():
         raise FileNotFoundError
     env, entry_point = (".venvs/runtime", "mitmdump") if name == "mitmdump" else (".venvs/headroom", "headroom")
-    return [executable(env, "python"), str(ROOT / "service_runner.py"), str(log), entry_point, *command[1:]]
+    return [executable(env, "python"), str(PACKAGE_ROOT / "stack" / "runner.py"), str(log), entry_point, *command[1:]]
 
 
 def _record_service(
@@ -349,7 +349,7 @@ def service_commands(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegist
     services = _headroom_commands(config) if config.mode.uses_headroom else []
     hosts = registry.allow_hosts_regex()
     services.append(("mitmdump", config.proxy_port, [
-        executable(".venvs/runtime", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
+        executable(".venvs/runtime", "mitmdump"), "-s", str(PACKAGE_ROOT / "proxy" / "addon.py"),
         "--listen-host", LOOPBACK, "--set", f"confdir={config.ca_dir}", "--allow-hosts", hosts,
         "--set", "connection_strategy=lazy", "--set", "ssl_insecure=false", "--set", "flow_detail=0",
         "--set", "termlog_verbosity=warn", "-p", str(config.proxy_port),

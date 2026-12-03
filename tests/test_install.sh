@@ -6,7 +6,7 @@ mode="${1:-}"
 case "$mode" in
     dlp-only|combined) protection=enabled_on_mapped_routes ;;
     compression-only) protection=disabled ;;
-    *) printf 'Usage: bash test_install.sh {dlp-only|combined|compression-only}\n' >&2; exit 2 ;;
+    *) printf 'Usage: bash tests/test_install.sh {dlp-only|combined|compression-only}\n' >&2; exit 2 ;;
 esac
 if [[ -e .venvs || -e .venv || -e .headroom-venv || -e agent-dlp.toml || -e logs || -e .build/p1-install ]]; then
     printf 'Run the installation smoke test in a clean checkout.\n' >&2
@@ -45,7 +45,7 @@ if command -v cygpath >/dev/null 2>&1; then
 fi
 export UV_PYTHON_INSTALL_DIR
 
-trap 'if [[ -x "$python" ]]; then "$python" agent_dlp.py stop; fi' EXIT
+trap 'if [[ -x "$python" ]]; then "$python" -m agent_dlp stop; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

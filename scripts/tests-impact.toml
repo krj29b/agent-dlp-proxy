@@ -2,35 +2,35 @@
 
 # Exact repository-relative paths and directory prefixes ending in "/".
 # Leave uncertain or broadly shared changes unmapped to request the full unit suite.
-"dlp/local.py" = ["LocalScannerTests", "AgentCliTests"]
-"dlp/policy.py" = ["PolicyLoadingTests", "CodeFirstScannerTests", "DlpHookTests", "LocalScannerTests"]
-"dlp/secrets.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "LocalScannerTests", "DlpHookTests"]
-"dlp/pii.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "LocalScannerTests", "DlpHookTests"]
-"dlp_headroom_addon.py" = ["CrossEventSseTests", "DlpHookTests", "TransportTests", "LifecycleTests"]
+"src/agent_dlp/dlp/local.py" = ["LocalScannerTests", "AgentCliTests"]
+"src/agent_dlp/dlp/policy.py" = ["PolicyLoadingTests", "CodeFirstScannerTests", "DlpHookTests", "LocalScannerTests"]
+"src/agent_dlp/dlp/secrets.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "LocalScannerTests", "DlpHookTests"]
+"src/agent_dlp/dlp/pii.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "LocalScannerTests", "DlpHookTests"]
+"src/agent_dlp/proxy/addon.py" = ["CrossEventSseTests", "DlpHookTests", "TransportTests", "LifecycleTests"]
 "scripts/repo_map.py" = ["RepositoryToolTests"]
 "scripts/select_tests.py" = ["RepositoryToolTests"]
 "scripts/tests-impact.toml" = ["RepositoryToolTests"]
 
-"dlp/sse.py" = [
+"src/agent_dlp/dlp/sse.py" = [
     "CrossEventSseTests",
     "TransportTests",
     "DlpHookTests",
 ]
 
-"dlp/engine.py" = [
+"src/agent_dlp/dlp/engine.py" = [
     "CodeFirstScannerTests",
     "DlpHookTests",
     "LocalScannerTests",
     "DetectorAccuracyTests",
 ]
 
-"route_registry.py" = [
+"src/agent_dlp/proxy/routes.py" = [
     "RouteRegistryTests",
     "TransportTests",
     "DlpHookTests",
 ]
 
-"runtime_config.py" = [
+"src/agent_dlp/config.py" = [
     "RuntimeConfigTests",
     "LifecycleTests",
     "AgentCliTests",
