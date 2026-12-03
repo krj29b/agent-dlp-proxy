@@ -12,24 +12,89 @@ PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 PEM_END = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 MAX_PEM_LEN = 16384
 
+_WORD_BOUNDARY_SECRETS = (
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])",
+    r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}(?![A-Za-z0-9_])",
+    r"github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])",
+    r"(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}(?![A-Za-z0-9_])",
+    r"hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])",
+    r"npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_])",
+    r"glsa_[A-Za-z0-9]{32}_[a-f0-9]{8}(?![A-Za-z0-9_])",
+    r"glc_[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9_+/=])",
+    r"dapi[a-f0-9]{32}(?![A-Za-z0-9_])",
+    r"phx_[A-Za-z0-9]{43}(?![A-Za-z0-9_])",
+    r"gsk_[A-Za-z0-9]{40,}(?![A-Za-z0-9_])",
+    r"r8_[A-Za-z0-9]{37}(?![A-Za-z0-9_])",
+    r"fw_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])",
+    r"sk_[0-9a-f]{48}(?![A-Za-z0-9_])",
+    r"dckr_pat_[A-Za-z0-9_-]{27}(?![A-Za-z0-9_-])",
+    r"rubygems_[a-f0-9]{48}(?![A-Za-z0-9_])",
+    r"oy2[a-z0-9]{43}(?![A-Za-z0-9_])",
+    r"ATATT3xFfGF0[A-Za-z0-9_-]{100,}(?![A-Za-z0-9_-])",
+    r"ATBB[A-Za-z0-9]{28,}(?![A-Za-z0-9_])",
+    r"sntrys_eyJ[A-Za-z0-9+/=_.-]{50,}(?![A-Za-z0-9_])",
+    r"sntryu_[a-f0-9]{64}(?![A-Za-z0-9_])",
+    r"lin_api_[A-Za-z0-9]{40}(?![A-Za-z0-9_])",
+    r"ops_eyJ[A-Za-z0-9+/=]{100,}(?![A-Za-z0-9_+/=])",
+    r"do[por]_v1_[a-f0-9]{64}(?![A-Za-z0-9_])",
+    r"sbp_[a-f0-9]{40}(?![A-Za-z0-9_])",
+    r"sb_secret_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+    r"pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_.-]{32,}(?![A-Za-z0-9_.-])",
+    r"nfp_[A-Za-z0-9]{40}(?![A-Za-z0-9_])",
+    r"fo1_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])",
+    r"fm2_[A-Za-z0-9+/=_-]{40,}(?![A-Za-z0-9+/=_-])",
+    r"ntn_[A-Za-z0-9]{40,}(?![A-Za-z0-9_])",
+    r"pat[A-Za-z0-9]{14}\.[a-f0-9]{64}(?![A-Za-z0-9_])",
+    r"shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}(?![A-Za-z0-9_])",
+)
+_DASH_BOUNDARY_SECRETS = (
+    r"sk-ant-[A-Za-z0-9_-]{20,}",
+    r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}",
+    r"gl(?:pat|dt|rt|oas|cbt|agent|ft|imt|ptt|soat)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
+    r"AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])",
+    r"xox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])",
+    r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,}",
+    r"AGE-SECRET-KEY-1[0-9A-Z]{58}(?![A-Za-z0-9_-])",
+    r"tskey-(?:auth|api|client|apikey)-[0-9A-Za-z_]+-[0-9A-Za-z_]+(?![A-Za-z0-9_-])",
+    r"NRAK-[A-Z0-9]{27}(?![A-Za-z0-9_-])",
+    r"pplx-[A-Za-z0-9]{48}(?![A-Za-z0-9_-])",
+    r"xai-[A-Za-z0-9]{80}(?![A-Za-z0-9_-])",
+    r"tvly-(?:dev-|prod-)?[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])",
+    r"PMAK-[a-f0-9]{24}-[a-f0-9]{34}(?![A-Za-z0-9_-])",
+    r"GOCSPX-[A-Za-z0-9_-]{28}(?![A-Za-z0-9_-])",
+    r"pul-[a-f0-9]{40}(?![A-Za-z0-9_-])",
+    r"xapp-[0-9]-[A-Z0-9]+-[0-9]+-[a-f0-9]+(?![A-Za-z0-9_-])",
+    r"sq0(?:atp-[0-9A-Za-z_-]{22}|csp-[0-9A-Za-z_-]{43})(?![A-Za-z0-9_-])",
+)
+_DOT_DASH_BOUNDARY_SECRETS = (
+    r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_.-])",
+    r"hv[sbr]\.[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_.-])",
+    r"dp\.(?:pt|st|sa|scim|audit)\.[A-Za-z0-9]{40,}(?![A-Za-z0-9_.-])",
+)
+_LEADING_DISALLOWED: dict[str, str] = {
+    "no_dash": "-",
+    "no_dot_dash": ".-",
+}
 STRUCTURED_SECRETS_PATTERN = re.compile(
-    "|".join((
-        r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}",
-        r"(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{16,}",
-        r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])",
-        r"(?<![A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}(?![A-Za-z0-9_])",
-        r"(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_])",
-        r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])",
-        r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])",
-        r"(?<![A-Za-z0-9_-])xox[baprs]-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])",
-        r"(?<![A-Za-z0-9_])(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{20,}(?![A-Za-z0-9_])",
-        r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{30,}(?![A-Za-z0-9_])",
-        r"(?<![A-Za-z0-9_-])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,}",
-        r"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9_])",
-        r"(?<![A-Za-z0-9_.-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_.-])",
-        r"(?<![A-Za-z0-9_-])AGE-SECRET-KEY-1[0-9A-Z]{58}(?![A-Za-z0-9_-])",
-        r"(?<![A-Za-z0-9_.-])hvs\.[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_.-])",
-    ))
+    r"\b(?:"
+    + "|".join(_WORD_BOUNDARY_SECRETS)
+    + r"|(?P<no_dash>"
+    + "|".join(_DASH_BOUNDARY_SECRETS)
+    + r")|(?P<no_dot_dash>"
+    + "|".join(_DOT_DASH_BOUNDARY_SECRETS)
+    + r"))",
+    re.ASCII,
+)
+_WEBHOOK_SECRETS_PATTERN = re.compile(
+    r"https://(?:"
+    r"hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{24}(?![A-Za-z0-9_])"
+    r"|(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{60,68}(?![A-Za-z0-9_-])"
+    r")",
+    re.ASCII,
+)
+_TELEGRAM_BOT_PATTERN = re.compile(
+    r"\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])",
+    re.ASCII,
 )
 JWT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?![A-Za-z0-9_-])"
@@ -145,11 +210,38 @@ def _scan_pem_keys(text: str) -> list[Span]:
     return spans
 
 
+def _has_disallowed_prefix(text: str, start: int, group: str | None) -> bool:
+    if start == 0 or group is None:
+        return False
+    disallowed = _LEADING_DISALLOWED.get(group)
+    return disallowed is not None and text[start - 1] in disallowed
+
+
+def _is_webhook_boundary_ok(text: str, start: int) -> bool:
+    if start == 0:
+        return True
+    prev = text[start - 1]
+    return not (prev.isascii() and (prev.isalnum() or prev in "_.-"))
+
+
 def _scan_structured(text: str) -> list[Span]:
-    return [
+    spans = [
         Span(match.start(), match.end(), "SECRET", PRIO_SECRET, 1.0)
         for match in STRUCTURED_SECRETS_PATTERN.finditer(text)
+        if not _has_disallowed_prefix(text, match.start(), match.lastgroup)
     ]
+    if "https://" in text:
+        spans.extend(
+            Span(match.start(), match.end(), "SECRET", PRIO_SECRET, 1.0)
+            for match in _WEBHOOK_SECRETS_PATTERN.finditer(text)
+            if _is_webhook_boundary_ok(text, match.start())
+        )
+    if ":AA" in text:
+        spans.extend(
+            Span(match.start(), match.end(), "SECRET", PRIO_SECRET, 1.0)
+            for match in _TELEGRAM_BOT_PATTERN.finditer(text)
+        )
+    return spans
 
 
 def _scan_jwts(text: str) -> list[Span]:
