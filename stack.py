@@ -23,6 +23,7 @@ from urllib.request import ProxyHandler, build_opener
 from dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
 from route_registry import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, ConfigError, Mode, RuntimeConfig, load_runtime_config
+from session_scope import clear_sessions
 from stack_state import Phase, StackState, StateError, read_state, write_state
 
 if TYPE_CHECKING:
@@ -202,6 +203,7 @@ def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False) -> None:
             write_state(STATE, replace(stopping, phase=Phase.FAILED, operator=None, failure="STOP_FAILED"))
             raise
     STATE.unlink(missing_ok=True)
+    clear_sessions(config.state_dir)
 
 
 def launch_services(
@@ -372,6 +374,7 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
                                           phase=Phase.FAILED, failure="PORT_IN_USE"))
             raise RuntimeError(f"Stack port {port} is already in use. Select another port or free the listener.")
     try:
+        clear_sessions(config.state_dir)
         env = service_environment(config, policy_fingerprint=policy_fp)
         wait_until_ready(launch_services(service_commands(config), env, config, policy_fingerprint=policy_fp), config)
         ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()

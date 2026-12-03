@@ -1,8 +1,8 @@
 """Management CLI for the local agent-dlp-proxy checkout."""
 
 import argparse
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -19,7 +19,8 @@ from dlp.local import (
     sanitize_text_input, scan_text_input,
 )
 from dlp.policy import PolicyError, load_policy
-from runtime_config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RuntimeConfig, load_runtime_config, local_policy_path
+from runtime_config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RuntimeConfig, VaultScope, load_runtime_config, local_policy_path
+from session_scope import SessionCredentials, create_session, delete_session
 
 
 NPM_TARGET = re.compile(
@@ -120,9 +121,9 @@ def _agent_command(agent: str) -> list[str]:
     raise AgentUnavailable(f"{agent} requires a Windows executable or a standard npm shim with Node.js.")
 
 
-def _agent_environment(config: RuntimeConfig) -> dict[str, str]:
+def _agent_environment(config: RuntimeConfig, session: SessionCredentials | None = None) -> dict[str, str]:
     env = os.environ.copy()
-    proxy = config.proxy_url
+    proxy = session.proxy_url(LOOPBACK, config.proxy_port) if session is not None else config.proxy_url
     bundle = str(config.ca_bundle)
     env.update(
         HTTP_PROXY=proxy, HTTPS_PROXY=proxy, NO_PROXY=f"localhost,{LOOPBACK}",
@@ -132,6 +133,18 @@ def _agent_environment(config: RuntimeConfig) -> dict[str, str]:
     if sys.platform != "win32":
         env.update(http_proxy=proxy, https_proxy=proxy, no_proxy=env["NO_PROXY"])
     return env
+
+
+@contextmanager
+def _launcher_session(config: RuntimeConfig) -> Iterator[SessionCredentials | None]:
+    if not config.mode.dlp_enabled or config.vault_scope != VaultScope.SESSION:
+        yield None
+        return
+    session = create_session(config.state_dir)
+    try:
+        yield session
+    finally:
+        delete_session(config.state_dir, session.scope_id)
 
 
 def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig, *, legacy_wrapper: bool) -> int:
@@ -147,10 +160,11 @@ def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig, *, legac
     if not config.mode.dlp_enabled:
         print(config.mode.summary, file=sys.stderr)
     forwarded = arguments[1:] if not legacy_wrapper and arguments[:1] == ["--"] else arguments
-    try:
-        child = subprocess.run([*command, *forwarded], env=_agent_environment(config), check=False)  # noqa: S603
-    except OSError as exc:
-        raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
+    with _launcher_session(config) as session:
+        try:
+            child = subprocess.run([*command, *forwarded], env=_agent_environment(config, session), check=False)  # noqa: S603
+        except OSError as exc:
+            raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
     if legacy_wrapper:
         # A statistics failure must preserve the agent's exit status.
         with suppress(Exception):

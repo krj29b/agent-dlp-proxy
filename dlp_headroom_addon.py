@@ -20,18 +20,19 @@ from typing import Any
 import zlib
 
 from backports import zstd as zstd_codec
-from mitmproxy import ctx, exceptions, http
+from mitmproxy import connection, ctx, exceptions, http
 
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dlp.engine import MAX_CACHE, MAX_SESSION_MAPPINGS, CacheMetrics, Scanner, VaultMetrics  # noqa: E402
+from dlp.engine import DEFAULT_SCOPE, MAX_CACHE, MAX_SESSION_MAPPINGS, CacheMetrics, Scanner, VaultMetrics  # noqa: E402
 from dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy  # noqa: E402
 from dlp.sse import MAX_BODY, SSE, ReplacementCount, dump, restore_json  # noqa: E402
 from route_registry import DEFAULT_ROUTES, RouteRegistry, RouteSpec  # noqa: E402
-from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, child_runtime_config  # noqa: E402
+from runtime_config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, VaultScope, child_runtime_config  # noqa: E402
+from session_scope import session_exists, verify_proxy_authorization  # noqa: E402
 
 
 LOG = logging.getLogger("ai-dlp")
@@ -229,7 +230,7 @@ class DLPStats:
     def _sample_metrics(self) -> None:
         self.data["uptime_seconds"] = int(time.monotonic() - self._started)
         scanner = self._scanner
-        vault = scanner.vault.metrics() if scanner else VaultMetrics(0, MAX_SESSION_MAPPINGS, 0, 0, 0)
+        vault = scanner.vault_metrics() if scanner else VaultMetrics(0, MAX_SESSION_MAPPINGS, 0, 0, 0)
         cache = scanner.cache_metrics() if scanner else CacheMetrics(0, 0, 0, MAX_CACHE)
         self.data["vault"] = {**asdict(vault), "occupancy_pct": vault.occupancy_pct}
         performance = self.data["performance"]
@@ -477,13 +478,15 @@ def _json_body(body: bytes) -> dict[str, Any]:
 
 
 def sanitize_request(
-    scanner: Scanner, body: bytes | None, encoding: str = "identity", *, commit: bool = True,
+    scanner: Scanner, body: bytes | None, encoding: str = "identity", *, commit: bool = True, scope: str | None = DEFAULT_SCOPE,
 ) -> tuple[bytes, dict[str, str]]:
-    return _sanitize_body(scanner, _checked_body(body, encoding), commit=commit)
+    return _sanitize_body(scanner, _checked_body(body, encoding), commit=commit, scope=scope)
 
 
-def _sanitize_body(scanner: Scanner, body: bytes, *, commit: bool) -> tuple[bytes, dict[str, str]]:
-    clean, mapping = scanner.sanitize(_json_body(body), commit=commit)
+def _sanitize_body(
+    scanner: Scanner, body: bytes, *, commit: bool, scope: str | None = DEFAULT_SCOPE,
+) -> tuple[bytes, dict[str, str]]:
+    clean, mapping = scanner.sanitize(_json_body(body), commit=commit, scope=scope)
     try:
         content = dump(clean)
         if len(content) > MAX_BODY:
@@ -497,9 +500,9 @@ def _sanitize_body(scanner: Scanner, body: bytes, *, commit: bool) -> tuple[byte
 type ScanResult = tuple[bytes, dict[str, str], int]
 
 
-def _scan_uncommitted(scanner: Scanner, body: bytes | None, encoding: str) -> ScanResult:
+def _scan_uncommitted(scanner: Scanner, body: bytes | None, encoding: str, scope: str | None) -> ScanResult:
     decoded = _checked_body(body, encoding)
-    content, mapping = _sanitize_body(scanner, decoded, commit=False)
+    content, mapping = _sanitize_body(scanner, decoded, commit=False, scope=scope)
     return content, mapping, len(decoded)
 
 
@@ -510,9 +513,9 @@ def _discard_scan(task: asyncio.Task[ScanResult]) -> None:
 
 
 async def _scan_request(
-    scanner: Scanner, body: bytes | None, encoding: str = "identity",
+    scanner: Scanner, body: bytes | None, encoding: str = "identity", *, scope: str | None = DEFAULT_SCOPE,
 ) -> ScanResult:
-    task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding))
+    task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding, scope))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -584,6 +587,12 @@ def _finish_stream(response: http.Response | None) -> Restoration:
     return Restoration()
 
 
+def _client_conn_id(flow: http.HTTPFlow) -> str | None:
+    client_conn = getattr(flow, "client_conn", None)
+    conn_id = getattr(client_conn, "id", None)
+    return conn_id if isinstance(conn_id, str) and conn_id else None
+
+
 class DLP:
     # mitmproxy dispatches these hooks by name.
     def configure(self, updated: set[str]) -> None:
@@ -592,6 +601,8 @@ class DLP:
 
     def running(self) -> None:
         self.scanner = None
+        self._conn_scopes.clear()
+        self._flow_scopes.clear()
         config = child_runtime_config()
         self.routes = self._injected_routes if self._injected_routes is not None else config.routes
         self.forward = prepare_origin if config.mode == Mode.DLP_ONLY else prepare_forwarding
@@ -659,7 +670,55 @@ class DLP:
                 self.stats.record_terminal("", Restoration())
             raise
 
+    def http_connect(self, flow: http.HTTPFlow) -> None:
+        auth = flow.request.headers.pop("proxy-authorization", None)
+        conn_id = _client_conn_id(flow)
+        if conn_id is None or not self.config.mode.dlp_enabled or self.config.vault_scope != VaultScope.SESSION:
+            return
+        scope_id = verify_proxy_authorization(self.config.state_dir, auth)
+        if scope_id is not None:
+            self._conn_scopes[conn_id] = scope_id
+        else:
+            self._conn_scopes.pop(conn_id, None)
+
+    def client_disconnected(self, client: connection.Client) -> None:
+        self._conn_scopes.pop(client.id, None)
+        self._sweep_deleted_scopes()
+
+    def done(self) -> None:
+        if self.scanner is not None:
+            self.scanner.clear_vault()
+        for mapping in self.mappings.values():
+            mapping.clear()
+        self.mappings.clear()
+        self._flow_scopes.clear()
+        self._conn_scopes.clear()
+
+    def _sweep_deleted_scopes(self) -> None:
+        if self.scanner is None or self.config.vault_scope != VaultScope.SESSION:
+            return
+        for scope_id in self.scanner.active_scopes():
+            if not session_exists(self.config.state_dir, scope_id):
+                self.scanner.delete_scope(scope_id)
+
+    def _resolve_flow_scope(self, flow: http.HTTPFlow) -> str | None:
+        if self.config.vault_scope == VaultScope.SHARED:
+            return DEFAULT_SCOPE
+        conn_id = _client_conn_id(flow)
+        if conn_id is None:
+            return None
+        scope_id = self._conn_scopes.get(conn_id)
+        if scope_id is None:
+            return None
+        if session_exists(self.config.state_dir, scope_id):
+            return scope_id
+        self._conn_scopes.pop(conn_id, None)
+        if self.scanner is not None:
+            self.scanner.delete_scope(scope_id)
+        return None
+
     def _discard_protection(self, flow: http.HTTPFlow) -> bool:
+        self._flow_scopes.pop(flow.id, None)
         mapping = self.mappings.pop(flow.id, None)
         if mapping is not None:
             mapping.clear()
@@ -672,10 +731,15 @@ class DLP:
         self, flow: http.HTTPFlow, port: int, scanner: Scanner, spec: RouteSpec | None,
     ) -> None:
         request = flow.request
+        request.headers.pop("proxy-authorization", None)
         mapping: dict[str, str] = {}
         try:
+            self._sweep_deleted_scopes()
+            scope = self._resolve_flow_scope(flow)
             started = time.perf_counter()
-            content, mapping, size = await _scan_request(scanner, request.raw_content, message_encoding(request))
+            content, mapping, size = await _scan_request(
+                scanner, request.raw_content, message_encoding(request), scope=scope,
+            )
             self.stats.record_scan(size, (time.perf_counter() - started) * 1000)
             if not flow.metadata.get(PROTECTED_FLOW):
                 mapping.clear()
@@ -683,8 +747,9 @@ class DLP:
                 return
             endpoint = endpoint_label(request, spec, self.routes)
             self.forward(request, port, content, spec)
-            scanner.commit_mappings(mapping)
+            scanner.commit_mappings(mapping, scope=scope)
             self.mappings[flow.id] = mapping
+            self._flow_scopes[flow.id] = scope
             flow.response = None
         except RequestTooLarge:
             mapping.clear()
@@ -707,6 +772,8 @@ class DLP:
     def __init__(self, stats_file: Path | None = None, routes: RouteRegistry | None = None) -> None:
         self.scanner: Scanner | None = None
         self.mappings: dict[str, dict[str, str]] = {}
+        self._conn_scopes: dict[str, str] = {}
+        self._flow_scopes: dict[str, str | None] = {}
         self.config: RuntimeConfig = DEFAULT_CONFIG
         self._injected_routes: RouteRegistry | None = routes
         self.routes: RouteRegistry = routes if routes is not None else DEFAULT_ROUTES
@@ -715,10 +782,10 @@ class DLP:
         self.stats: DLPStats = DLPStats(stats_file if stats_file is not None else STATS_FILE)
 
     def _restoration_snapshot(
-        self, flow_mapping: Mapping[str, str],
+        self, flow_mapping: Mapping[str, str], *, scope: str | None = DEFAULT_SCOPE,
     ) -> tuple[dict[str, str], tuple[str, ...], int]:
         if self.scanner is not None:
-            return self.scanner.restoration_snapshot(flow_mapping)
+            return self.scanner.restoration_snapshot(flow_mapping, scope=scope)
         copied = dict(flow_mapping)
         sorted_keys = tuple(sorted(copied))
         return copied, sorted_keys, max((len(key) for key in sorted_keys), default=0)
@@ -730,7 +797,8 @@ class DLP:
             flow.response.stream = True
             return
         if flow.id in self.mappings and message_encoding(flow.response) == "identity":
-            mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id])
+            scope = self._flow_scopes.get(flow.id)
+            mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id], scope=scope)
             flow.response.headers.pop("content-length", None)
             flow.response.stream = SSE(mapping, sorted_keys=sorted_keys, max_key_len=max_key_len)
 
@@ -755,11 +823,11 @@ class DLP:
         return result
 
     async def _restore_flow_response(
-        self, response: http.Response, mime: str, flow_mapping: dict[str, str],
+        self, response: http.Response, mime: str, flow_mapping: dict[str, str], *, scope: str | None,
     ) -> Restoration:
         mapping: dict[str, str] = {}
         try:
-            mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping)
+            mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope)
             if not mapping:
                 return Restoration()
             return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
@@ -772,6 +840,7 @@ class DLP:
     async def response(self, flow: http.HTTPFlow) -> None:
         owned = bool(flow.metadata.pop(PROTECTED_FLOW, False))
         flow_mapping = self.mappings.pop(flow.id, None)
+        flow_scope = self._flow_scopes.pop(flow.id, None)
         if not owned and flow_mapping is None:
             return
         response = flow.response
@@ -779,7 +848,7 @@ class DLP:
         result = Restoration()
         try:
             if response is not None:
-                result = await self._response_result(response, mime, flow_mapping)
+                result = await self._response_result(response, mime, flow_mapping, scope=flow_scope)
         finally:
             if flow_mapping is not None:
                 flow_mapping.clear()
@@ -788,12 +857,12 @@ class DLP:
             await self.stats.record_terminal_async(mime, result)
 
     async def _response_result(
-        self, response: http.Response, mime: str, mapping: dict[str, str] | None,
+        self, response: http.Response, mime: str, mapping: dict[str, str] | None, *, scope: str | None,
     ) -> Restoration:
         if response.stream:
             return _finish_stream(response)
         if mapping is not None and _is_restorable_mime(mime):
-            return await self._restore_flow_response(response, mime, mapping)
+            return await self._restore_flow_response(response, mime, mapping, scope=scope)
         return Restoration()
 
     def error(self, flow: http.HTTPFlow) -> None:

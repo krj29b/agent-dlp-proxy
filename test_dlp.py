@@ -45,7 +45,8 @@ from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction,
 from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_contract
 from benchmarks.regression import assess_timing, run_smoke, smoke_result
 import diagnostics
-from dlp.engine import MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
+import dlp.engine as engine_module
+from dlp.engine import DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
 from dlp.local import (
     MAX_INPUT_BYTES, MAX_REPORTED_FINDINGS, UnsupportedInputError, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
@@ -88,7 +89,12 @@ from route_registry import (
     RouteSpec,
     load_route_registry,
 )
-from runtime_config import DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, child_runtime_config, load_runtime_config
+from runtime_config import (
+    DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, VaultScope, child_runtime_config, load_runtime_config,
+)
+from session_scope import (
+    clear_sessions, create_session, delete_session, session_exists, sessions_dir, verify_proxy_authorization,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -244,6 +250,16 @@ class AgentCliTests(unittest.TestCase):
                 self.assertEqual(agent_dlp.main([*options, "run", "codex", "--", *arguments]), 23)
                 config = cast(Mock, stack.ensure).call_args.args[0]
                 self.assertEqual(config.proxy_port, 19080)
+                self.assertEqual(config.vault_scope, VaultScope.SESSION)
+            saved_args, proxy_url, ca_bundle = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(saved_args, arguments)
+            self.assertRegex(proxy_url, r"^http://dlp-[0-9a-f]{32}:[A-Za-z0-9_-]+@127\.0\.0\.1:19080$")
+            self.assertEqual(ca_bundle, str(bundle))
+            self.assertEqual(list(sessions_dir(root).glob("*.json")), [])
+            with (patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+                  patch.object(agent_dlp, "_agent_command", return_value=command)):
+                shared_options = ["--state-dir", str(root), "--proxy-port", "19080", "--vault-scope", "shared"]
+                self.assertEqual(agent_dlp.main([*shared_options, "run", "codex", "--", *arguments]), 23)
             self.assertEqual(
                 json.loads(receipt.read_text(encoding="utf-8")), [arguments, "http://127.0.0.1:19080", str(bundle)],
             )
@@ -1448,10 +1464,11 @@ class FakeRequest(FakeMessage):
 
 
 class FakeFlow:
-    def __init__(self, flow_id="flow-1", request=None, response: Any = None):
+    def __init__(self, flow_id="flow-1", request=None, response: Any = None, client_conn: Any = None):
         self.id = flow_id
         self.request = request or FakeRequest()
         self.response: Any = response
+        self.client_conn: Any = client_conn
         self.metadata: dict[str, Any] = {}
 
 
@@ -2437,14 +2454,17 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(json.loads(stats.path.read_text(encoding="utf-8"))["blocked"], 1)
             self.assertFalse(stats._warned)
 
-    def _stream_anthropic_placeholder_edit(self, addon: DLP, placeholder: str) -> tuple[str, dict[str, Any]]:
+    def _stream_anthropic_placeholder_edit(
+        self, addon: DLP, placeholder: str, *, client_conn: Any = None, flow_id: str = "f-turn3-sse",
+    ) -> tuple[str, dict[str, Any]]:
         flow = FakeFlow(
-            flow_id="f-turn3-sse",
+            flow_id=flow_id,
             request=FakeRequest(
                 host="api.anthropic.com",
                 path="/v1/messages",
                 content=json.dumps({"messages": [{"role": "user", "content": "Stream edit"}], "stream": True}).encode(),
             ),
+            client_conn=client_conn,
         )
         asyncio.run(addon.request(cast(HTTPFlow, flow)))
         self.assertEqual(addon.mappings[flow.id], {})
@@ -2483,9 +2503,20 @@ class DlpHookTests(unittest.TestCase):
 
     def test_multi_turn_stateful_restoration_across_requests(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            addon = DLP(Path(folder) / "dlp-stats.json")
+            state_dir = Path(folder)
+            addon = DLP(state_dir / "dlp-stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=state_dir)
             addon.scanner = Scanner(Policy(deny_terms=(("PROJECT", "ProjectPhoenix"),)))
             self.assertEqual(addon.scanner.vault.max_entries, MAX_SESSION_MAPPINGS)
+            session = create_session(state_dir)
+            conn = SimpleNamespace(id="conn-multi-turn")
+            connect_flow = FakeFlow(
+                flow_id="f-connect",
+                request=FakeRequest(headers={"proxy-authorization": session.proxy_auth_header()}),
+                client_conn=conn,
+            )
+            addon.http_connect(cast(HTTPFlow, connect_flow))
+            self.assertNotIn("proxy-authorization", connect_flow.request.headers)
 
             flow1 = FakeFlow(
                 flow_id="f-turn1",
@@ -2494,6 +2525,7 @@ class DlpHookTests(unittest.TestCase):
                     path="/v1/messages",
                     content=json.dumps({"messages": [{"role": "user", "content": "Inspect ProjectPhoenix"}]}).encode(),
                 ),
+                client_conn=conn,
             )
             asyncio.run(addon.request(cast(HTTPFlow, flow1)))
             assert flow1.request.content is not None
@@ -2515,6 +2547,7 @@ class DlpHookTests(unittest.TestCase):
                     path="/v1/messages",
                     content=json.dumps({"messages": [{"role": "user", "content": "Apply follow-up"}]}).encode(),
                 ),
+                client_conn=conn,
             )
             asyncio.run(addon.request(cast(HTTPFlow, flow2)))
             self.assertEqual(addon.mappings[flow2.id], {})
@@ -2534,10 +2567,11 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(restored_turn2["content"][0]["text"], "Edited ProjectPhoenix")
             self.assertEqual(restored_turn2["content"][1]["input"]["new_string"], "ProjectPhoenix")
 
-            rebuilt_text, rebuilt_args = self._stream_anthropic_placeholder_edit(addon, placeholder)
+            rebuilt_text, rebuilt_args = self._stream_anthropic_placeholder_edit(addon, placeholder, client_conn=conn)
             self.assertEqual(rebuilt_text, "Apply ProjectPhoenix done")
             self.assertEqual(rebuilt_args, {"new_string": 'project = "ProjectPhoenix"'})
-            self.assertEqual(len(addon.scanner.vault), 1)
+            self.assertEqual(addon.scanner.vault_metrics().entries, 1)
+            self.assertEqual(len(addon.scanner.vault), 0)
 
             headless = DLP(Path(folder) / "headless.json")
             headless.mappings["f-headless"] = {"[REDACTED_SECRET_1]": "headless-secret"}
@@ -2609,6 +2643,7 @@ class DlpHookTests(unittest.TestCase):
         self._assert_vault_lru_and_collision()
         with tempfile.TemporaryDirectory() as folder:
             addon = self._make_addon(folder)
+            addon.config = replace(DEFAULT_CONFIG, vault_scope=VaultScope.SHARED)
             assert addon.scanner is not None
             addon.scanner.vault = SessionVault(max_entries=2, key=b"s" * 32)
             for idx, secret in enumerate(("sk-test1111111111abcdefghij", "sk-test2222222222abcdefghij")):
@@ -2695,6 +2730,195 @@ class DlpHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             addon = self._make_addon(folder)
             asyncio.run(exercise(addon))
+
+    def test_session_scope_registry_auth_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            state_dir = Path(folder)
+            creds = create_session(state_dir)
+            self.assertTrue(session_exists(state_dir, creds.scope_id))
+            self.assertEqual(verify_proxy_authorization(state_dir, creds.proxy_auth_header()), creds.scope_id)
+            self.assertIn(f"dlp-{creds.scope_id}:{creds.token}@127.0.0.1:8080", creds.proxy_url("127.0.0.1", 8080))
+            stored = (sessions_dir(state_dir) / f"{creds.scope_id}.json").read_text(encoding="utf-8")
+            self.assertNotIn(creds.token, stored)
+            wrong = replace(creds, token="wrong-token-value")
+            self.assertIsNone(verify_proxy_authorization(state_dir, wrong.proxy_auth_header()))
+            for bad in (None, "", "Bearer abc", "Basic !!!", "Basic " + "YWJj", "Basic dXNlcjpwYXNz"):
+                self.assertIsNone(verify_proxy_authorization(state_dir, bad))
+            self.assertFalse(session_exists(state_dir, "../escape"))
+            delete_session(state_dir, "../escape")
+            corrupt_id = "a" * 32
+            (sessions_dir(state_dir) / f"{corrupt_id}.json").write_text("{bad", encoding="utf-8")
+            self.assertIsNone(verify_proxy_authorization(
+                state_dir, replace(creds, scope_id=corrupt_id).proxy_auth_header(),
+            ))
+            (sessions_dir(state_dir) / f"{corrupt_id}.json").write_text(
+                json.dumps({"scope_id": corrupt_id, "token_hash": 123}), encoding="utf-8",
+            )
+            self.assertIsNone(verify_proxy_authorization(
+                state_dir, replace(creds, scope_id=corrupt_id).proxy_auth_header(),
+            ))
+            delete_session(state_dir, creds.scope_id)
+            self.assertFalse(session_exists(state_dir, creds.scope_id))
+            self.assertIsNone(verify_proxy_authorization(state_dir, creds.proxy_auth_header()))
+            create_session(state_dir)
+            clear_sessions(state_dir)
+            self.assertFalse(sessions_dir(state_dir).exists())
+            clear_sessions(state_dir)
+
+    def test_scanner_scoped_vaults_isolate_keys_restoration_eviction_and_deletion(self) -> None:
+        scanner = Scanner(Policy())
+        secret = "sk-test1234567890abcdefghij"
+        _, map_a = scanner.sanitize({"input": secret}, scope="scope-a")
+        _, map_b = scanner.sanitize({"input": secret}, scope="scope-b")
+        (tok_a,) = map_a.keys()
+        (tok_b,) = map_b.keys()
+        self.assertNotEqual(tok_a, tok_b)
+        snap_a, _, _ = scanner.restoration_snapshot(scope="scope-a")
+        snap_b, _, _ = scanner.restoration_snapshot(scope="scope-b")
+        self.assertEqual(snap_a, {tok_a: secret})
+        self.assertEqual(snap_b, {tok_b: secret})
+        self.assertNotIn(tok_a, snap_b)
+        _, map_ephemeral = scanner.sanitize({"input": secret}, scope=None)
+        (tok_eph,) = map_ephemeral.keys()
+        self.assertNotIn(tok_eph, snap_a)
+        self.assertEqual(scanner.restoration_snapshot(map_ephemeral, scope=None)[0], map_ephemeral)
+        self.assertEqual(scanner.restoration_snapshot(scope="unknown-scope")[0], {})
+        scanner.commit_mappings(map_ephemeral, scope=None)
+        self.assertEqual(scanner.vault_metrics().minted_total, 2)
+        self.assertTrue(scanner.delete_scope("scope-a"))
+        self.assertFalse(scanner.delete_scope("scope-a"))
+        self.assertEqual(scanner.restoration_snapshot(scope="scope-a")[0], {})
+        self.assertEqual(scanner.restoration_snapshot(scope="scope-b")[0], {tok_b: secret})
+        self.assertEqual(scanner.vault_metrics().minted_total, 2)
+        with patch.object(engine_module, "MAX_VAULT_SCOPES", 2):
+            scanner.sanitize({"input": secret}, scope="scope-c")
+            scanner.sanitize({"input": secret}, scope="scope-d")
+        self.assertNotIn("scope-b", scanner.active_scopes())
+        self.assertEqual(set(scanner.active_scopes()), {"scope-c", "scope-d"})
+        scanner.sanitize({"input": secret}, scope=DEFAULT_SCOPE)
+        self.assertTrue(scanner.delete_scope(DEFAULT_SCOPE))
+        self.assertEqual(len(scanner.vault), 0)
+
+    def _connect_scope(self, addon: DLP, state_dir: Path, conn_id: str) -> tuple[Any, Any]:
+        session = create_session(state_dir)
+        conn = SimpleNamespace(id=conn_id)
+        connect = FakeFlow(
+            flow_id=f"connect-{conn_id}",
+            request=FakeRequest(headers={"proxy-authorization": session.proxy_auth_header()}),
+            client_conn=conn,
+        )
+        addon.http_connect(cast(HTTPFlow, connect))
+        self.assertNotIn("proxy-authorization", connect.request.headers)
+        return session, conn
+
+    def _roundtrip_json(
+        self, addon: DLP, flow_id: str, request_text: str, response_text: str, *, conn: Any = None,
+    ) -> tuple[str, str]:
+        flow = FakeFlow(
+            flow_id=flow_id,
+            request=FakeRequest(
+                host="api.anthropic.com",
+                path="/v1/messages",
+                content=json.dumps({"messages": [{"role": "user", "content": request_text}]}).encode(),
+            ),
+            client_conn=conn,
+        )
+        asyncio.run(addon.request(cast(HTTPFlow, flow)))
+        assert flow.request.content is not None
+        sent = json.loads(flow.request.content)["messages"][0]["content"]
+        flow.response = FakeMessage(
+            content=json.dumps({"content": [{"type": "text", "text": response_text}]}).encode(),
+            headers={"content-type": "application/json"},
+        )
+        asyncio.run(addon.response(cast(HTTPFlow, flow)))
+        return sent, json.loads(flow.response.content)["content"][0]["text"]
+
+    def test_vault_scope_isolation_concurrent_turns_deletion_untrusted_and_shutdown(self) -> None:
+        with self.assertRaises(ConfigError):
+            load_runtime_config(overrides={"vault_scope": "invalid"})
+        with tempfile.TemporaryDirectory() as folder:
+            state_dir = Path(folder)
+            addon = DLP(state_dir / "dlp-stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=state_dir)
+            addon.scanner = Scanner(Policy(deny_terms=(("PROJECT", "ProjectAlpha"),)))
+            sess_a, conn_a = self._connect_scope(addon, state_dir, "conn-a")
+            _, conn_b = self._connect_scope(addon, state_dir, "conn-b")
+
+            # Seed two independent conversations concurrently with the same sensitive value.
+            flow_a = FakeFlow(
+                flow_id="f-a1",
+                request=FakeRequest(
+                    host="api.anthropic.com", path="/v1/messages",
+                    content=json.dumps({"messages": [{"role": "user", "content": "ProjectAlpha"}]}).encode(),
+                ),
+                client_conn=conn_a,
+            )
+            flow_b = FakeFlow(
+                flow_id="f-b1",
+                request=FakeRequest(
+                    host="api.anthropic.com", path="/v1/messages",
+                    content=json.dumps({"messages": [{"role": "user", "content": "ProjectAlpha"}]}).encode(),
+                ),
+                client_conn=conn_b,
+            )
+
+            async def run_concurrent() -> None:
+                await asyncio.gather(
+                    addon.request(cast(HTTPFlow, flow_a)),
+                    addon.request(cast(HTTPFlow, flow_b)),
+                )
+
+            asyncio.run(run_concurrent())
+            assert flow_a.request.content is not None and flow_b.request.content is not None
+            tok_a = json.loads(flow_a.request.content)["messages"][0]["content"]
+            tok_b = json.loads(flow_b.request.content)["messages"][0]["content"]
+            self.assertNotEqual(tok_a, tok_b)
+            flow_a.response = FakeMessage(
+                content=json.dumps({"content": [{"type": "text", "text": tok_b}]}).encode(),
+                headers={"content-type": "application/json"},
+            )
+            flow_b.response = FakeMessage(
+                content=json.dumps({"content": [{"type": "text", "text": tok_a}]}).encode(),
+                headers={"content-type": "application/json"},
+            )
+            asyncio.run(addon.response(cast(HTTPFlow, flow_a)))
+            asyncio.run(addon.response(cast(HTTPFlow, flow_b)))
+            self.assertEqual(json.loads(flow_a.response.content)["content"][0]["text"], tok_b)
+            self.assertEqual(json.loads(flow_b.response.content)["content"][0]["text"], tok_a)
+
+            # Session B cannot restore Session A's placeholder in SSE either; Session A Turn 2 CAN.
+            b_sse_text, b_sse_args = self._stream_anthropic_placeholder_edit(addon, tok_a, client_conn=conn_b, flow_id="f-b-sse")
+            self.assertEqual(b_sse_text, f"Apply {tok_a} done")
+            self.assertEqual(b_sse_args, {"new_string": f'project = "{tok_a}"'})
+            a_sse_text, a_sse_args = self._stream_anthropic_placeholder_edit(addon, tok_a, client_conn=conn_a, flow_id="f-a-sse")
+            self.assertEqual(a_sse_text, "Apply ProjectAlpha done")
+            self.assertEqual(a_sse_args, {"new_string": 'project = "ProjectAlpha"'})
+
+            # Untrusted / forged and missing sessions cannot access Session A's vault.
+            forged_conn = SimpleNamespace(id="conn-forged")
+            addon.http_connect(cast(HTTPFlow, FakeFlow(
+                flow_id="f-forged-connect",
+                request=FakeRequest(headers={"proxy-authorization": replace(sess_a, token="forged").proxy_auth_header()}),
+                client_conn=forged_conn,
+            )))
+            _, forged_reply = self._roundtrip_json(addon, "f-forged", "clean", tok_a, conn=forged_conn)
+            self.assertEqual(forged_reply, tok_a)
+            _, anon_reply = self._roundtrip_json(addon, "f-anon", "clean", tok_a, conn=None)
+            self.assertEqual(anon_reply, tok_a)
+
+            # Deleting Session A releases its mappings immediately.
+            delete_session(state_dir, sess_a.scope_id)
+            _, after_delete = self._roundtrip_json(addon, "f-a-after-del", "clean", tok_a, conn=conn_a)
+            self.assertEqual(after_delete, tok_a)
+            self.assertNotIn(sess_a.scope_id, addon.scanner.active_scopes())
+            addon.client_disconnected(conn_a)
+
+            # Stack shutdown releases all remaining scopes.
+            addon.done()
+            self.assertEqual(addon.scanner.active_scopes(), ())
+            self.assertEqual(addon.scanner.vault_metrics().entries, 0)
+            self.assertFalse(addon.mappings)
+            self.assertNotIn("ProjectAlpha", (state_dir / "dlp-stats.json").read_text(encoding="utf-8"))
 
 
 class CodeFirstScannerTests(unittest.TestCase):
