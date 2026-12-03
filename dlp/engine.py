@@ -61,6 +61,8 @@ SECRET_KEYS = frozenset({
 MAX_CACHE = 1024
 MAX_MAPPINGS = 8192
 MAX_SESSION_MAPPINGS = 16384
+MAX_VAULT_SCOPES = 256
+DEFAULT_SCOPE = "default"
 _HMAC_BYTES = 12
 
 
@@ -76,6 +78,12 @@ def _derive_placeholder(key: bytes, kind: str, original: str, counter: int) -> s
 
 def _percentage(count: int, total: int) -> float:
     return count * 100.0 / total if total else 0.0
+
+
+def _mapping_snapshot(mapping: Mapping[str, str] | None) -> tuple[dict[str, str], tuple[str, ...], int]:
+    out = dict(mapping) if mapping else {}
+    sorted_keys = tuple(sorted(out))
+    return out, sorted_keys, max((len(key) for key in sorted_keys), default=0)
 
 
 @dataclass(frozen=True)
@@ -317,7 +325,12 @@ class Scanner:
     def __init__(self, policy: Policy | None = None, *, local_models_only: bool = False) -> None:
         self.policy = policy if policy is not None else load_policy()
         self.lock = Lock()
+        self._vault_lock = Lock()
         self.vault = SessionVault()
+        self._vaults: OrderedDict[str, SessionVault] = OrderedDict()
+        self._retired_minted = 0
+        self._retired_reused = 0
+        self._retired_evictions = 0
         self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str], ...]] = OrderedDict()
         self._cache_hits = 0
         self._cache_misses = 0
@@ -328,16 +341,98 @@ class Scanner:
 
             self.prose_ner = ProseNerScanner(self.policy.prose_ner, local_files_only=local_models_only)
 
-    def commit_mappings(self, mapping: Mapping[str, str]) -> None:
-        self.vault.commit(mapping)
+    def _vault_for(self, scope: str, *, create: bool) -> SessionVault | None:
+        if scope == DEFAULT_SCOPE:
+            return self.vault
+        evicted: list[SessionVault] = []
+        with self._vault_lock:
+            vault = self._vaults.get(scope)
+            if vault is not None:
+                self._vaults.move_to_end(scope)
+                return vault
+            if not create:
+                return None
+            vault = SessionVault()
+            self._vaults[scope] = vault
+            while len(self._vaults) > MAX_VAULT_SCOPES:
+                _, victim = self._vaults.popitem(last=False)
+                evicted.append(victim)
+        for victim in evicted:
+            self._retire_vault(victim)
+        return vault
+
+    def _resolve_vault(self, scope: str | None) -> SessionVault:
+        if not scope:
+            return SessionVault()
+        vault = self._vault_for(scope, create=True)
+        return vault if vault is not None else SessionVault()
+
+    def commit_mappings(self, mapping: Mapping[str, str], *, scope: str | None = DEFAULT_SCOPE) -> None:
+        if not mapping or not scope:
+            return
+        vault = self._vault_for(scope, create=True)
+        if vault is not None:
+            vault.commit(mapping)
 
     def restoration_snapshot(
-        self, extra: Mapping[str, str] | None = None,
+        self, extra: Mapping[str, str] | None = None, *, scope: str | None = DEFAULT_SCOPE,
     ) -> tuple[dict[str, str], tuple[str, ...], int]:
-        return self.vault.snapshot(extra)
+        if not scope:
+            return _mapping_snapshot(extra)
+        vault = self._vault_for(scope, create=False)
+        if vault is None:
+            return _mapping_snapshot(extra)
+        return vault.snapshot(extra)
+
+    def delete_scope(self, scope: str) -> bool:
+        with self._vault_lock:
+            if scope == DEFAULT_SCOPE:
+                had_entries = len(self.vault) > 0
+                self.vault.clear()
+                return had_entries
+            vault = self._vaults.pop(scope, None)
+        if vault is None:
+            return False
+        self._retire_vault(vault)
+        return True
+
+    def _retire_vault(self, vault: SessionVault) -> None:
+        metrics = vault.metrics()
+        vault.clear()
+        with self._vault_lock:
+            self._retired_minted += metrics.minted_total
+            self._retired_reused += metrics.reused_total
+            self._retired_evictions += metrics.evictions_total
+
+    def active_scopes(self) -> tuple[str, ...]:
+        with self._vault_lock:
+            return tuple(self._vaults)
+
+    @staticmethod
+    def _has_activity(metrics: VaultMetrics) -> bool:
+        return bool(metrics.entries or metrics.minted_total or metrics.reused_total or metrics.evictions_total)
+
+    def vault_metrics(self) -> VaultMetrics:
+        with self._vault_lock:
+            vaults = [self.vault, *self._vaults.values()]
+            retired = (self._retired_minted, self._retired_reused, self._retired_evictions)
+        active = [m for vault in vaults if self._has_activity(m := vault.metrics())]
+        entries = sum(item.entries for item in active)
+        capacity = sum(item.capacity for item in active) if active else self.vault.max_entries
+        minted = retired[0] + sum(item.minted_total for item in active)
+        reused = retired[1] + sum(item.reused_total for item in active)
+        evictions = retired[2] + sum(item.evictions_total for item in active)
+        return VaultMetrics(entries, capacity, minted, reused, evictions)
 
     def clear_vault(self) -> None:
-        self.vault.clear()
+        with self._vault_lock:
+            vaults = [self.vault, *self._vaults.values()]
+            self._vaults.clear()
+            self._retired_minted = 0
+            self._retired_reused = 0
+            self._retired_evictions = 0
+        for vault in vaults:
+            vault.clear()
 
     def cache_metrics(self) -> CacheMetrics:
         with self.lock:
@@ -386,8 +481,11 @@ class Scanner:
             self._remember(digest, resolved)
         return resolved
 
-    def sanitize(self, payload: Any, *, commit: bool = True) -> tuple[Any, dict[str, str]]:
+    def sanitize(
+        self, payload: Any, *, commit: bool = True, scope: str | None = DEFAULT_SCOPE,
+    ) -> tuple[Any, dict[str, str]]:
         """Sanitize a JSON payload, returning (sanitized_payload, mapping)."""
+        vault = self._resolve_vault(scope)
         mapping: dict[str, str] = {}
         by_value: dict[tuple[str, str], str] = {}
         local_reverse: dict[str, tuple[str, str]] = {}
@@ -397,7 +495,7 @@ class Scanner:
             if key not in by_value:
                 if len(mapping) >= MAX_MAPPINGS:
                     raise ValueError("Too many DLP mappings")
-                placeholder = self.vault.resolve(kind, original, local_reverse)
+                placeholder = vault.resolve(kind, original, local_reverse)
                 by_value[key] = placeholder
                 local_reverse[placeholder] = key
                 mapping[placeholder] = original
@@ -412,6 +510,6 @@ class Scanner:
             return apply_spans(text, spans, mask)
 
         sanitized = walk(payload, sanitize_text)
-        if commit:
-            self.vault.commit(mapping)
+        if commit and scope:
+            vault.commit(mapping)
         return sanitized, mapping

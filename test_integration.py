@@ -36,6 +36,7 @@ from dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
 from dlp_headroom_addon import DLP, ENDPOINTS, route
 from route_registry import load_route_registry
 from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
+from session_scope import SessionCredentials, create_session, delete_session
 import stack
 from stack_state import Phase
 
@@ -377,12 +378,23 @@ class RunningStack:
     port: int
     provider: MockProvider
     processes: dict[str, Popen[bytes]]
+    session: SessionCredentials | None = None
+
+    def open_session(self) -> SessionCredentials:
+        return create_session(self.folder / "logs")
+
+    def close_session(self, session: SessionCredentials) -> None:
+        delete_session(self.folder / "logs", session.scope_id)
 
     @contextmanager
-    def response(self, case: ProviderCase, body: bytes | None = None) -> Iterator[http.client.HTTPResponse]:
+    def response(
+        self, case: ProviderCase, body: bytes | None = None, *, proxy_auth: str | None = None,
+    ) -> Iterator[http.client.HTTPResponse]:
         context = ssl.create_default_context(cafile=str(self.folder / "ca" / "mitmproxy-ca-cert.pem"))
         connection = http.client.HTTPSConnection("127.0.0.1", self.port, context=context, timeout=20)
-        connection.set_tunnel(case.host, 443)
+        auth = proxy_auth if proxy_auth is not None else (self.session.proxy_auth_header() if self.session else "")
+        tunnel_headers = {"Proxy-Authorization": auth} if auth else None
+        connection.set_tunnel(case.host, 443, headers=tunnel_headers)
         try:
             connection.request("POST", case.path, body if body is not None else json.dumps(case.body), {
                 "Content-Type": "application/json", "Authorization": "Bearer integration-fixture",
@@ -393,8 +405,10 @@ class RunningStack:
         finally:
             connection.close()
 
-    def request(self, case: ProviderCase, body: bytes | None = None) -> tuple[int, bytes]:
-        with self.response(case, body) as response:
+    def request(
+        self, case: ProviderCase, body: bytes | None = None, *, proxy_auth: str | None = None,
+    ) -> tuple[int, bytes]:
+        with self.response(case, body, proxy_auth=proxy_auth) as response:
             return response.status, response.read()
 
     def events(self) -> list[dict[str, Any]]:
@@ -453,6 +467,10 @@ def _prepare_upstream_tls(
     return upstream_ca
 
 
+def _default_session(config: RuntimeConfig, *, protocol_probe: bool) -> SessionCredentials | None:
+    return create_session(config.state_dir) if config.mode.dlp_enabled and not protocol_probe else None
+
+
 @contextmanager
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
@@ -487,7 +505,11 @@ def running_stack(
                     bounded_logs=False,
                 )
                 wait_for_fixture(processes, config)
-                yield RunningStack(folder, config.proxy_port, provider, {name: process for name, _port, process in processes})
+                yield RunningStack(
+                    folder, config.proxy_port, provider,
+                    {name: process for name, _port, process in processes},
+                    session=_default_session(config, protocol_probe=protocol_probe),
+                )
             finally:
                 try:
                     stack.stop(config)
@@ -742,6 +764,69 @@ class FullStackTests(unittest.TestCase):
             self.assertEqual(PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1])), [])
         finally:
             services.provider.responder = None
+
+    def test_session_vault_isolation_across_concurrent_conversations(self) -> None:
+        with running_stack(mode=Mode.DLP_ONLY) as services:
+            session_a = services.open_session()
+            session_b = services.open_session()
+            case = provider_cases(CANARY)[0]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_a = pool.submit(services.request, case, proxy_auth=session_a.proxy_auth_header())
+                fut_b = pool.submit(services.request, case, proxy_auth=session_b.proxy_auth_header())
+                status_a, body_a = fut_a.result()
+                status_b, body_b = fut_b.result()
+            self.assertEqual((status_a, status_b), (200, 200))
+            self.assertIn(CANARY.encode(), body_a)
+            self.assertIn(CANARY.encode(), body_b)
+            tokens = [PLACEHOLDER.findall(json.dumps(req[1]))[0] for req in services.provider.requests()]
+            self.assertEqual(len(set(tokens)), 2)
+
+            # Determine Session A's token via a single clean probe echoing each token.
+            probe = provider_cases("Clean stateful follow-up")[0]
+            tok_a = self._identify_scope_token(services, probe, session_a, tokens)
+
+            def echo_tok_a(path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+                if body.get("stream"):
+                    return "text/event-stream", fixture_sse(tok_a)
+                return "application/json", json.dumps(fixture_response(path, tok_a)).encode()
+
+            services.provider.responder = echo_tok_a
+            try:
+                # Session B, unauthenticated, and forged sessions cannot restore Session A's token.
+                forged = replace(session_a, token=session_b.token).proxy_auth_header()
+                for auth in (session_b.proxy_auth_header(), "", forged):
+                    status_json, resp_json = services.request(probe, proxy_auth=auth)
+                    self.assertEqual(status_json, 200)
+                    self.assertNotIn(CANARY.encode(), resp_json)
+                    self.assertIn(tok_a.encode(), resp_json)
+                    sse_probe = provider_cases("Clean SSE follow-up")[0]
+                    sse_probe.body["stream"] = True
+                    status_sse, resp_sse = services.request(sse_probe, proxy_auth=auth)
+                    self.assertEqual(status_sse, 200)
+                    self.assertNotIn(CANARY.encode(), resp_sse)
+                    self._assert_stream(resp_sse, tok_a)
+
+                # Deleting Session A invalidates its restoration vault.
+                services.close_session(session_a)
+                status_after, resp_after = services.request(probe, proxy_auth=session_a.proxy_auth_header())
+                self.assertEqual(status_after, 200)
+                self.assertNotIn(CANARY.encode(), resp_after)
+                self.assertIn(tok_a.encode(), resp_after)
+            finally:
+                services.provider.responder = None
+
+    def _identify_scope_token(
+        self, services: RunningStack, probe: ProviderCase, session: SessionCredentials, tokens: Sequence[str],
+    ) -> str:
+        for candidate in tokens:
+            services.provider.responder = (
+                lambda path, _body, tok=candidate: ("application/json", json.dumps(fixture_response(path, tok)).encode())
+            )
+            status, resp = services.request(probe, proxy_auth=session.proxy_auth_header())
+            self.assertEqual(status, 200)
+            if CANARY.encode() in resp:
+                return candidate
+        raise AssertionError("Session A did not restore any minted token")
 
     def test_dlp_only_rejects_untrusted_upstream_certificate(self) -> None:
         with running_stack(mode=Mode.DLP_ONLY, trusted_upstream=False) as services:

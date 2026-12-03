@@ -31,7 +31,7 @@ Headroom disables telemetry and the Kompress model while keeping its other optim
 
 ## Protection boundary
 
-Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON API requests (`api.anthropic.com`, `api.openai.com`, and `generativelanguage.googleapis.com`). DLP scans eligible JSON string values before forwarding using deterministic placeholders keyed to the active stack session (`SessionVault` in RAM), and restores matching placeholders in supported response fields across single and multi-turn stateful conversations. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Consumer subscription OAuth routes (`chatgpt.com/backend-api/`) and Antigravity / Cloud Code Assist (`agy` / `v1internal`) are excluded from the built-in release; operators can attach custom gateways or external route packs explicitly via `paths.routes_files` (`DLP_ROUTES_FILES` / `--routes-files`). Detection depends on the enabled rules and can miss sensitive data or redact benign text.
+Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON API requests (`api.anthropic.com`, `api.openai.com`, and `generativelanguage.googleapis.com`). DLP scans eligible JSON string values before forwarding using deterministic placeholders keyed to an isolated per-launcher-session `SessionVault` in RAM (with an independent 256-bit HMAC key per session), and restores matching placeholders in supported response fields across single and multi-turn stateful conversations within that session. Unauthenticated or missing proxy sessions fall back to ephemeral single-flow restoration rather than a shared vault; set `proxy.vault_scope = "shared"` (`DLP_VAULT_SCOPE=shared` / `--vault-scope shared`) only if you explicitly want legacy single-scope vault sharing across clients. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Consumer subscription OAuth routes (`chatgpt.com/backend-api/`) and Antigravity / Cloud Code Assist (`agy` / `v1internal`) are excluded from the built-in release; operators can attach custom gateways or external route packs explicitly via `paths.routes_files` (`DLP_ROUTES_FILES` / `--routes-files`). Detection depends on the enabled rules and can miss sensitive data or redact benign text.
 
 Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/threat-model.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
 
@@ -197,7 +197,7 @@ With zero detections, the decision is `allow`. A scan-time error sets `status` t
 Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.
 
 1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start` or `agent-dlp --routes-files PATH start`.
-2. Environment variables `DLP_PROXY_PORT`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
+2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
 3. The selected TOML file. `--config-file` takes precedence over `DLP_CONFIG_FILE`.
 4. Built-in defaults shown below. You can specify only the settings you want to change.
 
@@ -207,6 +207,7 @@ mode = "combined"
 
 [proxy]
 port = 8080
+vault_scope = "session"
 
 [headroom]
 anthropic_port = 8781
