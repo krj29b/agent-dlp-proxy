@@ -107,7 +107,9 @@ Default scanning runs strictly on the Python 3.12+ standard library for instant 
 
 `agent_dlp.py` dispatches `scan` and `sanitize` directly to [the local scanner service](../src/agent_dlp/dlp/local.py). The command resolves the DLP policy independently of route packs and stack lifecycle settings. The input adapter reads up to 8 MiB, checks UTF-8 encoding, and validates file types before passing text to `Scanner.detect_text()`.
 
-The local service uses the same detectors, allowlist rules, and overlap resolution as the proxy. The proxy's JSON field rules and placeholder literal guard run on the proxy path. The local service reports categories and one-based line numbers or applies category markers directly to the text. Local calls leave the scanner cache and vault empty and produce no restoration mapping. The metadata report caps displayed findings at 10,000. Sanitization applies all resolved spans. See [the standalone CLI contract](../README.md#scanning-local-files-and-stdin).
+The local service uses the same detectors, allowlist rules, and overlap resolution as the proxy. Secret, policy, and structured PII detections receive full coverage. Each overlapping portion takes the highest-priority category. Ties favor higher confidence, longer matches, earlier starts, then alphabetical category order. The proxy's literal-placeholder guard has highest priority and keeps each input placeholder intact for single-pass restoration. Allowlisted prose is skipped. Other prose detections are masked whole when disjoint from accepted spans. Text covered only by a rejected prose detection can remain visible.
+
+The proxy's JSON field rules run on the proxy path. The local service reports categories and one-based line numbers or applies category markers directly to the text. Local calls leave the scanner cache and vault empty and produce no restoration mapping. The metadata report caps displayed findings at 10,000. Sanitization applies all resolved spans. See [the standalone CLI contract](../README.md#scanning-local-files-and-stdin).
 
 ## 4. Request, Forwarding, and Restoration Flow
 

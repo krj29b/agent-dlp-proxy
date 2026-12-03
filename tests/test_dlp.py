@@ -9,6 +9,7 @@ from datetime import date, timedelta
 import errno
 import gzip
 from io import BytesIO, StringIO
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -53,7 +54,7 @@ from agent_dlp.dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Polic
 from agent_dlp.dlp.prose import extract_prose_segments
 from agent_dlp.dlp.secrets import _scan_structured, scan_secrets
 from agent_dlp.dlp.sse import split_safe_and_hold
-from agent_dlp.dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, is_allowed, resolve_spans
+from agent_dlp.dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, apply_spans, is_allowed, resolve_spans
 from agent_dlp.proxy import addon as dlp_headroom_addon
 from agent_dlp.proxy.addon import (
     DLP,
@@ -441,6 +442,18 @@ class LocalScannerTests(unittest.TestCase):
                 self.assertEqual(result.output, text)
                 self.assertEqual(result.report.decision, "allow")
                 self.assertEqual(result.report.findings, ())
+
+    def test_partial_policy_email_overlap_and_contained_literal(self) -> None:
+        policy = Policy(deny_terms=(("PROJECT", "Canary fixture-contact"), ("TAG", f"tag {self.LITERAL}!")))
+        scanner = Scanner(policy)
+        text = f"🔒 Canary {self.EMAIL} / tag {self.LITERAL}!."
+        spans = scanner.detect_text(text, include_literals=True)
+        self.assertEqual([(span.kind, text[span.start:span.end]) for span in spans], [
+            ("PROJECT", "Canary fixture-contact"), ("EMAIL_ADDRESS", "@company-canary.pl"),
+            ("TAG", "tag "), ("LITERAL", self.LITERAL), ("TAG", "!"),
+        ])
+        masked, mapping = scanner.sanitize({"text": text})
+        self.assertEqual(restore_json(masked, mapping), {"text": text})
 
     def test_finding_cap_does_not_limit_redaction(self) -> None:
         count = MAX_REPORTED_FINDINGS + 1
@@ -3768,8 +3781,9 @@ class CodeFirstScannerTests(unittest.TestCase):
         bearer_val = "BearerFixture" + "Value98765"
         hex_val = "0123456789abcdef" * 2
         positive_cases = [
-            (f"redis://:{redis_val}@db.internal:6379/0", redis_val),
-            (f"postgres://admin:{pct_val}@db.internal:5432/prod", pct_val),
+            # The email detector also covers the host suffix in these two URIs.
+            (f"redis://:{redis_val}@db.internal:6379/0", redis_val, "@db.internal"),
+            (f"postgres://admin:{pct_val}@db.internal:5432/prod", pct_val, "@db.internal"),
             (f"postgres://admin:{uri_paren}@db.internal:5432/prod", uri_paren),
             (rf'{{\"password\": \"{esc_pw}\"}}', esc_pw),
             (rf'{{\"password\": \"{esc_space}\"}}', esc_space),
@@ -3779,11 +3793,12 @@ class CodeFirstScannerTests(unittest.TestCase):
             (f"curl -H 'api-key: {hex_val}'", hex_val),
             (rf'curl -H \"x-api-key: {hex_val}\"', hex_val),
         ]
-        for text, expected in positive_cases:
+        for text, *expected_values in positive_cases:
             with self.subTest(text=text):
                 masked, mapping = self.scanner.sanitize({"text": text})
-                self.assertNotIn(expected, masked["text"])
-                self.assertEqual(list(mapping.values()), [expected])
+                for expected in expected_values:
+                    self.assertNotIn(expected, masked["text"])
+                self.assertEqual(list(mapping.values()), expected_values)
                 self.assertEqual(masked["text"].count('"'), text.count('"'))
                 self.assertEqual(masked["text"].count("'"), text.count("'"))
                 self.assertEqual(restore_json(masked, mapping), {"text": text})
@@ -4725,23 +4740,49 @@ class RegressionGateTests(unittest.TestCase):
         for offset in range(24):
             starts = [(i * 37 + offset * 13) % len(text) for i in range(96)]
             prios = (PRIO_PROSE, PRIO_PII, PRIO_POLICY, PRIO_SECRET)
-            spans = [Span(start, start + (i + offset) % 12, f"K{i}", prios[i % 4], i % 4)
+            spans = [Span(start, min(len(text), start + (i + offset) % 12), f"K{i}", prios[i % 4], i % 4)
                      for i, start in enumerate(starts)]
             spans.extend((
                 Span(0, 5, "ALLOW_PROSE", PRIO_PROSE),
                 Span(0, 5, "ALLOW_POLICY", PRIO_POLICY),
                 Span(0, 5, "SECRET", PRIO_SECRET),
             ))
-            self.assertEqual(resolve_spans(text, spans, allow), self._reference(text, spans, allow))
+            spans.extend(spans[:3])
+            resolved = resolve_spans(text, spans, allow)
+            self.assertEqual(resolved, self._reference(text, spans, allow))
+            self.assertEqual(resolve_spans(text, list(reversed(spans)), allow), resolved)
+            self._assert_round_trip(text, resolved)
+
+    def _assert_round_trip(self, text: str, resolved: list[Span]) -> None:
+        mapping: dict[str, str] = {}
+
+        def mask(kind: str, original: str) -> str:
+            token = f"[REDACTED_{kind}_{len(mapping)}]"
+            mapping[token] = original
+            return token
+
+        self.assertEqual(restore_json(apply_spans(text, resolved, mask), mapping), text)
 
     def _reference(self, text: str, spans: list[Span], allow: frozenset[str]) -> list[Span]:
         candidates = [span for span in spans if span.end > span.start
                       and (span.priority > PRIO_PROSE or not is_allowed(text[span.start:span.end], allow))]
-        accepted: list[Span] = []
-        for span in sorted(candidates, key=lambda s: (-s.priority, -s.score, -(s.end - s.start), s.start)):
-            if not any(span.start < other.end and other.start < span.end for other in accepted):
-                accepted.append(span)
-        return sorted(accepted, key=lambda span: span.start)
+        owners: list[Span | None] = [None] * len(text)
+        for span in sorted(candidates, key=lambda s: (-s.priority, -s.score, s.start - s.end, s.start, s.kind)):
+            if span.priority <= PRIO_PROSE and any(owners[span.start:span.end]):
+                continue
+            for index in range(span.start, span.end):
+                owners[index] = owners[index] or span
+        return self._owner_spans(owners)
+
+    def _owner_spans(self, owners: list[Span | None]) -> list[Span]:
+        result: list[Span] = []
+        start = 0
+        for owner, group in groupby(owners):
+            end = start + len(list(group))
+            if owner:
+                result.append(replace(owner, start=start, end=end))
+            start = end
+        return result
 
 
 class BenchmarkHarnessTests(unittest.TestCase):
