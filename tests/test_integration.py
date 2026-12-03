@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +32,7 @@ from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 from benchmarks.token_metrics import prompt_units, shared_prefix
 from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, decode_stream, encode_stream, stream_contract
 from agent_dlp import cli as agent_dlp
-from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
+from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RoutePolicy, RuntimeConfig
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
 from agent_dlp.proxy.addon import DLP, ENDPOINTS, route
 from agent_dlp.proxy.routes import load_route_registry
@@ -389,6 +389,7 @@ class RunningStack:
     @contextmanager
     def response(
         self, case: ProviderCase, body: bytes | None = None, *, proxy_auth: str | None = None,
+        method: str = "POST",
     ) -> Iterator[http.client.HTTPResponse]:
         context = ssl.create_default_context(cafile=str(self.folder / "ca" / "mitmproxy-ca-cert.pem"))
         connection = http.client.HTTPSConnection("127.0.0.1", self.port, context=context, timeout=20)
@@ -396,7 +397,7 @@ class RunningStack:
         tunnel_headers = {"Proxy-Authorization": auth} if auth else None
         connection.set_tunnel(case.host, 443, headers=tunnel_headers)
         try:
-            connection.request("POST", case.path, body if body is not None else json.dumps(case.body), {
+            connection.request(method, case.path, body if body is not None else json.dumps(case.body), {
                 "Content-Type": "application/json", "Authorization": "Bearer integration-fixture",
                 "x-api-key": "integration-fixture", "anthropic-version": "2023-06-01",
             })
@@ -458,7 +459,7 @@ def _prepare_upstream_tls(
 ) -> Path | None:
     if config.mode != Mode.DLP_ONLY:
         return None
-    upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts())
+    upstream_ca = enable_provider_tls(provider, folder, (*config.routes.hosts(), "localhost"))
     if extra_provider is not None:
         extra_folder = folder / "extra-tls"
         extra_folder.mkdir()
@@ -477,6 +478,7 @@ def running_stack(
     mode: Mode = Mode.COMBINED, trusted_upstream: bool = True, protocol_probe: bool = False,
     routes_file: Path | None = None, token_fixture: bool = False,
     policy_file: Path | None = None,
+    route_policy: RoutePolicy = RoutePolicy.COMPATIBLE,
     responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
     extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
 ) -> Iterator[RunningStack]:
@@ -486,7 +488,10 @@ def running_stack(
         MockProvider(quiet=quiet, token_fixture=token_fixture, responder=responder) as provider,
     ):
         folder = Path(temp)
-        config = fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file)
+        config = replace(
+            fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file),
+            route_policy=route_policy,
+        )
         host_map = dict.fromkeys(extra_provider[1], extra_provider[0].server_port) if extra_provider else None
         upstream_ca = _prepare_upstream_tls(folder, config, provider, extra_provider)
         commands = local_services(config, provider.server_port, upstream_ca if trusted_upstream else None)
@@ -532,6 +537,57 @@ def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_pro
 
 
 class FullStackTests(unittest.TestCase):
+    def test_strict_route_policy_blocks_unmapped_requests_before_forwarding(self) -> None:
+        mapped = provider_cases(CANARY)[0]
+        unknown = replace(mapped, path="/v1/synthetic-unregistered?marker=private-query")
+        for policy in RoutePolicy:
+            with self.subTest(policy=policy), running_stack(mode=Mode.DLP_ONLY, route_policy=policy) as services:
+                status, restored = services.request(mapped)
+                self.assertEqual(status, 200)
+                self.assertIn(CANARY.encode(), restored)
+                with services.response(mapped, method="GET") as invalid:
+                    self.assertEqual(invalid.status, 415)
+                status, body = services.request(unknown)
+                strict = policy == RoutePolicy.STRICT
+                self.assertEqual(status, 403 if strict else 200)
+                if strict:
+                    self.assertNotIn(b"private-query", body)
+                upstream = services.provider.requests()
+                self.assertEqual([path for path, _ in upstream], [mapped.path] if strict else [
+                    mapped.path, unknown.path.partition("?")[0],
+                ])
+                self.assertNotIn(CANARY, json.dumps(upstream[0]))
+                self._assert_unmapped_stats(services, strict=strict)
+                self._assert_unintercepted_auth(services)
+                self._assert_unmapped_stats(services, strict=strict)
+
+    def _assert_unmapped_stats(self, services: RunningStack, *, strict: bool) -> None:
+        stats_path = services.folder / "logs" / "dlp-stats.json"
+        expected = {"allowed": int(not strict), "blocked": int(strict)}
+        deadline = time.monotonic() + 8
+        raw = stats_path.read_text(encoding="utf-8")
+        while time.monotonic() < deadline:
+            if json.loads(raw)["unmapped_routes"] == expected:
+                break
+            time.sleep(0.05)
+            raw = stats_path.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(raw)["unmapped_routes"], expected)
+        report = stack._read_dlp_report(stats_path, 0)
+        self.assertEqual(report["unmapped_routes"], expected)
+        for marker in ("synthetic-unregistered", "private-query", CANARY):
+            self.assertNotIn(marker, raw)
+
+    def _assert_unintercepted_auth(self, services: RunningStack) -> None:
+        # Trust only the origin fixture CA. Intercepting this tunnel would fail TLS.
+        context = ssl.create_default_context(cafile=str(services.folder / "provider-ca.pem"))
+        with closing(http.client.HTTPSConnection(LOOPBACK, services.port, context=context, timeout=20)) as connection:
+            connection.set_tunnel("localhost", services.provider.server_port)
+            connection.request("POST", "/oauth/token", b"{}", {"Content-Type": "application/json"})
+            with connection.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+        self.assertEqual(services.provider.requests()[-1][0], "/oauth/token")
+
     def test_provider_stream_protocols_in_all_modes(self) -> None:
         for mode in Mode:
             with running_stack(mode=mode, responder=provider_protocol_stream) as services:

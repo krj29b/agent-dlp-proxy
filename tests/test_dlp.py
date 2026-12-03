@@ -37,7 +37,8 @@ from agent_dlp import cli as agent_dlp
 from agent_dlp import config as runtime_config
 from agent_dlp import diagnostics
 from agent_dlp.config import (
-    DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, VaultScope, child_runtime_config, load_runtime_config,
+    DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, RoutePolicy, VaultScope, child_runtime_config,
+    load_runtime_config,
 )
 from agent_dlp.dlp import engine as engine_module
 from agent_dlp.dlp import local as local_dlp
@@ -676,7 +677,7 @@ class RuntimeConfigTests(unittest.TestCase):
         for values in (
             {"proxy_port": "65536"}, {"mode": "unknown"}, {"proxy_port": "8781"},
             {"startup_timeout_seconds": "infinity"}, {"shutdown_timeout_seconds": "0"},
-            {"state_dir": "\n"}, {"ca_dir": ""},
+            {"state_dir": "\n"}, {"ca_dir": ""}, {"route_policy": "unknown"},
         ):
             with self.subTest(values=values), self.assertRaises(ConfigError):
                 load_runtime_config(environ={}, overrides=values)
@@ -690,7 +691,7 @@ class RuntimeConfigTests(unittest.TestCase):
                     load_runtime_config(environ={}, config_file=str(config_file))
 
     def test_child_uses_snapshot_for_addon_routes(self) -> None:
-        config = replace(DEFAULT_CONFIG, proxy_port=18000, openai_port=18982)
+        config = replace(DEFAULT_CONFIG, proxy_port=18000, openai_port=18982, route_policy=RoutePolicy.STRICT)
         env = {SNAPSHOT_ENV: config.snapshot(), "DLP_PROXY_PORT": "invalid"}
         with patch.dict(os.environ, env):
             child = child_runtime_config()
@@ -1234,6 +1235,26 @@ class LifecycleTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual((report["schema_version"], report["state"]), (1, "STOPPED"))
         self.assertEqual((report["mode"], report["protection"]), ("compression-only", "disabled"))
+        self.assertEqual(report["configured_route_policy"], "compatible")
+        self.assertIsNone(report["active_route_policy"])
+
+    def test_ready_status_reports_active_route_policy_and_scope(self) -> None:
+        self.config.ca_bundle.touch()
+        with (
+            patch.object(stack, "_owned_process", return_value=Mock()),
+            patch.object(stack, "_has_listener", return_value=True),
+            patch.object(stack, "ready", return_value=True),
+        ):
+            for policy in RoutePolicy:
+                configured = replace(self.config, route_policy=policy)
+                write_state(self.path, replace(self._state(Phase.READY), config=configured.fingerprint()))
+                args = ["--mode", "dlp-only", "--state-dir", str(configured.state_dir), "--route-policy", policy, "status"]
+                with self.subTest(policy=policy), redirect_stdout(output := StringIO()):
+                    self.assertEqual(agent_dlp.main(args), 0)
+                    self.assertEqual(stack.status(configured)["active_route_policy"], policy)
+                action = "blocked" if policy == RoutePolicy.STRICT else "passed through without scanning"
+                self.assertIn(f"requests on intercepted API hosts are {action}", output.getvalue())
+                self.assertIn("Coverage is limited to traffic intercepted by this proxy.", output.getvalue())
 
     def test_service_logs_retain_only_two_bounded_segments(self) -> None:
         log = self.path.with_name("service.log")
@@ -1369,6 +1390,7 @@ class LifecycleTests(unittest.TestCase):
                 redirect_stdout(out := StringIO()),
                 patch.object(stack, "status", return_value={
                     "state": Phase.DEGRADED, "mode": Mode.COMBINED, "configured_mode": Mode.COMBINED,
+                    "configured_route_policy": RoutePolicy.STRICT, "active_route_policy": None,
                     "protection": "unverified", "reason": "CONFIG_MISMATCH",
                     "remediation": "Restart", "components": [{"name": "mitmdump", "port": 8080, "state": "unready"}],
                 }),
@@ -2091,6 +2113,13 @@ class DlpHookTests(unittest.TestCase):
         request.method = "GET"
         self.assertEqual(classify_request(request), (RequestOutcome.REJECTED, 8782))
         request.path = "/v1/models"
+        self.assertEqual(classify_request(request), (RequestOutcome.UNMAPPED_ALLOWED, None))
+        strict = load_runtime_config(environ={"DLP_ROUTE_POLICY": "strict"})
+        self.assertEqual(classify_request(request, strict), (RequestOutcome.UNMAPPED_BLOCKED, None))
+        compression_only = replace(strict, mode=Mode.COMPRESSION_ONLY)
+        self.assertEqual(classify_request(request, compression_only), (RequestOutcome.UNSUPPORTED, None))
+        request.host = "auth.openai.com"
+        self.assertEqual(classify_request(request, strict), (RequestOutcome.UNSUPPORTED, None))
         self.assertEqual(classify_request(request), (RequestOutcome.UNSUPPORTED, None))
 
     def test_mapped_request_is_blocked_without_ready_scanner(self) -> None:

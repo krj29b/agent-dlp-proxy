@@ -19,7 +19,7 @@ from agent_dlp.dlp.local import (
     sanitize_text_input, scan_text_input,
 )
 from agent_dlp.dlp.policy import PolicyError, load_policy
-from agent_dlp.config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RuntimeConfig, VaultScope, load_runtime_config, local_policy_path
+from agent_dlp.config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RoutePolicy, RuntimeConfig, VaultScope, load_runtime_config, local_policy_path
 from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session
 
 
@@ -194,6 +194,10 @@ def _show_status(config: RuntimeConfig, json_output: bool) -> None:
     print(f"State {report['state']}")
     print(f"Mode {report['mode'] or 'unknown'} (configured {report['configured_mode']})")
     print("Protection " + str(report["protection"]).replace("_", " "))
+    if policy := report["active_route_policy"]:
+        action = "blocked" if policy == RoutePolicy.STRICT else "passed through without scanning"
+        print(f"Route policy {policy}. Unregistered requests on intercepted API hosts are {action}.")
+        print("Coverage is limited to traffic intercepted by this proxy.")
     if report["reason"]:
         print(f"{report['reason']}. {report['remediation']}")
     for component in report["components"]:

@@ -279,6 +279,10 @@ class RouteRegistry:
     def hosts(self) -> tuple[str, ...]:
         return tuple(sorted({spec.host for spec in self.routes}))
 
+    def has_host(self, host: str) -> bool:
+        normalized_host = host.lower().rstrip(".")
+        return any(spec.host == normalized_host for spec in self.routes)
+
     def allow_hosts_regex(self) -> str:
         return "(?i)^(?:" + "|".join(map(re.escape, self.hosts())) + r")\.?:443$"
 

@@ -21,7 +21,7 @@ import zlib
 from backports import zstd as zstd_codec
 from mitmproxy import connection, ctx, exceptions, http
 
-from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RuntimeConfig, VaultScope, child_runtime_config
+from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RoutePolicy, RuntimeConfig, VaultScope, child_runtime_config
 from agent_dlp.dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES, CacheMetrics, Scanner, VaultMetrics, mapping_bytes
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, OutputLimit, ReplacementCount, dump, output_budget, restoration_slot, restore_json
@@ -52,6 +52,8 @@ SNAPSHOT_LIMIT_FLOW = "agent_dlp_snapshot_limit"
 
 class RequestOutcome(StrEnum):
     UNSUPPORTED = "unsupported"
+    UNMAPPED_ALLOWED = "unmapped_allowed"
+    UNMAPPED_BLOCKED = "unmapped_blocked"
     REJECTED = "rejected"
     FAILED = "blocked"
     PROTECTED = "protected"
@@ -265,6 +267,7 @@ class DLPStats:
             "rejected_by_reason": {},
             "blocked": 0,
             "blocked_by_status": {"413": 0, "422": 0, "503": 0},
+            "unmapped_routes": {"allowed": 0, "blocked": 0},
             "secrets_total": 0,
             "redactions_total": 0,
             "by_kind": {},
@@ -322,6 +325,9 @@ class DLPStats:
         row["redactions"] += total
 
     def _apply_outcome(self, field: str, *, reason: str | None, status: int) -> None:
+        if field in (RequestOutcome.UNMAPPED_ALLOWED, RequestOutcome.UNMAPPED_BLOCKED):
+            self.data["unmapped_routes"][field.removeprefix("unmapped_")] += 1
+            return
         self.data[field] += 1
         if field == RequestOutcome.FAILED:
             self.data["blocked_by_status"][str(status)] += 1
@@ -561,14 +567,23 @@ def rejection_reason(request: http.Request) -> str:
 def classify_request(
     request: http.Request, config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None,
 ) -> tuple[RequestOutcome, int | None]:
-    return _classify_request(request, config, route(request.host, request.path, config, routes))
+    registry = routes if routes is not None else config.routes
+    return _classify_request(request, config, registry, route(request.host, request.path, config, registry))
+
+
+def _unmapped_outcome(host: str, config: RuntimeConfig, routes: RouteRegistry) -> RequestOutcome:
+    if not config.mode.dlp_enabled or not routes.has_host(host):
+        return RequestOutcome.UNSUPPORTED
+    if config.route_policy == RoutePolicy.STRICT:
+        return RequestOutcome.UNMAPPED_BLOCKED
+    return RequestOutcome.UNMAPPED_ALLOWED
 
 
 def _classify_request(
-    request: http.Request, config: RuntimeConfig, port: int | None,
+    request: http.Request, config: RuntimeConfig, routes: RouteRegistry, port: int | None,
 ) -> tuple[RequestOutcome, int | None]:
     if port is None:
-        return RequestOutcome.UNSUPPORTED, None
+        return _unmapped_outcome(request.host, config, routes), None
     if not is_supported_request(request) or request.trailers:
         return RequestOutcome.REJECTED, port
     outcome = RequestOutcome.PROTECTED if config.mode.dlp_enabled else RequestOutcome.COMPRESSION_ONLY
@@ -822,7 +837,13 @@ class DLP:
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         request = flow.request
-        if route(request.host, request.path, self.config, self.routes) is None:
+        try:
+            port = route(request.host, request.path, self.config, self.routes)
+        except AmbiguousRouteError:
+            return  # The request hook reports the routing conflict.
+        if port is None:
+            if _unmapped_outcome(request.host, self.config, self.routes) == RequestOutcome.UNMAPPED_BLOCKED:
+                self._handle_unmapped(flow, RequestOutcome.UNMAPPED_BLOCKED)
             return
         declared = _declared_content_length(request)
         if declared is None or declared <= MAX_BODY:
@@ -831,6 +852,13 @@ class DLP:
         flow.response = http.Response.make(413, prefix + b" request body exceeds the size limit")
         if self.config.mode.dlp_enabled:
             self.stats.record_outcome_deferred(RequestOutcome.FAILED, status=413)
+
+    def _handle_unmapped(self, flow: http.HTTPFlow, outcome: RequestOutcome) -> None:
+        if outcome == RequestOutcome.UNSUPPORTED:
+            return
+        if outcome == RequestOutcome.UNMAPPED_BLOCKED:
+            flow.response = http.Response.make(403, b"DLP strict route policy blocks unregistered API routes")
+        self.stats.record_outcome_deferred(outcome)
 
     async def request(self, flow: http.HTTPFlow) -> None:
         if flow.response is not None:
@@ -843,8 +871,10 @@ class DLP:
                 flow, RequestOutcome.FAILED, 503, b"Proxy route configuration is ambiguous",
             )
             return
-        outcome, port = _classify_request(request, self.config, self.config.headroom[spec.backend] if spec else None)
+        port = self.config.headroom[spec.backend] if spec is not None else None
+        outcome, port = _classify_request(request, self.config, self.routes, port)
         if port is None:
+            self._handle_unmapped(flow, outcome)
             return
         if outcome is RequestOutcome.REJECTED:
             component = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
