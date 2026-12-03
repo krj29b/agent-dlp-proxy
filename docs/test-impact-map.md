@@ -19,12 +19,12 @@ selectors. Matching entries are combined in sorted order. An unmapped path,
 invalid mapping, or Git error reports its reason and selects the full default
 unit suite. A clean change set selects zero tests.
 
-Execution uses the project's `.venv` and the test runner's isolated
-configuration. On Windows, use `.venv/Scripts/python.exe` for direct runs. On
-Unix, use `.venv/bin/python`.
+Execution uses the project's `.venvs/runtime` and the test runner's isolated
+configuration. On Windows, use `.venvs/runtime/Scripts/python.exe` for direct runs. On
+Unix, use `.venvs/runtime/bin/python`.
 
 ```sh
-.venv/bin/python test_dlp.py --case TransportTests --case RepositoryToolTests.test_dry_run_and_failure_propagation
+.venvs/runtime/bin/python test_dlp.py --case TransportTests --case RepositoryToolTests.test_dry_run_and_failure_propagation
 ```
 
 `--case` is repeatable and can be combined with `--transport-only` for

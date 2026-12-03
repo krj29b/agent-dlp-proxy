@@ -3,6 +3,9 @@ set -euo pipefail
 
 stack_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd -- "$stack_dir"
+if command -v cygpath >/dev/null 2>&1; then
+    stack_dir="$(cygpath -am "$stack_dir")"
+fi
 
 with_quality=0
 run_tests=1
@@ -19,7 +22,7 @@ Usage: ./install.sh [options]
 One-shot installer for agent-dlp-proxy (Windows Git Bash, macOS, Linux).
 
 Options:
-  --with-quality   Also install .quality-venv development/lint tools
+  --with-quality   Also install .venvs/quality development/lint tools
   --bin-dir DIR    Install PATH wrappers into DIR (default: ~/bin)
   --no-path-update Install wrappers without modifying shell profiles or Windows User PATH
   --recreate       Recreate virtual environments from scratch
@@ -128,8 +131,9 @@ ensure_uv
 printf '[1/6] Using %s\n' "$(uv --version)"
 
 # The process registry stays in the checkout even when service state is redirected.
-if [[ "$recreate" -eq 1 && -e "$stack_dir/logs/processes.json" ]]; then
-    if ! dlp_existing="$(venv_python "$stack_dir/.venv" 2>/dev/null)" ||
+if [[ -e "$stack_dir/logs/processes.json" ]] &&
+   { [[ "$recreate" -eq 1 ]] || ! venv_python "$stack_dir/.venvs/runtime" >/dev/null; }; then
+    if ! dlp_existing="$(venv_python "$stack_dir/.venvs/runtime" || venv_python "$stack_dir/.venv")" ||
         ! "$dlp_existing" "$stack_dir/stack.py" stop; then
         printf '%s\n' 'Could not stop the installed stack. Resolve the failure before recreating its environments.' >&2
         exit 1
@@ -137,25 +141,25 @@ if [[ "$recreate" -eq 1 && -e "$stack_dir/logs/processes.json" ]]; then
 fi
 
 printf '[2/6] Ensuring runtime virtual environments...\n'
-ensure_venv "$stack_dir/.venv" 3.12
-dlp_python="$(venv_python "$stack_dir/.venv")"
+ensure_venv "$stack_dir/.venvs/runtime" 3.12
+dlp_python="$(venv_python "$stack_dir/.venvs/runtime")"
 mode="$("$dlp_python" -c 'from runtime_config import load_runtime_config; print(load_runtime_config().mode)')"
 if [[ "$mode" != dlp-only ]]; then
-    ensure_venv "$stack_dir/.headroom-venv" 3.11 --no-project
+    ensure_venv "$stack_dir/.venvs/headroom" 3.11 --no-project
 fi
 if [[ "$with_quality" -eq 1 ]]; then
-    ensure_venv "$stack_dir/.quality-venv" 3.12
+    ensure_venv "$stack_dir/.venvs/quality" 3.12
 fi
 
 printf '[3/6] Installing dependencies...\n'
 uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" "$stack_dir/constraints/dlp.txt"
 if [[ "$mode" != dlp-only ]]; then
-    headroom_python="$(venv_python "$stack_dir/.headroom-venv")"
+    headroom_python="$(venv_python "$stack_dir/.venvs/headroom")"
     uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" "$stack_dir/constraints/headroom.txt"
 fi
 
 if [[ "$with_quality" -eq 1 ]]; then
-    quality_python="$(venv_python "$stack_dir/.quality-venv")"
+    quality_python="$(venv_python "$stack_dir/.venvs/quality")"
     uv pip sync --require-hashes --only-binary :all: --strict --python "$quality_python" "$stack_dir/constraints/quality.txt"
 fi
 

@@ -4,9 +4,9 @@ CI installs and audits the supported runtime profiles from PyPI on Linux. Each a
 
 | Profile | Runtime | Lock file | Status |
 | --- | --- | --- | --- |
-| Default DLP and mitmdump | `.venv`, Python 3.12 | `constraints/dlp.txt` | Supported (time-bounded exception for unreachable Tornado `6.5.10` CVEs; expires `2027-03-31`) |
-| Headroom proxy | `.headroom-venv`, Python 3.11 | `constraints/headroom.txt` | Supported (`0` findings) |
-| Quality and audit tools | `.quality-venv`, Python 3.12 | `constraints/quality.txt` | Development and CI |
+| Default DLP and mitmdump | `.venvs/runtime`, Python 3.12 | `constraints/dlp.txt` | Supported (time-bounded exception for unreachable Tornado `6.5.10` CVEs; expires `2027-03-31`) |
+| Headroom proxy | `.venvs/headroom`, Python 3.11 | `constraints/headroom.txt` | Supported (`0` findings) |
+| Quality and audit tools | `.venvs/quality`, Python 3.12 | `constraints/quality.txt` | Development and CI |
 | DLP with prose NER (`prose` extra) | — | — | **Excluded** from the first qualified release |
 
 Run `quality_gate.py --audit` with the quality environment's Python to audit the two installed runtime environments on the current machine. Windows and macOS can resolve platform-specific packages that the Linux jobs do not install. OS packages, model weights, code vendored into wheels, and vulnerabilities absent from the PyPI advisory service are outside this check.
@@ -28,7 +28,7 @@ The license check reviews declared metadata against the supported license labels
 
 ## Third-party licenses and attribution
 
-The release assets contain only this project's source archive and its `agent_dlp_proxy` wheel, both under the [MIT License](../LICENSE). They vendor no third-party code. The installer downloads every dependency from PyPI into the local `.venv` and `.headroom-venv`, and each installed wheel carries its own license files. The project therefore does not need a `NOTICE` file for its current distribution model.
+The release assets contain only this project's source archive and its `agent_dlp_proxy` wheel, both under the [MIT License](../LICENSE). They vendor no third-party code. The installer downloads every dependency from PyPI into the local `.venvs/runtime` and `.venvs/headroom`, and each installed wheel carries its own license files. The project therefore does not need a `NOTICE` file for its current distribution model.
 
 | Direct dependency | Profile | License |
 | --- | --- | --- |

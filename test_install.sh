@@ -8,7 +8,7 @@ case "$mode" in
     compression-only) protection=disabled ;;
     *) printf 'Usage: bash test_install.sh {dlp-only|combined|compression-only}\n' >&2; exit 2 ;;
 esac
-if [[ -e .venv || -e .headroom-venv || -e agent-dlp.toml || -e logs || -e .build/p1-install ]]; then
+if [[ -e .venvs || -e .venv || -e .headroom-venv || -e agent-dlp.toml || -e logs || -e .build/p1-install ]]; then
     printf 'Run the installation smoke test in a clean checkout.\n' >&2
     exit 2
 fi
@@ -36,12 +36,12 @@ cp agent-dlp.toml "$fixture/expected-config.toml"
 
 export UV_NO_CACHE=1 UV_NO_CONFIG=1
 UV_PYTHON_INSTALL_DIR="$PWD/$fixture/python"
-python=.venv/bin/python
-headroom_python=.headroom-venv/bin/python
+python=.venvs/runtime/bin/python
+headroom_python=.venvs/headroom/bin/python
 if command -v cygpath >/dev/null 2>&1; then
     UV_PYTHON_INSTALL_DIR="$(cygpath -am "$UV_PYTHON_INSTALL_DIR")"
-    python=.venv/Scripts/python.exe
-    headroom_python=.headroom-venv/Scripts/python.exe
+    python=.venvs/runtime/Scripts/python.exe
+    headroom_python=.venvs/headroom/Scripts/python.exe
 fi
 export UV_PYTHON_INSTALL_DIR
 
@@ -101,7 +101,7 @@ fi
 test ! -e logs/processes.json
 
 if [[ "$mode" == dlp-only ]]; then
-    test ! -e .headroom-venv
+    test ! -e .venvs/headroom
     expect_exit 3 agent-dlp --mode combined doctor --json
     agent-dlp start
     expect_exit 1 env DLP_MODE=invalid-p1-fixture bash install.sh --recreate --no-start --no-wrappers --skip-tests

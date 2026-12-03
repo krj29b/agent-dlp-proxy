@@ -266,7 +266,7 @@ def _run_ruff(ruff: str, files: list[str]) -> bool:
 def _run_pyright(pyright: str) -> bool:
     print("\n[Pyright] Static type check", flush=True)
     cmd = [pyright, "--project", str(PYPROJECT)]
-    runtime_py = venv_python(".venv")
+    runtime_py = venv_python(".venvs/runtime")
     if runtime_py.is_file():
         cmd.extend(["--pythonpath", str(runtime_py)])
     return _passed_proc(run(cmd))
@@ -357,9 +357,9 @@ def _run_branch_coverage() -> bool:
         f"\n[Coverage] Core DLP >= {MIN_CORE_BRANCH_COVERAGE}%, combined >= {MIN_BRANCH_COVERAGE}%",
         flush=True,
     )
-    runtime_py = venv_python(".venv")
+    runtime_py = venv_python(".venvs/runtime")
     if not runtime_py.is_file():
-        print("Runtime .venv not found; cannot run coverage.", file=sys.stderr)
+        print("Runtime .venvs/runtime not found; cannot run coverage.", file=sys.stderr)
         return False
     quality_site = sysconfig.get_path("purelib")
     cov_file = ROOT / ".coverage.quality-gate"

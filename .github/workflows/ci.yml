@@ -84,14 +84,14 @@ jobs:
       - name: Create runtime and quality virtualenvs
         shell: bash
         run: |
-          uv venv --python 3.12 .venv
-          uv venv --python 3.12 .quality-venv
+          uv venv --python 3.12 .venvs/runtime
+          uv venv --python 3.12 .venvs/quality
 
-          dlp_python=.venv/bin/python
-          quality_python=.quality-venv/bin/python
-          if [[ -x .venv/Scripts/python.exe ]]; then
-            dlp_python=.venv/Scripts/python.exe
-            quality_python=.quality-venv/Scripts/python.exe
+          dlp_python=.venvs/runtime/bin/python
+          quality_python=.venvs/quality/bin/python
+          if [[ -x .venvs/runtime/Scripts/python.exe ]]; then
+            dlp_python=.venvs/runtime/Scripts/python.exe
+            quality_python=.venvs/quality/Scripts/python.exe
           fi
 
           uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" constraints/dlp.txt
@@ -103,9 +103,9 @@ jobs:
       - name: Run quality gate
         shell: bash
         run: |
-          quality_python=.quality-venv/bin/python
-          if [[ -x .quality-venv/Scripts/python.exe ]]; then
-            quality_python=.quality-venv/Scripts/python.exe
+          quality_python=.venvs/quality/bin/python
+          if [[ -x .venvs/quality/Scripts/python.exe ]]; then
+            quality_python=.venvs/quality/Scripts/python.exe
           fi
           "$quality_python" quality_gate.py
 
@@ -225,13 +225,13 @@ jobs:
 
       - name: Install deployed runtimes
         run: |
-          uv venv --python 3.12 .venv
-          uv venv --python 3.11 .headroom-venv
-          uv pip sync --require-hashes --only-binary :all: --strict --python .venv/bin/python constraints/dlp.txt
-          uv pip sync --require-hashes --only-binary :all: --strict --python .headroom-venv/bin/python constraints/headroom.txt
+          uv venv --python 3.12 .venvs/runtime
+          uv venv --python 3.11 .venvs/headroom
+          uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/runtime/bin/python constraints/dlp.txt
+          uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/headroom/bin/python constraints/headroom.txt
 
       - name: Verify the loopback pipeline
-        run: .venv/bin/python test_integration.py
+        run: .venvs/runtime/bin/python test_integration.py
 
   dependency-audit:
     name: Dependency audit (${{ matrix.profile }})
@@ -242,10 +242,10 @@ jobs:
       matrix:
         include:
           - profile: dlp
-            environment: .venv
+            environment: .venvs/runtime
             python: '3.12'
           - profile: headroom
-            environment: .headroom-venv
+            environment: .venvs/headroom
             python: '3.11'
     env:
       AUDIT_PROFILE: ${{ matrix.profile }}
@@ -268,18 +268,18 @@ jobs:
         shell: bash
         run: |
           uv venv --python "$AUDIT_PYTHON" "$AUDIT_RUNTIME"
-          uv venv --python 3.12 .quality-venv
-          uv pip sync --require-hashes --only-binary :all: --strict --python .quality-venv/bin/python constraints/quality.txt
+          uv venv --python 3.12 .venvs/quality
+          uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/quality/bin/python constraints/quality.txt
           runtime_python="$AUDIT_RUNTIME/bin/python"
           uv pip sync --require-hashes --only-binary :all: --strict --python "$runtime_python" "constraints/$AUDIT_PROFILE.txt"
           uv pip freeze --python "$runtime_python" > runtime-packages.txt
-          .quality-venv/bin/cyclonedx-py environment "$runtime_python" --output-reproducible --output-file sbom.cdx.json
-          .quality-venv/bin/pip-licenses --python "$runtime_python" --with-system --format=json --output-file licenses.json
-          .quality-venv/bin/python scripts/check-licenses.py licenses.json
+          .venvs/quality/bin/cyclonedx-py environment "$runtime_python" --output-reproducible --output-file sbom.cdx.json
+          .venvs/quality/bin/pip-licenses --python "$runtime_python" --with-system --format=json --output-file licenses.json
+          .venvs/quality/bin/python scripts/check-licenses.py licenses.json
 
       - name: Audit installed dependencies
         shell: bash
-        run: .quality-venv/bin/python quality_gate.py --audit-runtime "$AUDIT_RUNTIME"
+        run: .venvs/quality/bin/python quality_gate.py --audit-runtime "$AUDIT_RUNTIME"
 
       - name: Retain dependency evidence
         if: always()

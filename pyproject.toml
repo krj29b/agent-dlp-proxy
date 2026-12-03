@@ -2,6 +2,9 @@
 requires = ["uv_build==0.13.5"]
 build-backend = "uv_build"
 
+[tool.uv]
+cache-dir = ".cache/uv"
+
 [tool.uv.build-backend]
 module-name = "dlp"
 module-root = ""
@@ -40,6 +43,7 @@ dev = [
 
 [tool.ruff]
 target-version = "py312"
+cache-dir = ".cache/ruff"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "B", "S", "UP", "RUF", "PTH", "SIM", "C4", "PIE", "ASYNC"]
@@ -73,8 +77,8 @@ include = [
     "test_integration.py",
 ]
 extraPaths = [
-    ".quality-venv/Lib/site-packages",
-    ".quality-venv/lib/python3.12/site-packages",
+    ".venvs/quality/Lib/site-packages",
+    ".venvs/quality/lib/python3.12/site-packages",
 ]
 
 [tool.coverage.run]
@@ -102,10 +106,10 @@ max_cc = 10
 core_branch_coverage = 85
 shellcheck_severity = "warning"
 required_gitignore = ["dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/"]
-audited_runtimes = [".venv", ".headroom-venv"]
+audited_runtimes = [".venvs/runtime", ".venvs/headroom"]
 
 [[tool.quality-gate.audit_exceptions]]
-runtime = ".venv"
+runtime = ".venvs/runtime"
 package = "tornado"
 expires = "2027-03-31"
 owner = "Maintainer"

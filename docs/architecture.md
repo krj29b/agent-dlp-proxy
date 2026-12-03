@@ -15,14 +15,14 @@ flowchart LR
     subgraph Local["Local Trust Boundary (127.0.0.1)"]
         Agent["Coding Agent CLI (codex / claude)"]
         CA["Local CA Bundle (ca-bundle.pem)"]
-        subgraph Mitm["mitmdump :8080 (.venv, Python 3.12)"]
+        subgraph Mitm["mitmdump :8080 (.venvs/runtime, Python 3.12)"]
             Addon["DLP Addon (dlp_headroom_addon.py)"]
             Routes["RouteRegistry (route_registry.py)"]
             Scanner["Scanner Layers 1-3 (dlp/)"]
             SSE["JSON / SSE Restorer (dlp/sse.py)"]
             Stats["DLPStats (logs/dlp-stats.json)"]
         end
-        subgraph Headroom["Headroom Backends (.headroom-venv, Python 3.11)"]
+        subgraph Headroom["Headroom Backends (.venvs/headroom, Python 3.11)"]
             HAnth["Anthropic :8781"]
             HOpen["OpenAI :8782"]
             HGoog["Google :8783"]
@@ -57,9 +57,9 @@ flowchart LR
 
 | Environment | Python | Purpose |
 | --- | --- | --- |
-| `.venv` | 3.12+ | `agent-dlp` CLI, `stack.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
-| `.headroom-venv` | 3.11 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
-| `.quality-venv` | 3.12+ | Development and pre-commit checks (`quality_gate.py`, Ruff, Pyright, Radon, unref, coverage, import/link checks; see [ADR-004](adr/ADR-004-quality-gate-tier1.md)). |
+| `.venvs/runtime` | 3.12+ | `agent-dlp` CLI, `stack.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
+| `.venvs/headroom` | 3.11 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
+| `.venvs/quality` | 3.12+ | Development and pre-commit checks (`quality_gate.py`, Ruff, Pyright, Radon, unref, coverage, import/link checks; see [ADR-004](adr/ADR-004-quality-gate-tier1.md)). |
 
 ---
 

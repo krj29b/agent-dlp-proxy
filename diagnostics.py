@@ -58,9 +58,9 @@ def _has_module(name: str) -> bool:
 
 
 def _runtime(config: RuntimeConfig) -> Diagnostic:
-    executables = [stack.executable(".venv", name) for name in ("mitmdump", "python")]
+    executables = [stack.executable(".venvs/runtime", name) for name in ("mitmdump", "python")]
     if config.mode.uses_headroom:
-        executables.extend(stack.executable(".headroom-venv", name) for name in ("headroom", "python"))
+        executables.extend(stack.executable(".venvs/headroom", name) for name in ("headroom", "python"))
     try:
         missing = sum(not Path(executable).is_file() for executable in executables)
         missing += sum(not _has_module(name) for name in ("mitmproxy", "certifi", "psutil", "backports.zstd"))
