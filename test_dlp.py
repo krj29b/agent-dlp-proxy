@@ -54,6 +54,7 @@ import dlp.local as local_dlp
 from dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
 import dlp.policy as policy_module
 from dlp.prose import extract_prose_segments
+from dlp.secrets import _scan_structured, scan_secrets
 import dlp.sse as sse_module
 from dlp.sse import split_safe_and_hold
 from dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, is_allowed, resolve_spans
@@ -2652,6 +2653,49 @@ class DlpHookTests(unittest.TestCase):
             after, _, _ = addon.scanner.vault.snapshot()
             self.assertEqual(after, baseline)
 
+    def test_vendor_secrets_proxy_round_trip_and_stats_privacy(self) -> None:
+        vendor_tokens = (
+            "tskey-auth-" + "A" * 8 + "-" + "b" * 16,
+            "glc_" + "A" * 30 + "+/==",
+            "glrt-" + "A" * 20,
+            "dp.st." + "A" * 40,
+            "https://hooks.slack.com/services/T" + "A" * 8 + "/B" + "B" * 8 + "/" + "c" * 24,
+            "123456789:AA" + "A" * 33,
+        )
+        assigned_token = "gsk_" + "A" * 40
+        content = "\n".join((*vendor_tokens, f'api_key = "{assigned_token}"'))
+        payload = {"messages": [{"role": "user", "content": content}]}
+        raw_request = json.dumps(payload).encode("utf-8")
+
+        async def exercise(addon: DLP) -> None:
+            flow = FakeFlow(
+                flow_id="f-vendor-rt",
+                request=FakeRequest(content=raw_request, headers={"content-type": "application/json"}),
+            )
+            await addon.request(cast(HTTPFlow, flow))
+            assert flow.request.content is not None
+            upstream_body = flow.request.content.decode("utf-8")
+            all_tokens = (*vendor_tokens, assigned_token)
+            for token in all_tokens:
+                self.assertNotIn(token, upstream_body)
+            self.assertEqual(len(addon.mappings[flow.id]), len(all_tokens))
+            self.assertEqual(addon.stats.data["by_kind"].get("SECRET"), len(all_tokens))
+
+            flow.response = FakeMessage(
+                content=flow.request.content,
+                headers={"content-type": "application/json"},
+            )
+            await addon.response(cast(HTTPFlow, flow))
+            assert flow.response.content is not None
+            self.assertEqual(json.loads(flow.response.content.decode("utf-8")), payload)
+            raw_stats = addon.stats.path.read_text(encoding="utf-8")
+            for token in all_tokens:
+                self.assertNotIn(token, raw_stats)
+
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            asyncio.run(exercise(addon))
+
 
 class CodeFirstScannerTests(unittest.TestCase):
     def setUp(self):
@@ -2868,6 +2912,11 @@ class CodeFirstScannerTests(unittest.TestCase):
             'password=\\"' + ("a" * 100_000),
             'password="' + ("\\a" * 50_000),
             "redis://:" + ("a" * 100_000),
+            "glc_" + ("A" * 50_000) + "===",
+            "tskey-auth-" + ("A" * 50_000),
+            "https://hooks.slack.com/services/T" + ("A" * 50_000),
+            "123456789:AA" + ("A" * 50_000),
+            ("dp.st." + ("A" * 30) + " ") * 2_000,
             json.dumps([{"line": f"item_{i}", "val": i} for i in range(12_000)]),
         ]
         start = time.perf_counter()
@@ -2875,6 +2924,199 @@ class CodeFirstScannerTests(unittest.TestCase):
             self.scanner.sanitize({"tools": [{"type": "function", "description": blob}]})
         elapsed = time.perf_counter() - start
         self.assertLess(elapsed, 1.5, f"Adversarial scan exceeded latency budget: {elapsed:.3f}s")
+
+        clean_sources = "\n".join(
+            (ROOT / name).read_text(encoding="utf-8")
+            for name in ("dlp_headroom_addon.py", "stack.py", "quality_gate.py", "agent_dlp.py")
+        )
+        clean_200k = (clean_sources * ((200_000 // len(clean_sources)) + 1))[:200_000]
+        structured_start = time.perf_counter()
+        structured_spans = _scan_structured(clean_200k)
+        structured_elapsed = time.perf_counter() - structured_start
+        self.assertEqual(structured_spans, [])
+        self.assertLess(structured_elapsed, 0.15, f"200 KB structured scan regressed: {structured_elapsed:.3f}s")
+
+    def test_vendor_structured_secret_patterns_positive_and_offsets(self) -> None:
+        fixtures: tuple[tuple[str, str], ...] = (
+            ("tailscale-auth", "tskey-auth-" + "A" * 8 + "-" + "b" * 16),
+            ("tailscale-api", "tskey-api-" + "A" * 8 + "-" + "b" * 16),
+            ("tailscale-client", "tskey-client-" + "A" * 8 + "-" + "b" * 16),
+            ("tailscale-apikey", "tskey-apikey-" + "A" * 8 + "-" + "b" * 16),
+            ("grafana-sa", "glsa_" + "A" * 32 + "_" + "a" * 8),
+            ("grafana-cloud-0", "glc_" + "A" * 30 + "+/"),
+            ("grafana-cloud-1", "glc_" + "A" * 30 + "+/="),
+            ("grafana-cloud-2", "glc_" + "A" * 30 + "+/=="),
+            ("databricks", "dapi" + "a" * 32),
+            ("newrelic", "NRAK-" + "A" * 27),
+            ("posthog", "phx_" + "A" * 43),
+            ("groq", "gsk_" + "A" * 40),
+            ("perplexity", "pplx-" + "A" * 48),
+            ("xai", "xai-" + "A" * 80),
+            ("replicate", "r8_" + "A" * 37),
+            ("fireworks", "fw_" + "A" * 24),
+            ("elevenlabs", "sk_" + "a" * 48),
+            ("tavily-bare", "tvly-" + "A" * 24),
+            ("tavily-dev", "tvly-dev-" + "A" * 24),
+            ("tavily-prod", "tvly-prod-" + "A" * 24),
+            ("gitlab-pat", "glpat-" + "A" * 20),
+            ("gitlab-dt", "gldt-" + "A" * 20),
+            ("gitlab-rt", "glrt-" + "A" * 20),
+            ("gitlab-oas", "gloas-" + "A" * 20),
+            ("gitlab-cbt", "glcbt-" + "A" * 20),
+            ("gitlab-agent", "glagent-" + "A" * 20),
+            ("gitlab-ft", "glft-" + "A" * 20),
+            ("gitlab-imt", "glimt-" + "A" * 20),
+            ("gitlab-ptt", "glptt-" + "A" * 20),
+            ("gitlab-soat", "glsoat-" + "A" * 20),
+            ("dockerhub", "dckr_pat_" + "A" * 27),
+            ("rubygems", "rubygems_" + "a" * 48),
+            ("nuget", "oy2" + "a" * 43),
+            ("atlassian", "ATATT3xFfGF0" + "A" * 100),
+            ("bitbucket", "ATBB" + "A" * 28),
+            ("postman", "PMAK-" + "a" * 24 + "-" + "b" * 34),
+            ("sentry-user", "sntrys_eyJ" + "A" * 50),
+            ("sentry-org", "sntryu_" + "a" * 64),
+            ("linear", "lin_api_" + "A" * 40),
+            ("doppler-pt", "dp.pt." + "A" * 40),
+            ("doppler-st", "dp.st." + "A" * 40),
+            ("doppler-sa", "dp.sa." + "A" * 40),
+            ("doppler-scim", "dp.scim." + "A" * 40),
+            ("doppler-audit", "dp.audit." + "A" * 40),
+            ("1password", "ops_eyJ" + "A" * 100),
+            ("vault-hvs", "hvs." + "A" * 24),
+            ("vault-hvb", "hvb." + "A" * 24),
+            ("vault-hvr", "hvr." + "A" * 24),
+            ("google-oauth", "GOCSPX-" + "A" * 28),
+            ("digitalocean-pat", "dop_v1_" + "a" * 64),
+            ("digitalocean-oauth", "doo_v1_" + "a" * 64),
+            ("digitalocean-refresh", "dor_v1_" + "a" * 64),
+            ("supabase-pat", "sbp_" + "a" * 40),
+            ("supabase-secret", "sb_secret_" + "A" * 24),
+            ("planetscale-tkn", "pscale_tkn_" + "A" * 32),
+            ("planetscale-pw", "pscale_pw_" + "A" * 32),
+            ("planetscale-oauth", "pscale_oauth_" + "A" * 32),
+            ("netlify", "nfp_" + "A" * 40),
+            ("fly-org", "fo1_" + "A" * 43),
+            ("fly-machine", "fm2_" + "A" * 40),
+            ("pulumi", "pul-" + "a" * 40),
+            ("slack-xapp", "xapp-1-A0123456789-1234567890-" + "a" * 32),
+            ("slack-webhook", "https://hooks.slack.com/services/T" + "A" * 8 + "/B" + "B" * 8 + "/" + "c" * 24),
+            ("discord-main", "https://discord.com/api/webhooks/" + "1" * 18 + "/" + "A" * 64),
+            ("discord-app", "https://discordapp.com/api/webhooks/" + "1" * 18 + "/" + "A" * 64),
+            ("discord-ptb", "https://ptb.discord.com/api/webhooks/" + "1" * 18 + "/" + "A" * 64),
+            ("discord-canary", "https://canary.discord.com/api/webhooks/" + "1" * 18 + "/" + "A" * 64),
+            ("telegram-8", "12345678:AA" + "A" * 33),
+            ("telegram-9", "123456789:AA" + "A" * 33),
+            ("telegram-10", "1234567890:AA" + "A" * 33),
+            ("notion", "ntn_" + "A" * 40),
+            ("airtable", "pat" + "A" * 14 + "." + "a" * 64),
+            ("shopify-at", "shpat_" + "a" * 32),
+            ("shopify-ca", "shpca_" + "A" * 32),
+            ("shopify-pa", "shppa_" + "a" * 32),
+            ("shopify-ss", "shpss_" + "a" * 32),
+            ("square-atp", "sq0atp-" + "A" * 22),
+            ("square-csp", "sq0csp-" + "A" * 43),
+        )
+        allow_terms = Policy().allow_terms
+        for label, token in fixtures:
+            with self.subTest(vendor=label):
+                bare_spans = resolve_spans(token, scan_secrets(token), allow_terms)
+                self.assertEqual(len(bare_spans), 1)
+                self.assertEqual((bare_spans[0].kind, bare_spans[0].start, bare_spans[0].end), ("SECRET", 0, len(token)))
+
+                quoted = f'output="{token}"'
+                quoted_spans = resolve_spans(quoted, scan_secrets(quoted), allow_terms)
+                self.assertEqual(len(quoted_spans), 1)
+                self.assertEqual(
+                    (quoted_spans[0].kind, quoted_spans[0].start, quoted_spans[0].end),
+                    ("SECRET", 8, 8 + len(token)),
+                )
+
+    def test_vendor_structured_secret_patterns_negative_and_boundaries(self) -> None:
+        near_misses = (
+            "glsa_" + "A" * 31 + "_" + "a" * 8,
+            "glc_" + "A" * 31 + "==",
+            "glc_" + "A" * 32 + "===",
+            "dapi" + "a" * 31,
+            "dapi" + "a" * 33,
+            "xdapi" + "a" * 32,
+            "DAPI" + "a" * 32,
+            "NRAK-" + "A" * 26,
+            "NRAK-" + "A" * 28,
+            "nrak-" + "A" * 27,
+            "phx_" + "A" * 42,
+            "gsk_" + "A" * 39,
+            "GSK_" + "A" * 40,
+            "pplx-" + "A" * 47,
+            "pplx-" + "A" * 49,
+            "xai-" + "A" * 79,
+            "prefix-xai-" + "A" * 80,
+            "r8_" + "A" * 36,
+            "fw_" + "A" * 19,
+            "sk_" + "a" * 47,
+            "tvly-" + "A" * 23,
+            "glrt-" + "A" * 19,
+            "prefix-glrt-" + "A" * 20,
+            "GLRT-" + "A" * 20,
+            "dckr_pat_" + "A" * 26,
+            "rubygems_" + "a" * 47,
+            "oy2" + "a" * 42,
+            "ATATT3xFfGF0" + "A" * 99,
+            "ATBB" + "A" * 27,
+            "PMAK-" + "a" * 23 + "-" + "b" * 34,
+            "PMAK-" + "a" * 24,
+            "sntrys_eyJ" + "A" * 49,
+            "sntryu_" + "a" * 63,
+            "lin_api_" + "A" * 39,
+            "dp.st." + "A" * 39,
+            "foo.dp.st." + "A" * 40,
+            "ops_eyJ" + "A" * 99,
+            "hvb." + "A" * 23,
+            "foo-hvb." + "A" * 24,
+            "HVB." + "A" * 24,
+            "GOCSPX-" + "A" * 27,
+            "dop_v1_" + "a" * 63,
+            "sbp_" + "a" * 39,
+            "sb_secret_" + "A" * 19,
+            "pscale_tkn_" + "A" * 31,
+            "nfp_" + "A" * 39,
+            "fo1_" + "A" * 42,
+            "fo1_" + "A" * 44,
+            "fm2_" + "A" * 39,
+            "pul-" + "a" * 39,
+            "prefix-pul-" + "a" * 40,
+            "tskey-auth-" + "A" * 8,
+            "tskey-invalid-" + "A" * 8 + "-" + "b" * 16,
+            "prefix-tskey-auth-" + "A" * 8 + "-" + "b" * 16,
+            "xapp-1-A0123456789-1234567890",
+            "https://hooks.slack.com/services/T" + "A" * 8 + "/B" + "B" * 8 + "/" + "c" * 23,
+            "https://hooks.slack.com/services/T" + "A" * 8 + "/B" + "B" * 8 + "/" + "c" * 25,
+            "foo.https://hooks.slack.com/services/T" + "A" * 8 + "/B" + "B" * 8 + "/" + "c" * 24,
+            "https://discord.com/api/webhooks/" + "1" * 18 + "/" + "A" * 59,
+            "https://discord.com/api/webhooks/" + "1" * 18 + "/" + "A" * 69,
+            "1234567:AA" + "A" * 33,
+            "12345678901:AA" + "A" * 33,
+            "123456789:AA" + "A" * 32,
+            "123456789:AA" + "A" * 34,
+            "123456789:aa" + "A" * 33,
+            "ntn_" + "A" * 39,
+            "pat" + "A" * 13 + "." + "a" * 64,
+            "pat" + "A" * 14 + "." + "a" * 63,
+            "shpat_" + "a" * 31,
+            "sq0atp-" + "A" * 21,
+            "sq0atp-" + "A" * 23,
+            "sq0csp-" + "A" * 42,
+            "re_" + "A" * 30,
+            "key-" + "a" * 32,
+            "phc_" + "A" * 43,
+            "secret_" + "A" * 43,
+        )
+        for sample in near_misses:
+            with self.subTest(sample=sample[:48]):
+                self.assertEqual(scan_secrets(sample), [], f"Unexpected match for: {sample}")
+                masked, mapping = self.scanner.sanitize({"text": sample})
+                self.assertEqual(mapping, {}, f"Unexpected redaction for: {sample}")
+                self.assertEqual(masked["text"], sample)
 
     def test_quoted_and_punctuated_secret_assignments_round_trip(self) -> None:
         pw_space = "correct horse " + "battery staple"
