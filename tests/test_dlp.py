@@ -1239,18 +1239,24 @@ class LifecycleTests(unittest.TestCase):
         self.assertIsNone(report["active_route_policy"])
 
     def test_ready_status_reports_active_route_policy_and_scope(self) -> None:
-        self.config.ca_bundle.touch()
         with (
             patch.object(stack, "_owned_process", return_value=Mock()),
             patch.object(stack, "_has_listener", return_value=True),
             patch.object(stack, "ready", return_value=True),
         ):
             for policy in RoutePolicy:
-                configured = replace(self.config, route_policy=policy)
+                overrides = {
+                    "mode": Mode.DLP_ONLY,
+                    "state_dir": str(self.path.parent),
+                    "ca_dir": str(self.path.parent / "ca"),
+                    "route_policy": policy,
+                }
+                configured = load_runtime_config(overrides=overrides)
+                configured.ca_bundle.touch()
                 write_state(self.path, replace(self._state(Phase.READY), config=configured.fingerprint()))
-                args = ["--mode", "dlp-only", "--state-dir", str(configured.state_dir), "--route-policy", policy, "status"]
+                args = [f"--{key.replace('_', '-')}={value}" for key, value in overrides.items()]
                 with self.subTest(policy=policy), redirect_stdout(output := StringIO()):
-                    self.assertEqual(agent_dlp.main(args), 0)
+                    self.assertEqual(agent_dlp.main([*args, "status"]), 0)
                     self.assertEqual(stack.status(configured)["active_route_policy"], policy)
                 action = "blocked" if policy == RoutePolicy.STRICT else "passed through without scanning"
                 self.assertIn(f"requests on intercepted API hosts are {action}", output.getvalue())
