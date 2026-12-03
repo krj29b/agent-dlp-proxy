@@ -18,7 +18,7 @@ DEFAULT_CONFIG_FILE = ROOT / "agent-dlp.toml"
 LOOPBACK = "127.0.0.1"
 SNAPSHOT_ENV = "_AGENT_DLP_RUNTIME_SNAPSHOT"
 SECTIONS = {
-    "proxy": {"port": "proxy_port", "vault_scope": "vault_scope"},
+    "proxy": {"port": "proxy_port", "vault_scope": "vault_scope", "route_policy": "route_policy"},
     "headroom": {"anthropic_port": "anthropic_port", "openai_port": "openai_port", "google_port": "google_port"},
     "lifecycle": {"startup_timeout_seconds": "startup_timeout_seconds", "shutdown_timeout_seconds": "shutdown_timeout_seconds"},
     "paths": {
@@ -34,6 +34,11 @@ class ConfigError(RuntimeError):
 class VaultScope(StrEnum):
     SESSION = "session"
     SHARED = "shared"
+
+
+class RoutePolicy(StrEnum):
+    COMPATIBLE = "compatible"
+    STRICT = "strict"
 
 
 class Mode(StrEnum):
@@ -71,6 +76,7 @@ def _default_ca_dir() -> Path:
 class RuntimeConfig:
     mode: Mode = Mode.COMBINED
     vault_scope: VaultScope = VaultScope.SESSION
+    route_policy: RoutePolicy = RoutePolicy.COMPATIBLE
     proxy_port: int = 8080
     anthropic_port: int = 8781
     openai_port: int = 8782
@@ -170,6 +176,10 @@ def _resolve(values: Mapping[str, object], *, preloaded_routes: RouteRegistry | 
         vault_scope = VaultScope(values["vault_scope"])
     except ValueError:
         raise ConfigError("vault_scope must be 'session' or 'shared'.") from None
+    try:
+        route_policy = RoutePolicy(values["route_policy"])
+    except ValueError:
+        raise ConfigError("route_policy must be 'compatible' or 'strict'.") from None
     routes_files = _route_files(values["routes_files"], "paths.routes_files")
     try:
         routes = preloaded_routes if preloaded_routes is not None else load_route_registry(routes_files)
@@ -179,6 +189,7 @@ def _resolve(values: Mapping[str, object], *, preloaded_routes: RouteRegistry | 
     config = RuntimeConfig(
         mode=mode,
         vault_scope=vault_scope,
+        route_policy=route_policy,
         proxy_port=_port(values["proxy_port"], "proxy.port"),
         anthropic_port=_port(values["anthropic_port"], "headroom.anthropic_port"),
         openai_port=_port(values["openai_port"], "headroom.openai_port"),

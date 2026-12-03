@@ -33,6 +33,8 @@ Headroom disables telemetry and the Kompress model while keeping its other optim
 
 Combined and DLP-only modes reduce accidental disclosure on mapped HTTPS JSON API requests (`api.anthropic.com`, `api.openai.com`, and `generativelanguage.googleapis.com`). DLP scans eligible JSON string values before forwarding using deterministic placeholders keyed to an isolated per-launcher-session `SessionVault` in RAM (with an independent 256-bit HMAC key per session), and restores matching placeholders in supported response fields across single and multi-turn stateful conversations within that session. Unauthenticated or missing proxy sessions fall back to ephemeral single-flow restoration rather than a shared vault; set `proxy.vault_scope = "shared"` (`DLP_VAULT_SCOPE=shared` / `--vault-scope shared`) only if you explicitly want legacy single-scope vault sharing across clients. Authorization headers, session cookies, URL parameters, skipped JSON fields, and traffic to separate OAuth sign-in domains are outside DLP coverage. Consumer subscription OAuth routes (`chatgpt.com/backend-api/`) and Antigravity / Cloud Code Assist (`agy` / `v1internal`) are excluded from the built-in release; operators can attach custom gateways or external route packs explicitly via `paths.routes_files` (`DLP_ROUTES_FILES` / `--routes-files`). Detection depends on the enabled rules and can miss sensitive data or redact benign text.
 
+Set `proxy.route_policy = "strict"` to return a local HTTP 403 for unregistered paths on intercepted API hosts. The default `compatible` policy passes these requests through without scanning. See [Route coverage policy](#route-coverage-policy).
+
 Full-stack fixtures use local mock providers for representative JSON routes and OpenAI Responses streaming. Other provider streaming formats have parser tests. See the [threat model](docs/threat-model.md#verified-coverage) for the verification matrix and the [security policy](SECURITY.md) for vulnerability reporting.
 
 ## Running the stack
@@ -197,7 +199,7 @@ With zero detections, the decision is `allow`. A scan-time error sets `status` t
 Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.
 
 1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start` or `agent-dlp --routes-files PATH start`.
-2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
+2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ROUTE_POLICY`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
 3. The selected TOML file. `--config-file` takes precedence over `DLP_CONFIG_FILE`.
 4. Built-in defaults shown below. You can specify only the settings you want to change.
 
@@ -208,6 +210,7 @@ mode = "combined"
 [proxy]
 port = 8080
 vault_scope = "session"
+route_policy = "compatible"
 
 [headroom]
 anthropic_port = 8781
@@ -226,6 +229,12 @@ ca_dir = "~/.mitmproxy"
 Ports in use for the selected mode must be distinct, and listeners bind to `127.0.0.1`. Timeout values are in seconds and must be positive and finite. Relative paths resolve from the checkout root. Keep custom state directories outside tracked files. The state directory holds service logs and DLP statistics and, when customized, the generated client CA bundle. The process registry and lock stay under the checkout's `logs/` directory so changing the state directory still leaves the running stack discoverable.
 
 Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effective settings. This output contains operational settings only. Use the same settings when starting the stack and launching an agent. For settings you share with the `safe-*` wrappers, use a TOML file or environment variables. Use `agent-dlp restart` to apply new settings to a running stack after finishing active agent sessions.
+
+### Route coverage policy
+
+Set `DLP_ROUTE_POLICY=strict` or use `agent-dlp --route-policy strict start` with a stopped stack. In combined and DLP-only modes, all hosts declared in the built-in routes and configured route packs are API hosts. Strict policy rejects unregistered paths on those hosts before forwarding. Registered routes still require supported HTTPS POST JSON requests. Separate sign-in hosts remain outside the inspection scope unless a route pack registers them. Compression-only mode leaves the route coverage policy inactive.
+
+`agent-dlp status` reports the active policy when the stack is ready. `agent-dlp stats` reports allowed and blocked unmapped requests observed on API hosts, using counts only. Requests that bypass the proxy or pass through an unintercepted tunnel are outside those counters and the policy's enforcement scope. Network-wide enforcement requires separate egress controls.
 
 ### Route precedence
 

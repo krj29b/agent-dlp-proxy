@@ -20,7 +20,7 @@ import time
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.request import ProxyHandler, build_opener
 
-from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, Mode, RuntimeConfig, load_runtime_config
+from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from agent_dlp.proxy.session import clear_sessions
@@ -57,6 +57,8 @@ class StatusReport(TypedDict):
     state: Phase
     mode: Mode | None
     configured_mode: Mode
+    configured_route_policy: RoutePolicy
+    active_route_policy: RoutePolicy | None
     protection: str
     reason: str | None
     remediation: str
@@ -529,10 +531,13 @@ def status(config: RuntimeConfig = DEFAULT_CONFIG) -> StatusReport:
         phase, reason, components = Phase.FAILED, "STATE_INVALID", _components(config, state, owners, probe=False)
     mode = state.mode if reason in ("CONFIG_MISMATCH", "POLICY_INVALID") else state.mode or config.mode
     protection = "disabled" if mode is not None and not mode.dlp_enabled else "unverified"
+    active_route_policy = None
     if phase == Phase.READY and mode is not None and mode.dlp_enabled:
         protection = "enabled_on_mapped_routes"
+        active_route_policy = config.route_policy
     return {
         "schema_version": 1, "state": phase, "mode": mode, "configured_mode": config.mode,
+        "configured_route_policy": config.route_policy, "active_route_policy": active_route_policy,
         "protection": protection, "reason": reason, "remediation": STATUS_REMEDIES.get(reason, "") if reason else "",
         "components": components,
     }
@@ -759,6 +764,7 @@ def _valid_event(event: object) -> bool:
 
 DLP_RECORDS: dict[str, dict[str, Any]] = {
     "blocked_by_status": dict.fromkeys(("413", "422", "503"), int),
+    "unmapped_routes": {"allowed": int, "blocked": int},
     "vault": {
         **dict.fromkeys(("entries", "capacity", "minted_total", "reused_total", "evictions_total"), int),
         "occupancy_pct": float,
@@ -913,6 +919,10 @@ def _render_dlp(data: dict[str, Any]) -> list[str]:
     if reasons := _format_counts(data["rejected_by_reason"]):
         lines.append(f"415 reasons: {reasons}")
     lines.extend(_dlp_details(data))
+    if unmapped := data["unmapped_routes"]:
+        lines.append(
+            f"Unmapped requests on intercepted API hosts: {unmapped['allowed']} passed, {unmapped['blocked']} blocked",
+        )
     if endpoints := data["by_endpoint"]:
         rows = [(label, str(row["requests"]), str(row["masked"]), str(row["redactions"]))
                 for label, row in sorted(endpoints.items())]
