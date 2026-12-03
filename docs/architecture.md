@@ -222,14 +222,5 @@ stateDiagram-v2
 
 ## 6. Module Map
 
-| Path | Responsibility |
-| --- | --- |
-| [agent_dlp.py](../agent_dlp.py) | Unified CLI (`start`, `ensure`, `stop`, `restart`, `status`, `stats`, `doctor`, `run`). |
-| [runtime_config.py](../runtime_config.py) | Operational config resolution, mode definitions, and child snapshot serialization. |
-| [route_registry.py](../route_registry.py) | Built-in provider routes, external TOML route pack loader, and SSRF/regex validation. |
-| [stack.py](../stack.py) | Process launch, readiness polling, CA bundle assembly, ownership checks, and shutdown. |
-| [stack_state.py](../stack_state.py) | Atomic persistent lifecycle state (`Phase`, PID identity validation, failure codes). |
-| [service_runner.py](../service_runner.py) | In-process service wrapper providing bounded 2 x 1 MiB rolling logs. |
-| [diagnostics.py](../diagnostics.py) | Environment, config, port, and isolated synthetic protocol probe checks. |
-| [dlp_headroom_addon.py](../dlp_headroom_addon.py) | mitmproxy addon: request classification, fail-closed scanning, forwarding, restoration, stats. |
-| [dlp/](../dlp/) | Core DLP engine (`engine.py`, `secrets.py`, `pii.py`, `policy.py`, `sse.py`, `types.py`). |
+See the [repository architecture map](architecture-map.md) for module ownership
+and documentation routing.
