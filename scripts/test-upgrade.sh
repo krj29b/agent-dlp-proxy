@@ -9,7 +9,7 @@ case "$mode" in
 esac
 candidate=$(git rev-parse --verify HEAD)
 previous=$(git describe --tags --abbrev=0 --first-parent --match 'v[0-9]*' "$candidate^")
-if [[ -n $(git status --porcelain) || -e .venv || -e .headroom-venv || -e logs ||
+if [[ -n $(git status --porcelain) || -e .venvs || -e .venv || -e .headroom-venv || -e logs ||
       -e agent-dlp.toml || -e dlp-policy.toml || -e .build/p3-upgrade ]]; then
     printf 'Run the upgrade test from a disposable clean checkout.\n' >&2
     exit 2
@@ -45,12 +45,19 @@ backend = "openai"
 EOF
 
 export UV_NO_CONFIG=1
-python=.venv/bin/python
-if command -v cygpath >/dev/null 2>&1; then python=.venv/Scripts/python.exe; fi
+python=''
 installer=(bash install.sh --recreate --no-wrappers --skip-tests)
 trap 'if [[ -f logs/processes.json && -x "$python" ]]; then "$python" agent_dlp.py stop; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+checkout_release() {
+    local runtime=.venv
+    git switch --detach "$1"
+    if grep -Fq '.venvs/runtime' install.sh; then runtime=.venvs/runtime; fi
+    python="$runtime/bin/python"
+    if command -v cygpath >/dev/null 2>&1; then python="$runtime/Scripts/python.exe"; fi
+}
 
 check_ready() {
     local expected_version=$1 actual
@@ -99,7 +106,7 @@ fail_dependency_install() {
     check_preserved
 }
 
-git switch --detach v0.1.0
+checkout_release v0.1.0
 "${installer[@]}"
 check_ready 0.1.0
 test -s "$ca/mitmproxy-ca.pem"
@@ -108,37 +115,37 @@ cp -R "$ca" "$fixture/expected/"
 
 "$python" agent_dlp.py stop
 check_stopped
-git switch --detach v0.2.0
+checkout_release v0.2.0
 "${installer[@]}"
 check_ready 0.2.0
 check_preserved
 
 "$python" agent_dlp.py stop
 check_stopped
-git switch --detach v0.1.0
+checkout_release v0.1.0
 "${installer[@]}"
 check_ready 0.1.0
 check_preserved
 
 "$python" agent_dlp.py stop
 check_stopped
-git switch --detach "$previous"
+checkout_release "$previous"
 "${installer[@]}"
 check_ready "${previous#v}"
 check_preserved
 
 "$python" agent_dlp.py stop
 check_stopped
-git switch --detach "$candidate"
+checkout_release "$candidate"
 fail_dependency_install
-git switch --detach "$previous"
+checkout_release "$previous"
 "${installer[@]}"
 check_ready "${previous#v}"
 check_preserved
 
 "$python" agent_dlp.py stop
 check_stopped
-git switch --detach "$candidate"
+checkout_release "$candidate"
 version=$(uv run --no-project --python 3.12 -- python -Ic \
     'from pathlib import Path; import tomllib; print(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
 "${installer[@]}"
@@ -149,7 +156,7 @@ cp logs/processes.json "$fixture/processes-before-failure.json"
 # Force a dependency install failure after --recreate has stopped the live stack.
 fail_dependency_install
 
-git switch --detach "$previous"
+checkout_release "$previous"
 "${installer[@]}"
 check_ready "${previous#v}"
 check_preserved

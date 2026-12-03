@@ -366,7 +366,7 @@ def local_services(config: RuntimeConfig, provider_port: int, upstream_ca: Path 
             if upstream_ca is not None:
                 command.extend(["--set", f"ssl_verify_upstream_trusted_ca={upstream_ca}"])
         else:
-            command = [stack.executable(".headroom-venv", "python"), "-c", HEADROOM_ENTRY, *command[1:]]
+            command = [stack.executable(".venvs/headroom", "python"), "-c", HEADROOM_ENTRY, *command[1:]]
             command = [f"http://127.0.0.1:{provider_port}" if arg.startswith("https://") else arg for arg in command]
         services.append((name, port, command))
     return services

@@ -241,7 +241,7 @@ def launch_services(
 def _bounded_command(name: str, command: list[str], log: Path) -> list[str]:
     if not Path(command[0]).is_file():
         raise FileNotFoundError
-    env, entry_point = (".venv", "mitmdump") if name == "mitmdump" else (".headroom-venv", "headroom")
+    env, entry_point = (".venvs/runtime", "mitmdump") if name == "mitmdump" else (".venvs/headroom", "headroom")
     return [executable(env, "python"), str(ROOT / "service_runner.py"), str(log), entry_point, *command[1:]]
 
 
@@ -334,7 +334,7 @@ def service_environment(
 
 
 def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]]:
-    headroom = executable(".headroom-venv", "headroom")
+    headroom = executable(".venvs/headroom", "headroom")
     common = [headroom, "proxy", "--host", LOOPBACK, "--no-telemetry",
               "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
     return [
@@ -349,7 +349,7 @@ def service_commands(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegist
     services = _headroom_commands(config) if config.mode.uses_headroom else []
     hosts = registry.allow_hosts_regex()
     services.append(("mitmdump", config.proxy_port, [
-        executable(".venv", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
+        executable(".venvs/runtime", "mitmdump"), "-s", str(ROOT / "dlp_headroom_addon.py"),
         "--listen-host", LOOPBACK, "--set", f"confdir={config.ca_dir}", "--allow-hosts", hosts,
         "--set", "connection_strategy=lazy", "--set", "ssl_insecure=false", "--set", "flow_detail=0",
         "--set", "termlog_verbosity=warn", "-p", str(config.proxy_port),

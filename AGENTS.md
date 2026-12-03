@@ -9,14 +9,14 @@
 - `stack.py` — cross-platform lifecycle manager (`start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google).
 - `agent_dlp.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI, Bash entry point, and PATH wrapper installer.
 - `test_dlp.py` — test suite (transport, mock mitmproxy hooks, canary round-trips, clean-code false positives, policy, ReDoS latency, benchmark harness).
-- `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venv/bin/python -m benchmarks.runner`).
+- `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venvs/runtime/bin/python -m benchmarks.runner`).
 - `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/` and `.specs/proposals/{pending,accepted}/`.
 - `quality_gate.py` — pre-commit quality gate runner.
 
 Environments:
-- `.venv` (Python 3.12+): runtime environment (`mitmproxy`, `psutil`, `certifi`, optional `--extra prose`).
-- `.quality-venv` (Python 3.12+): isolated quality tools (`--group dev`).
-- `.headroom-venv` (Python 3.11): isolated Headroom proxy service (`--group headroom`).
+- `.venvs/runtime` (Python 3.12+): runtime environment (`mitmproxy`, `psutil`, `certifi`, optional `--extra prose`).
+- `.venvs/quality` (Python 3.12+): isolated quality tools (`--group dev`).
+- `.venvs/headroom` (Python 3.11): isolated Headroom proxy service (`--group headroom`).
 
 ## Code conventions
 
@@ -35,8 +35,8 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - Check `DEAD_ENDS.md` (if present locally) before attempting non-obvious workarounds, and log any abandoned approach there so subsequent agents do not repeat it.
 - Check `.specs/` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`, `status.md`), and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
 - **Protect local untracked workspaces**: Never run destructive untracked cleanups (`git clean -f`, `git clean -fd`, `git clean -fdx`) and never delete `.specs/` or `.build/` (they are gitignored local state with no Git history).
-- Run tests via `.venv`:
-  - `.venv/bin/python test_dlp.py` (Windows: `.venv/Scripts/python.exe test_dlp.py`)
+- Run tests via `.venvs/runtime`:
+  - `.venvs/runtime/bin/python test_dlp.py` (Windows: `.venvs/runtime/Scripts/python.exe test_dlp.py`)
   - Add `--transport-only` for fast transport/hook checks.
   - Use repeatable `--case Class` or `--case Class.test_method` for isolated test runs.
 - Start repository discovery with [the architecture map](docs/architecture-map.md) and the `architecture-navigation` skill.
@@ -64,17 +64,17 @@ Before every commit, run `quality_gate.py` across the entire project. It must ex
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
 - **Repo hygiene**: required sensitive patterns in `.gitignore` and zero tracked secret/CA/log artifacts
 
-Run `.quality-venv/bin/python quality_gate.py --audit` periodically to audit `.venv` and `.headroom-venv` with `pip-audit`, scan Git history and staged changes with Gitleaks when installed, and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the two runtime profiles separately and runs Gitleaks in the Linux x64 PR quality job.
+Run `.venvs/quality/bin/python quality_gate.py --audit` periodically to audit `.venvs/runtime` and `.venvs/headroom` with `pip-audit`, scan Git history and staged changes with Gitleaks when installed, and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the two runtime profiles separately and runs Gitleaks in the Linux x64 PR quality job.
 
-Install the tools in a separate `.quality-venv` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].dev`).
+Install the tools in a separate `.venvs/quality` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].dev`).
 
 ```bash
-uv venv --python 3.12 .quality-venv
-uv pip sync --require-hashes --only-binary :all: --strict --python .quality-venv/bin/python constraints/quality.txt
-.quality-venv/bin/python quality_gate.py
+uv venv --python 3.12 .venvs/quality
+uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/quality/bin/python constraints/quality.txt
+.venvs/quality/bin/python quality_gate.py
 ```
 
-On Windows, use `.quality-venv/Scripts/python.exe` in the installation and run commands.
+On Windows, use `.venvs/quality/Scripts/python.exe` in the installation and run commands.
 
 ## Exception register
 

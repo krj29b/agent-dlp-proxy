@@ -10,13 +10,17 @@ Thank you for helping improve `agent-dlp-proxy`. This guide covers everything ne
 
 ## Set up a checkout
 
+Ruff and uv use `.cache/ruff/` and `.cache/uv/` for this checkout. Run uv
+from the repository root or pass `uv --directory <repo-root>` before its subcommand
+so the cache path resolves from the root.
+
 You need Git, Bash (Git Bash on Windows), and [`uv`](https://docs.astral.sh/uv/) on `PATH`. The project uses three isolated environments:
 
 | Environment | Python | Purpose |
 | --- | --- | --- |
-| `.venv` | 3.12 | DLP runtime and test suites |
-| `.headroom-venv` | 3.11 | Headroom service, needed for integration tests in `combined` and `compression-only` modes |
-| `.quality-venv` | 3.12 | Quality gate tools |
+| `.venvs/runtime` | 3.12 | DLP runtime and test suites |
+| `.venvs/headroom` | 3.11 | Headroom service, needed for integration tests in `combined` and `compression-only` modes |
+| `.venvs/quality` | 3.12 | Quality gate tools |
 
 The quickest setup creates the runtime environments and the quality tools together:
 
@@ -27,8 +31,8 @@ The quickest setup creates the runtime environments and the quality tools togeth
 To create the quality environment on its own:
 
 ```bash
-uv venv --python 3.12 .quality-venv
-uv pip sync --require-hashes --only-binary :all: --strict --python .quality-venv/bin/python constraints/quality.txt
+uv venv --python 3.12 .venvs/quality
+uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/quality/bin/python constraints/quality.txt
 ```
 
 On Windows, replace `bin/python` with `Scripts/python.exe` in every command in this guide. The manual runtime setup is described in the [README](README.md#installation-from-scratch).
@@ -56,10 +60,10 @@ On Windows, set `git config core.autocrlf false` in this checkout. Otherwise Git
 ## Test and check
 
 ```bash
-.venv/bin/python test_dlp.py                    # unit, transport, canary, and policy tests
-.venv/bin/python test_dlp.py --transport-only   # fast transport and hook checks
-.venv/bin/python test_integration.py            # loopback TLS and Headroom (needs both runtimes)
-.quality-venv/bin/python quality_gate.py        # required before every commit; must exit 0
+.venvs/runtime/bin/python test_dlp.py                    # unit, transport, canary, and policy tests
+.venvs/runtime/bin/python test_dlp.py --transport-only   # fast transport and hook checks
+.venvs/runtime/bin/python test_integration.py            # loopback TLS and Headroom (needs both runtimes)
+.venvs/quality/bin/python quality_gate.py        # required before every commit; must exit 0
 ```
 
 The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `quality_gate.py --audit` to also audit the installed runtimes with `pip-audit` and scan Git history reachable from `HEAD` and staged changes when Gitleaks is on PATH. CI scans the pull request commit range with a checksum-pinned Gitleaks binary and redacted output. Keep any [scanner allowlist](.gitleaks.toml) entry limited to an exact synthetic value, fixture path, and rule. Revoke a detected real credential through its issuing provider and report it privately. [Security policy](SECURITY.md)

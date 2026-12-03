@@ -124,7 +124,7 @@ def run_plan(root: Path, plan: TestPlan, *, execute: bool) -> int:
         return 0
     if not execute:
         return 0
-    venv_python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    venv_python = root / ".venvs/runtime" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     command = [str(venv_python), str(root / "test_dlp.py"), "--quiet"]
     if any(case.split(".", 1)[0] == "ProseNerTests" for case in plan.cases):
         command.append("--with-prose-ner")
@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Print the plan (default)")
-    mode.add_argument("--run", action="store_true", help="Execute the plan in .venv")
+    mode.add_argument("--run", action="store_true", help="Execute the plan in .venvs/runtime")
     parser.add_argument("--base", help="Include committed changes since the merge base with this ref")
     args = parser.parse_args(argv)
     return run_plan(ROOT, build_plan(ROOT, MAPPING, args.base), execute=args.run)

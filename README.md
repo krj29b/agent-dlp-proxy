@@ -86,7 +86,7 @@ safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --w
 safe-ai-stop
 ```
 
-After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed `safe-codex` and `safe-claude` launchers. For a direct PowerShell launch from the checkout, run `& .\.venv\Scripts\python.exe .\agent_dlp.py run codex` or substitute `claude`.
+After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed `safe-codex` and `safe-claude` launchers. For a direct PowerShell launch from the checkout, run `& .\.venvs\runtime\Scripts\python.exe .\agent_dlp.py run codex` or substitute `claude`.
 
 You can also use the unified CLI directly from the checkout:
 
@@ -104,9 +104,9 @@ From PowerShell without Cygwin:
 
 ```powershell
 Set-Location "$HOME\agent-dlp-proxy"
-.\.venv\Scripts\python.exe .\agent_dlp.py run codex -- --help
-.\.venv\Scripts\python.exe .\agent_dlp.py stats
-.\.venv\Scripts\python.exe .\agent_dlp.py stop
+.\.venvs\runtime\Scripts\python.exe .\agent_dlp.py run codex -- --help
+.\.venvs\runtime\Scripts\python.exe .\agent_dlp.py stats
+.\.venvs\runtime\Scripts\python.exe .\agent_dlp.py stop
 ```
 
 ### Lifecycle and status
@@ -247,21 +247,23 @@ agent-dlp status
 
 This sets PATH for the current shell. Add the dedicated wrapper directory to PATH in later sessions to keep using the commands. Running `./install.sh` with no flags uses the default wrapper directory and updates shell startup files and Windows User PATH as applicable. Reserve the wrapper directory for this checkout because installation rewrites the wrapper filenames.
 
-Use `--no-start` to install before starting services, or `--no-wrappers` to manage the checkout using its runtime Python. `--with-quality` installs the development tools in `.quality-venv`.
+Use `--no-start` to install before starting services, or `--no-wrappers` to manage the checkout using its runtime Python. `--with-quality` installs the development tools in `.venvs/quality`.
+
+To migrate an existing checkout, rerun `./install.sh --recreate` with your usual wrapper options. Add `--with-quality` if you use the quality tools. The installer stops the managed stack, provisions fresh environments under `.venvs/` and refreshes the wrappers. Once the new installation works, the legacy `.venv`, `.headroom-venv` and `.quality-venv` directories can be retired.
 
 For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also use the Python 3.11 Headroom environment.
 
 To install the default combined mode manually:
 
 ```bash
-uv venv --seed --python 3.12 --python-preference only-managed .venv
-uv venv --no-project --python 3.11 --python-preference only-managed .headroom-venv
+uv venv --seed --python 3.12 --python-preference only-managed .venvs/runtime
+uv venv --no-project --python 3.11 --python-preference only-managed .venvs/headroom
 
-dlp_python=.venv/bin/python
-headroom_python=.headroom-venv/bin/python
-if [[ -x .venv/Scripts/python.exe ]]; then
-    dlp_python=.venv/Scripts/python.exe
-    headroom_python=.headroom-venv/Scripts/python.exe
+dlp_python=.venvs/runtime/bin/python
+headroom_python=.venvs/headroom/bin/python
+if [[ -x .venvs/runtime/Scripts/python.exe ]]; then
+    dlp_python=.venvs/runtime/Scripts/python.exe
+    headroom_python=.venvs/headroom/Scripts/python.exe
 fi
 
 # Default code-first stack (fast, zero ML dependencies; versions pinned in pyproject.toml):
@@ -279,7 +281,7 @@ Run `agent-dlp doctor` to check prerequisites and policy. Run `agent-dlp status 
 
 To rebuild an environment on the same revision, finish active sessions and run `./install.sh --recreate --no-start --no-wrappers`. If the checkout has a process registry, the installer stops the tracked services first and aborts if it cannot verify shutdown. Run `agent-dlp doctor`, then `agent-dlp start` and `agent-dlp status`. When changing revisions, follow the [upgrade and rollback procedure](docs/qualification/upgrade-rollback.md).
 
-Removal is manual. Stop the stack with `agent-dlp stop` and check for `STOPPED`. Remove only the wrappers installed for this checkout, including the corresponding `.cmd` files on Windows. Remove PATH entries you added exclusively for those wrappers. With the stack stopped, you can remove the checkout's `.venv`, `.headroom-venv` and `.quality-venv` directories. Keep your configuration, policy, route files and any logs you want to retain. The default CA directory may be shared with other mitmproxy installations. Handle any trust-store entries you added for this project separately.
+Removal is manual. Stop the stack with `agent-dlp stop` and check for `STOPPED`. Remove only the wrappers installed for this checkout, including the corresponding `.cmd` files on Windows. Remove PATH entries you added exclusively for those wrappers. With the stack stopped, you can remove the checkout's `.venvs/runtime`, `.venvs/headroom` and `.venvs/quality` directories. Keep your configuration, policy, route files and any logs you want to retain. The default CA directory may be shared with other mitmproxy installations. Handle any trust-store entries you added for this project separately.
 
 ## CA certificate
 
@@ -331,15 +333,15 @@ Output includes the selected mode and DLP protection separately. Compression-onl
 - `python test_dlp.py` runs transport, mock mitmproxy hook, canary/round-trip, clean-code false-positive corpus, custom policy, and ReDoS latency tests without loading ML models.
 - `python test_dlp.py --transport-only` runs only transport and hook tests.
 - `HF_HOME="$PWD/model-cache" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python test_dlp.py --with-prose-ner` additionally verifies the optional prose-only NER layer against cached models.
-- Run `.venv/bin/python test_integration.py` (or `.venv/Scripts/python.exe test_integration.py` on Windows) with both runtime environments installed to test the local TLS proxy and Headroom using synthetic requests. The integration suite uses temporary state, loopback ports, and a mock provider.
-- Run `.quality-venv/bin/python quality_gate.py` (or `.quality-venv/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyproject.toml`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/dependency-audit.md) for CI profiles and open findings.
+- Run `.venvs/runtime/bin/python test_integration.py` (or `.venvs/runtime/Scripts/python.exe test_integration.py` on Windows) with both runtime environments installed to test the local TLS proxy and Headroom using synthetic requests. The integration suite uses temporary state, loopback ports, and a mock provider.
+- Run `.venvs/quality/bin/python quality_gate.py` (or `.venvs/quality/Scripts/python.exe quality_gate.py` on Windows) before committing to verify `unref`, Ruff (`E4,E7,E9,F,B,S,UP`), Radon (`CC <= 10`), Pyright (`pyproject.toml`), ShellCheck (`*.sh`), branch coverage (`>= 85%`), `AGENTS.md` exception-register sync, and sensitive-artifact hygiene. Pass `--audit` to additionally audit both installed runtimes and run optional `PSScriptAnalyzer`. See the [dependency audit](docs/dependency-audit.md) for CI profiles and open findings.
 - Use `agent-dlp stats` or `./stats.sh` to see Headroom compression totals and the current DLP session's request, rejection, restoration, and scan metrics. `--watch [SECONDS]` refreshes the report. `--recent COUNT` defaults to eight events and accepts zero to hide them.
 - Use `agent-dlp stats --json` or `python stack.py stats --json` for a single JSON document with envelope `schema_version: 1`. The DLP section reports the saved file's `stats_schema_version` (2 for new snapshots and 1 for legacy files). Disabled sections are null. A missing DLP file produces `"dlp": {"available": false}` in a DLP-enabled mode. A corrupt or unreadable file exits with status 1. Combining `--json` and `--watch` exits with status 2.
 - DLP uptime and in-flight counts reflect the latest saved snapshot. The proxy resets the snapshot at startup and updates it after request processing and response or transport completion. Headroom statistics use live service probes with local logs as a fallback.
 
 ### Offline token and prompt-cache benchmark
 
-Run `.venv/bin/python -m benchmarks.token_cache` with both runtime environments installed. On Windows use `.venv/Scripts/python.exe`. Add `--output path/to/report.json` to save the report. The benchmark launches isolated loopback stacks for DLP-only, compression-only, and combined modes and compares them with a direct loopback control. Each route gets the same four requests covering stable, growing, and edited context. The Headroom configuration matches the default stack profile, with Kompress and the Headroom response cache disabled.
+Run `.venvs/runtime/bin/python -m benchmarks.token_cache` with both runtime environments installed. On Windows use `.venvs/runtime/Scripts/python.exe`. Add `--output path/to/report.json` to save the report. The benchmark launches isolated loopback stacks for DLP-only, compression-only, and combined modes and compares them with a direct loopback control. Each route gets the same four requests covering stable, growing, and edited context. The Headroom configuration matches the default stack profile, with Kompress and the Headroom response cache disabled.
 
 - `original` measures the submitted prompt. `post_dlp` measures it after redaction and `post_compression` measures it as received by the provider stub after Headroom. `upstream` is available in all modes. A skipped stage is `null`.
 - `tokens` counts lexical units in compact JSON for prompt-bearing fields. The estimator counts words and punctuation, attaches whitespace to the next unit, and excludes model and generation controls. `prefix` counts consecutive identical units shared with the previous request on the same route and stage. The first turn has no previous request. Provider tokenizers, cache thresholds, and retention can differ from this approximation.
@@ -348,7 +350,7 @@ Run `.venv/bin/python -m benchmarks.token_cache` with both runtime environments 
 
 ### Offline coding-task fidelity benchmark
 
-Run `.venv/bin/python -m benchmarks.coding_fidelity` with both runtime environments installed. On Windows use `.venv/Scripts/python.exe`. Add `--output path/to/report.json` to save the report. The benchmark runs six versioned OpenAI Responses fixtures through the direct loopback control and all three proxy modes. It exits with status 1 if any fixture fails.
+Run `.venvs/runtime/bin/python -m benchmarks.coding_fidelity` with both runtime environments installed. On Windows use `.venvs/runtime/Scripts/python.exe`. Add `--output path/to/report.json` to save the report. The benchmark runs six versioned OpenAI Responses fixtures through the direct loopback control and all three proxy modes. It exits with status 1 if any fixture fails.
 
 - Repair, refactor, and structured-edit tasks require exact edits to fixture files in a temporary workspace. Checks cover patch applicability, Python syntax and behavior, and preservation of untouched JSON fields.
 - Code-explanation and log-diagnosis tasks require exact structured facts. The streamed tool-call fixture requires the expected tool name and exact restoration of a synthetic value split across argument deltas. Protected modes also check that the value was absent upstream.

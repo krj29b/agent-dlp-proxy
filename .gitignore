@@ -1,7 +1,9 @@
+/.venvs/
 .venv/
 .headroom-venv/
 .quality-venv/
 .python/
+/.cache/
 .uv-cache/
 model-cache/
 .mitmproxy/

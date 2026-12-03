@@ -139,7 +139,7 @@ def _add_stage_results(rows: list[dict[str, Any]], session: Session, mode: Mode 
 
 
 def _headroom_version() -> str | None:
-    environment = ROOT / ".headroom-venv"
+    environment = ROOT / ".venvs/headroom"
     locations = [str(folder) for folder in environment.glob("*/site-packages")]
     locations.extend(str(folder) for folder in environment.glob("lib/python*/site-packages"))
     return next((item.version for item in distributions(path=locations) if item.name == "headroom-ai"), None)

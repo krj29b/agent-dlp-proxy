@@ -373,7 +373,7 @@ class AgentCliTests(unittest.TestCase):
             root = Path(folder)
             for name in ("install-wrappers.sh", "agent-dlp.sh", "stats.sh", "stop-stack.sh"):
                 copyfile(ROOT / name, root / name)
-            python = root / ".venv/bin/python"
+            python = root / ".venvs/runtime/bin/python"
             python.parent.mkdir(parents=True)
             python.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nif [[ "$2" == run ]]; then exit 27; fi\n')
             python.chmod(0o755)
@@ -652,7 +652,9 @@ class RuntimeConfigTests(unittest.TestCase):
                 self.assertEqual(tuple(name for name, _, _ in commands), expected)
                 self.assertEqual(tuple(port for _, port, _ in commands), config.ports)
                 if not mode.uses_headroom:
-                    self.assertFalse(any(".headroom-venv" in argument for _, _, args in commands for argument in args))
+                    self.assertFalse(
+                        any(".venvs/headroom" in Path(argument).as_posix() for _, _, args in commands for argument in args),
+                    )
 
     def test_file_environment_and_cli_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -5125,17 +5127,17 @@ class QualityGateTests(unittest.TestCase):
         expires = date.fromisoformat(str(entry["expires"]))
         expected_ids = [str(item) for item in entry["ids"]]
         with redirect_stderr(active_err := StringIO()):
-            self.assertEqual(quality_gate._active_audit_ignores(".venv", today=expires - timedelta(days=30)), expected_ids)
+            self.assertEqual(quality_gate._active_audit_ignores(".venvs/runtime", today=expires - timedelta(days=30)), expected_ids)
         self.assertEqual(active_err.getvalue(), "")
 
         with redirect_stderr(warn_err := StringIO()):
-            self.assertEqual(quality_gate._active_audit_ignores(".venv", today=expires - timedelta(days=7)), expected_ids)
-        self.assertIn("WARN: pip-audit exception for .venv", warn_err.getvalue())
+            self.assertEqual(quality_gate._active_audit_ignores(".venvs/runtime", today=expires - timedelta(days=7)), expected_ids)
+        self.assertIn("WARN: pip-audit exception for .venvs/runtime", warn_err.getvalue())
         self.assertIn("7 day(s) left", warn_err.getvalue())
 
         with redirect_stderr(exp_err := StringIO()):
-            self.assertIsNone(quality_gate._active_audit_ignores(".venv", today=expires + timedelta(days=1)))
-        self.assertIn("FAIL: expired pip-audit exception for .venv", exp_err.getvalue())
+            self.assertIsNone(quality_gate._active_audit_ignores(".venvs/runtime", today=expires + timedelta(days=1)))
+        self.assertIn("FAIL: expired pip-audit exception for .venvs/runtime", exp_err.getvalue())
 
 
 class RepositoryToolTests(unittest.TestCase):
@@ -5239,7 +5241,7 @@ class RepositoryToolTests(unittest.TestCase):
                 child.assert_not_called()
                 self.assertEqual(select_tests.run_plan(ROOT, plan, execute=True), 7)
             command = child.call_args.args[0]
-            self.assertEqual(Path(command[0]).parents[1], ROOT / ".venv")
+            self.assertEqual(Path(command[0]).parents[1], ROOT / ".venvs/runtime")
             self.assertEqual(command[2:], ["--quiet", "--case", "TransportTests"])
 
     def test_ast_reports_locations_without_source_or_imports(self) -> None:

@@ -5,12 +5,12 @@ set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 cd -- "$root"
 
-python=.quality-venv/bin/python
-if [[ -x .quality-venv/Scripts/python.exe ]]; then
-    python=.quality-venv/Scripts/python.exe
+python=.venvs/quality/bin/python
+if [[ -x .venvs/quality/Scripts/python.exe ]]; then
+    python=.venvs/quality/Scripts/python.exe
 fi
 if [[ ! -x $python ]]; then
-    printf 'pre-commit: %s is missing. Create .quality-venv as described in CONTRIBUTING.md.\n' "$python" >&2
+    printf 'pre-commit: %s is missing. Create .venvs/quality as described in CONTRIBUTING.md.\n' "$python" >&2
     exit 1
 fi
 
