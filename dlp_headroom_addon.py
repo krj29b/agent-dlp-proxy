@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dlp.engine import DEFAULT_SCOPE, MAX_CACHE, MAX_SESSION_MAPPINGS, CacheMetrics, Scanner, VaultMetrics  # noqa: E402
+from dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES, CacheMetrics, Scanner, VaultMetrics, mapping_bytes  # noqa: E402
 from dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy  # noqa: E402
 from dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, OutputLimit, ReplacementCount, dump, output_budget, restoration_slot, restore_json  # noqa: E402
 from route_registry import DEFAULT_ROUTES, RouteRegistry, RouteSpec  # noqa: E402
@@ -48,6 +48,12 @@ COMPRESSION_FLOW = "agent_dlp_compression_only"
 PROTECTED_FLOW = "agent_dlp_protected"
 SUPPORTED_REQUEST_ENCODINGS = frozenset({"identity", "gzip", "deflate", "zstd"})
 RESPONSE_OFFLOAD_BYTES = 32 * 1024
+MAX_ACTIVE_SCANS = 8
+MAX_QUEUED_SCANS = 16
+MAX_PENDING_SCAN_BYTES = 32 * 1024 * 1024
+MAX_INFLIGHT_MAPPING_BYTES = 32 * 1024 * 1024
+MAX_RESTORATION_SNAPSHOT_BYTES = 32 * 1024 * 1024
+SNAPSHOT_LIMIT_FLOW = "agent_dlp_snapshot_limit"
 
 
 class RequestOutcome(StrEnum):
@@ -60,6 +66,124 @@ class RequestOutcome(StrEnum):
 
 class RequestTooLarge(ValueError):
     """A request body exceeds the DLP size limit."""
+
+
+class CapacityExceeded(RuntimeError):
+    """A process-wide DLP capacity budget was exhausted."""
+
+
+class ResourceBudget:
+    """Thread-safe logical byte budget with current, peak, and rejection counters."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(1, limit)
+        self._lock = Lock()
+        self.current = 0
+        self.peak = 0
+        self.rejections = 0
+
+    def reserve(self, amount: int) -> bool:
+        size = max(0, amount)
+        with self._lock:
+            if self.current + size > self.limit:
+                self.rejections += 1
+                return False
+            self.current += size
+            self.peak = max(self.peak, self.current)
+            return True
+
+    def release(self, amount: int) -> None:
+        size = max(0, amount)
+        if not size:
+            return
+        with self._lock:
+            self.current = max(0, self.current - size)
+
+    def reset(self) -> None:
+        with self._lock:
+            self.current = 0
+            self.peak = 0
+            self.rejections = 0
+
+    def snapshot(self) -> tuple[int, int, int, int]:
+        with self._lock:
+            return self.current, self.peak, self.limit, self.rejections
+
+
+class ScanAdmission:
+    """Bound active worker-thread scans, queued scan waiters, and pending raw request bytes."""
+
+    def __init__(
+        self,
+        *,
+        max_active: int = MAX_ACTIVE_SCANS,
+        max_queued: int = MAX_QUEUED_SCANS,
+        max_pending_bytes: int = MAX_PENDING_SCAN_BYTES,
+    ) -> None:
+        self.max_active = max(1, max_active)
+        self.max_queued = max(0, max_queued)
+        self.max_pending_bytes = max(1, max_pending_bytes)
+        self.active = 0
+        self.peak_active = 0
+        self.peak_queued = 0
+        self.pending_bytes = 0
+        self.peak_pending_bytes = 0
+        self.rejections = 0
+        self._waiters: deque[asyncio.Future[None]] = deque()
+
+    @property
+    def queued(self) -> int:
+        return len(self._waiters)
+
+    async def acquire(self, size: int) -> None:
+        raw_bytes = max(0, size)
+        if self.pending_bytes + raw_bytes > self.max_pending_bytes:
+            self.rejections += 1
+            raise CapacityExceeded("Pending scan byte budget exceeded")
+        if self.active < self.max_active and not self._waiters:
+            self.active += 1
+            self.pending_bytes += raw_bytes
+            self.peak_active = max(self.peak_active, self.active)
+            self.peak_pending_bytes = max(self.peak_pending_bytes, self.pending_bytes)
+            return
+        if len(self._waiters) >= self.max_queued:
+            self.rejections += 1
+            raise CapacityExceeded("Scan queue capacity exceeded")
+        self.pending_bytes += raw_bytes
+        self.peak_pending_bytes = max(self.peak_pending_bytes, self.pending_bytes)
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        self.peak_queued = max(self.peak_queued, len(self._waiters))
+        try:
+            await waiter
+        except BaseException:
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
+                self.pending_bytes = max(0, self.pending_bytes - raw_bytes)
+            else:
+                self.release(raw_bytes)
+            raise
+
+    def release(self, size: int) -> None:
+        self.pending_bytes = max(0, self.pending_bytes - max(0, size))
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
+        self.active = max(0, self.active - 1)
+
+    def reset(self) -> None:
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.cancel()
+        self.active = 0
+        self.peak_active = 0
+        self.peak_queued = 0
+        self.pending_bytes = 0
+        self.peak_pending_bytes = 0
+        self.rejections = 0
 
 
 @dataclass(frozen=True)
@@ -129,6 +253,7 @@ class DLPStats:
         self._pending_snapshot: tuple[int, str] | None = None
         self._background_flush: asyncio.Task[None] | None = None
         self._scanner: Scanner | None = None
+        self._resources_provider: Callable[[], dict[str, int]] | None = None
         self._started = time.monotonic()
         self._scan_samples: deque[float] = deque(maxlen=SCAN_WINDOW)
         self._scan_sum = 0.0
@@ -159,6 +284,7 @@ class DLPStats:
                 "bytes_scanned_total": 0, "scan_latency_ms": {"count": 0, "avg": 0.0, "p95": 0.0, "max": 0.0},
                 "span_cache": {},
             },
+            "resources": {},
             "policy": None,
             "recent": [],
         }
@@ -231,11 +357,14 @@ class DLPStats:
     def _sample_metrics(self) -> None:
         self.data["uptime_seconds"] = int(time.monotonic() - self._started)
         scanner = self._scanner
-        vault = scanner.vault_metrics() if scanner else VaultMetrics(0, MAX_SESSION_MAPPINGS, 0, 0, 0)
-        cache = scanner.cache_metrics() if scanner else CacheMetrics(0, 0, 0, MAX_CACHE)
+        vault = scanner.vault_metrics() if scanner else VaultMetrics(
+            0, MAX_SESSION_MAPPINGS, 0, 0, 0, 0, MAX_TOTAL_VAULT_BYTES, 0,
+        )
+        cache = scanner.cache_metrics() if scanner else CacheMetrics(0, 0, 0, MAX_CACHE, 0, MAX_CACHE_BYTES, 0)
         self.data["vault"] = {**asdict(vault), "occupancy_pct": vault.occupancy_pct}
         performance = self.data["performance"]
         performance["span_cache"] = {**asdict(cache), "hit_rate_pct": cache.hit_rate_pct}
+        self.data["resources"] = self._resources_provider() if self._resources_provider is not None else {}
         latency = performance["scan_latency_ms"]
         samples = sorted(self._scan_samples)
         if samples:
@@ -278,11 +407,18 @@ class DLPStats:
                     self._pending_snapshot = None
                 self._warned = False
 
-    def reset(self, *, policy: Policy | None = None, scanner: Scanner | None = None) -> None:
+    def reset(
+        self,
+        *,
+        policy: Policy | None = None,
+        scanner: Scanner | None = None,
+        resources: Callable[[], dict[str, int]] | None = None,
+    ) -> None:
         with self.lock:
             self.data = self._empty()
             self.data["policy"] = _policy_summary(policy) if policy is not None else None
             self._scanner = scanner
+            self._resources_provider = resources
             self._started = time.monotonic()
             self._scan_samples.clear()
             self._scan_sum = 0.0
@@ -310,6 +446,13 @@ class DLPStats:
             staged = self._stage_snapshot()
         if staged:
             self._flush_pending()
+
+    def record_outcome_deferred(self, field: str, *, reason: str | None = None, status: int = 422) -> None:
+        with self.lock:
+            self._apply_outcome(field, reason=reason, status=status)
+            staged = self._stage_snapshot()
+        if staged:
+            self._schedule_flush()
 
     async def record_outcome_async(self, field: str, *, reason: str | None = None, status: int = 422) -> None:
         with self.lock:
@@ -515,15 +658,46 @@ def _discard_scan(task: asyncio.Task[ScanResult]) -> None:
 
 
 async def _scan_request(
-    scanner: Scanner, body: bytes | None, encoding: str = "identity", *, scope: str | None = DEFAULT_SCOPE,
+    scanner: Scanner,
+    body: bytes | None,
+    encoding: str = "identity",
+    *,
+    scope: str | None = DEFAULT_SCOPE,
+    admission: ScanAdmission | None = None,
 ) -> ScanResult:
-    task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding, scope))
+    raw_size = len(body) if body is not None else 0
+    if admission is not None:
+        await admission.acquire(raw_size)
+    released = False
+
+    def release_once() -> None:
+        nonlocal released
+        if not released and admission is not None:
+            released = True
+            admission.release(raw_size)
+
+    def on_cancelled_done(done_task: asyncio.Task[ScanResult]) -> None:
+        try:
+            _discard_scan(done_task)
+        finally:
+            release_once()
+
     try:
-        return await asyncio.shield(task)
+        task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding, scope))
+    except BaseException:
+        release_once()
+        raise
+    try:
+        result = await asyncio.shield(task)
     except asyncio.CancelledError:
         # The thread can finish after the request hook has already been cancelled.
-        task.add_done_callback(_discard_scan)
+        task.add_done_callback(on_cancelled_done)
         raise
+    except BaseException:
+        release_once()
+        raise
+    release_once()
+    return result
 
 
 def prepare_origin(request: http.Request, _port: int, content: bytes, _spec: RouteSpec | None = None) -> None:
@@ -600,6 +774,20 @@ def _client_conn_id(flow: http.HTTPFlow) -> str | None:
     return conn_id if isinstance(conn_id, str) and conn_id else None
 
 
+def _declared_content_length(request: http.Request) -> int | None:
+    raw = request.headers.get("content-length", "").strip()
+    if not raw or not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def _write_restoration_error(response: http.Response, reason: str) -> None:
+    response.status_code = 502
+    response.headers.clear()
+    response.headers["content-type"] = "application/json"
+    response.content = dump({"error": {"code": reason}})
+
+
 class DLP:
     # mitmproxy dispatches these hooks by name.
     def configure(self, updated: set[str]) -> None:
@@ -610,6 +798,11 @@ class DLP:
         self.scanner = None
         self._conn_scopes.clear()
         self._flow_scopes.clear()
+        self._flow_mapping_bytes.clear()
+        self._stream_snapshot_bytes.clear()
+        self._admission.reset()
+        self._inflight_budget.reset()
+        self._snapshot_budget.reset()
         config = child_runtime_config()
         self.routes = self._injected_routes if self._injected_routes is not None else config.routes
         self.forward = prepare_origin if config.mode == Mode.DLP_ONLY else prepare_forwarding
@@ -623,12 +816,26 @@ class DLP:
             scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."}, commit=False)
             scanner.clear_vault()
             scanner.reset_metrics()
-            self.stats.reset(policy=policy, scanner=scanner)
+            self.stats.reset(policy=policy, scanner=scanner, resources=self.resource_metrics)
             self.scanner = scanner
         self.config = config
         print(config.mode.proxy_ready_message, flush=True)
 
+    def requestheaders(self, flow: http.HTTPFlow) -> None:
+        request = flow.request
+        if route(request.host, request.path, self.config, self.routes) is None:
+            return
+        declared = _declared_content_length(request)
+        if declared is None or declared <= MAX_BODY:
+            return
+        prefix = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
+        flow.response = http.Response.make(413, prefix + b" request body exceeds the size limit")
+        if self.config.mode.dlp_enabled:
+            self.stats.record_outcome_deferred(RequestOutcome.FAILED, status=413)
+
     async def request(self, flow: http.HTTPFlow) -> None:
+        if flow.response is not None:
+            return
         request = flow.request
         outcome, port = classify_request(request, self.config, self.routes)
         if port is None:
@@ -700,6 +907,11 @@ class DLP:
         self.mappings.clear()
         self._flow_scopes.clear()
         self._conn_scopes.clear()
+        self._flow_mapping_bytes.clear()
+        self._stream_snapshot_bytes.clear()
+        self._admission.reset()
+        self._inflight_budget.reset()
+        self._snapshot_budget.reset()
 
     def _sweep_deleted_scopes(self) -> None:
         if self.scanner is None or self.config.vault_scope != VaultScope.SESSION:
@@ -724,8 +936,13 @@ class DLP:
             self.scanner.delete_scope(scope_id)
         return None
 
+    def _release_flow_budgets(self, flow_id: str) -> None:
+        self._inflight_budget.release(self._flow_mapping_bytes.pop(flow_id, 0))
+        self._snapshot_budget.release(self._stream_snapshot_bytes.pop(flow_id, 0))
+
     def _discard_protection(self, flow: http.HTTPFlow) -> bool:
         self._flow_scopes.pop(flow.id, None)
+        self._release_flow_budgets(flow.id)
         mapping = self.mappings.pop(flow.id, None)
         if mapping is not None:
             mapping.clear()
@@ -733,6 +950,14 @@ class DLP:
             self.stats.end_flow()
             return True
         return False
+
+    async def _fail_protected(self, flow: http.HTTPFlow, status: int, message: bytes | None = None) -> None:
+        if not self._discard_protection(flow):
+            return
+        if message is not None:
+            await self._reject(flow, RequestOutcome.FAILED, status, message)
+        else:
+            await self.stats.record_outcome_async(RequestOutcome.FAILED, status=status)
 
     async def _forward_protected(
         self, flow: http.HTTPFlow, port: int, scanner: Scanner, spec: RouteSpec | None,
@@ -745,13 +970,17 @@ class DLP:
             scope = self._resolve_flow_scope(flow)
             started = time.perf_counter()
             content, mapping, size = await _scan_request(
-                scanner, request.raw_content, message_encoding(request), scope=scope,
+                scanner, request.raw_content, message_encoding(request), scope=scope, admission=self._admission,
             )
             self.stats.record_scan(size, (time.perf_counter() - started) * 1000)
             if not flow.metadata.get(PROTECTED_FLOW):
                 mapping.clear()
                 await self.stats.record_terminal_async()
                 return
+            map_bytes = mapping_bytes(mapping)
+            if not self._inflight_budget.reserve(map_bytes):
+                raise CapacityExceeded("In-flight mapping byte budget exceeded")
+            self._flow_mapping_bytes[flow.id] = map_bytes
             endpoint = endpoint_label(request, spec, self.routes)
             self.forward(request, port, content, spec)
             scanner.commit_mappings(mapping, scope=scope)
@@ -760,12 +989,16 @@ class DLP:
             flow.response = None
         except RequestTooLarge:
             mapping.clear()
-            if self._discard_protection(flow):
-                await self._reject(flow, RequestOutcome.FAILED, 413, b"DLP request body exceeds the size limit")
+            await self._fail_protected(flow, 413, b"DLP request body exceeds the size limit")
+        except BudgetExceeded:
+            mapping.clear()
+            await self._fail_protected(flow, 413, b"DLP request exceeds the mapping budget")
+        except CapacityExceeded:
+            mapping.clear()
+            await self._fail_protected(flow, 503, b"DLP capacity exceeded; retry later")
         except Exception:
             mapping.clear()
-            if self._discard_protection(flow):
-                await self.stats.record_outcome_async(RequestOutcome.FAILED, status=422)
+            await self._fail_protected(flow, 422)
         else:
             await self.stats.record_request_async(mapping, endpoint=endpoint)
 
@@ -776,17 +1009,59 @@ class DLP:
         if self.config.mode.dlp_enabled:
             await self.stats.record_outcome_async(outcome, reason=reason, status=status)
 
-    def __init__(self, stats_file: Path | None = None, routes: RouteRegistry | None = None) -> None:
+    def __init__(
+        self,
+        stats_file: Path | None = None,
+        routes: RouteRegistry | None = None,
+        *,
+        max_active_scans: int = MAX_ACTIVE_SCANS,
+        max_queued_scans: int = MAX_QUEUED_SCANS,
+        max_pending_scan_bytes: int = MAX_PENDING_SCAN_BYTES,
+        max_inflight_mapping_bytes: int = MAX_INFLIGHT_MAPPING_BYTES,
+        max_restoration_snapshot_bytes: int = MAX_RESTORATION_SNAPSHOT_BYTES,
+    ) -> None:
         self.scanner: Scanner | None = None
         self.mappings: dict[str, dict[str, str]] = {}
         self._conn_scopes: dict[str, str] = {}
         self._flow_scopes: dict[str, str | None] = {}
+        self._flow_mapping_bytes: dict[str, int] = {}
+        self._stream_snapshot_bytes: dict[str, int] = {}
+        self._admission = ScanAdmission(
+            max_active=max_active_scans,
+            max_queued=max_queued_scans,
+            max_pending_bytes=max_pending_scan_bytes,
+        )
+        self._inflight_budget = ResourceBudget(max_inflight_mapping_bytes)
+        self._snapshot_budget = ResourceBudget(max_restoration_snapshot_bytes)
         self.config: RuntimeConfig = DEFAULT_CONFIG
         self._injected_routes: RouteRegistry | None = routes
         self.routes: RouteRegistry = routes if routes is not None else DEFAULT_ROUTES
         self.forward: Callable[[http.Request, int, bytes, RouteSpec | None], None] = prepare_forwarding
         self.stats_file: Path | None = stats_file
         self.stats: DLPStats = DLPStats(stats_file if stats_file is not None else STATS_FILE)
+        self.stats._resources_provider = self.resource_metrics
+
+    def resource_metrics(self) -> dict[str, int]:
+        inflight, inflight_peak, inflight_limit, inflight_rej = self._inflight_budget.snapshot()
+        snap, snap_peak, snap_limit, snap_rej = self._snapshot_budget.snapshot()
+        return {
+            "scans_active": self._admission.active,
+            "scans_active_peak": self._admission.peak_active,
+            "scans_active_limit": self._admission.max_active,
+            "scans_queued": self._admission.queued,
+            "scans_queued_peak": self._admission.peak_queued,
+            "scans_queued_limit": self._admission.max_queued,
+            "pending_scan_bytes": self._admission.pending_bytes,
+            "pending_scan_peak_bytes": self._admission.peak_pending_bytes,
+            "pending_scan_limit_bytes": self._admission.max_pending_bytes,
+            "inflight_mapping_bytes": inflight,
+            "inflight_mapping_peak_bytes": inflight_peak,
+            "inflight_mapping_limit_bytes": inflight_limit,
+            "restoration_snapshot_bytes": snap,
+            "restoration_snapshot_peak_bytes": snap_peak,
+            "restoration_snapshot_limit_bytes": snap_limit,
+            "overload_rejections": self._admission.rejections + inflight_rej + snap_rej,
+        }
 
     def _restoration_snapshot(
         self, flow_mapping: Mapping[str, str], *, scope: str | None = DEFAULT_SCOPE,
@@ -806,6 +1081,13 @@ class DLP:
         if flow.id in self.mappings and message_encoding(flow.response) == "identity":
             scope = self._flow_scopes.get(flow.id)
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id], scope=scope)
+            snap_bytes = mapping_bytes(mapping)
+            if not self._snapshot_budget.reserve(snap_bytes):
+                mapping.clear()
+                flow.metadata[SNAPSHOT_LIMIT_FLOW] = True
+                _write_restoration_error(flow.response, "restoration_limit")
+                return
+            self._stream_snapshot_bytes[flow.id] = snap_bytes
             flow.response.headers.pop("content-length", None)
             flow.response.stream = SSE(mapping, require_terminal=True, sorted_keys=sorted_keys, max_key_len=max_key_len)
 
@@ -833,38 +1115,43 @@ class DLP:
         self, response: http.Response, mime: str, flow_mapping: dict[str, str], *, scope: str | None,
     ) -> Restoration:
         mapping: dict[str, str] = {}
+        snap_bytes = 0
         try:
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope)
             if not mapping and mime != "text/event-stream":
                 return Restoration()
+            reserved = mapping_bytes(mapping)
+            if not self._snapshot_budget.reserve(reserved):
+                raise OutputLimit("restoration snapshot budget")
+            snap_bytes = reserved
             return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
         except (ValueError, TypeError, RecursionError, zlib.error, zstd_codec.ZstdError) as exc:
             LOG.warning("DLP response restoration failed")
-            response.status_code = 502
-            response.headers.clear()
-            response.headers["content-type"] = "application/json"
             reason = "restoration_limit" if isinstance(exc, OutputLimit) else "restoration_failed"
-            response.content = dump({"error": {"code": reason}})
+            _write_restoration_error(response, reason)
             return Restoration(
                 decode_errors=int(not isinstance(exc, OutputLimit)), sse_abort=mime == "text/event-stream",
                 output_limit=isinstance(exc, OutputLimit),
             )
         finally:
+            self._snapshot_budget.release(snap_bytes)
             mapping.clear()
 
     async def response(self, flow: http.HTTPFlow) -> None:
         owned = bool(flow.metadata.pop(PROTECTED_FLOW, False))
+        snapshot_limited = bool(flow.metadata.pop(SNAPSHOT_LIMIT_FLOW, False))
         flow_mapping = self.mappings.pop(flow.id, None)
         flow_scope = self._flow_scopes.pop(flow.id, None)
         if not owned and flow_mapping is None:
             return
         response = flow.response
-        mime = content_type(response) if response is not None else ""
-        result = Restoration()
+        mime = "text/event-stream" if snapshot_limited else (content_type(response) if response is not None else "")
+        result = Restoration(sse_abort=True, output_limit=True) if snapshot_limited else Restoration()
         try:
-            if response is not None:
+            if response is not None and not snapshot_limited:
                 result = await self._response_result(response, mime, flow_mapping, scope=flow_scope)
         finally:
+            self._release_flow_budgets(flow.id)
             if flow_mapping is not None:
                 flow_mapping.clear()
             if owned:

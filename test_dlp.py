@@ -46,7 +46,7 @@ from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_cont
 from benchmarks.regression import assess_timing, run_smoke, smoke_result
 import diagnostics
 import dlp.engine as engine_module
-from dlp.engine import DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
+from dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
 from dlp.local import (
     MAX_INPUT_BYTES, MAX_REPORTED_FINDINGS, UnsupportedInputError, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
@@ -3000,6 +3000,196 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(addon.scanner.vault_metrics().entries, 0)
             self.assertFalse(addon.mappings)
             self.assertNotIn("ProjectAlpha", (state_dir / "dlp-stats.json").read_text(encoding="utf-8"))
+
+    def test_byte_budgets_bound_original_values_vault_churn_and_span_cache(self) -> None:
+        scanner = Scanner(
+            Policy(),
+            max_original_bytes=64,
+            max_request_mapping_bytes=160,
+            max_scope_vault_bytes=260,
+            max_total_vault_bytes=420,
+            max_cache_bytes=180,
+        )
+        with self.assertRaises(BudgetExceeded):
+            scanner.sanitize({"password": "X" * 65})
+        with self.assertRaises(BudgetExceeded):
+            scanner.sanitize({"messages": [
+                {"password": "A" * 40},
+                {"api_key": "B" * 40},
+                {"client_secret": "C" * 40},
+            ]})
+        for idx in range(12):
+            scope = f"scope-{idx % 4}"
+            secret = f"sk-budget-{idx:02d}-" + ("Q" * 24)
+            scanner.sanitize({"messages": [{"role": "user", "content": secret}]}, scope=scope)
+            vault_stats = scanner.vault_metrics()
+            cache_stats = scanner.cache_metrics()
+            self.assertLessEqual(vault_stats.bytes, 420)
+            self.assertLessEqual(cache_stats.bytes, 180)
+        self.assertGreater(scanner.vault_metrics().evictions_total, 0)
+        self.assertGreater(scanner.vault_metrics().peak_bytes, 0)
+        self.assertGreater(scanner.cache_metrics().peak_bytes, 0)
+        scanner.clear_vault()
+        self.assertEqual(scanner.vault_metrics().bytes, 0)
+
+    def test_requestheaders_rejects_oversized_content_length_early(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = DLP(stats_file=Path(tmp) / "stats.json")
+            addon.scanner = Scanner(Policy())
+            big = FakeFlow(
+                flow_id="f-early-413",
+                request=FakeRequest(headers={
+                    "content-type": "application/json",
+                    "content-length": str(MAX_BODY + 1),
+                }),
+            )
+            addon.requestheaders(cast(HTTPFlow, big))
+            self.assertEqual(big.response.status_code, 413)
+            self.assertIn(b"DLP", big.response.content)
+            asyncio.run(addon.request(cast(HTTPFlow, big)))
+            self.assertEqual(addon.stats.data["blocked_by_status"]["413"], 1)
+
+            unmapped = FakeFlow(
+                flow_id="f-unmapped-big",
+                request=FakeRequest(
+                    host="example.com",
+                    path="/upload",
+                    headers={"content-length": str(MAX_BODY + 100)},
+                ),
+            )
+            addon.requestheaders(cast(HTTPFlow, unmapped))
+            self.assertIsNone(unmapped.response)
+
+            addon.config = replace(runtime_config.DEFAULT_CONFIG, mode=runtime_config.Mode.COMPRESSION_ONLY)
+            comp_big = FakeFlow(
+                flow_id="f-comp-413",
+                request=FakeRequest(headers={"content-length": str(MAX_BODY + 1)}),
+            )
+            addon.requestheaders(cast(HTTPFlow, comp_big))
+            self.assertEqual(comp_big.response.status_code, 413)
+            self.assertIn(b"Proxy", comp_big.response.content)
+
+    def test_scan_admission_bounds_active_queued_pending_bytes_and_cancellation(self) -> None:
+        async def scenario() -> tuple[DLP, list[FakeFlow]]:
+            with tempfile.TemporaryDirectory() as tmp:
+                addon = DLP(
+                    stats_file=Path(tmp) / "stats.json",
+                    max_active_scans=1,
+                    max_queued_scans=1,
+                    max_pending_scan_bytes=200,
+                )
+                addon.scanner = Scanner(Policy())
+                addon.config = replace(runtime_config.DEFAULT_CONFIG, vault_scope=runtime_config.VaultScope.SHARED)
+                entered, release = Event(), Event()
+                real_scan = dlp_headroom_addon._scan_uncommitted
+
+                def blocked_scan(*args: Any, **kwargs: Any) -> Any:
+                    entered.set()
+                    release.wait(timeout=5)
+                    return real_scan(*args, **kwargs)
+
+                body = b'{"input":"sk-admit1111111111abcdefghij"}'
+                f1 = FakeFlow(flow_id="f-a1", request=FakeRequest(content=body))
+                f2 = FakeFlow(flow_id="f-a2", request=FakeRequest(content=body))
+                f3 = FakeFlow(flow_id="f-a3", request=FakeRequest(content=body))
+                with patch("dlp_headroom_addon._scan_uncommitted", side_effect=blocked_scan):
+                    t1 = asyncio.create_task(addon.request(cast(HTTPFlow, f1)))
+                    await asyncio.to_thread(entered.wait, 5)
+                    t2 = asyncio.create_task(addon.request(cast(HTTPFlow, f2)))
+                    await asyncio.sleep(0.02)
+                    await addon.request(cast(HTTPFlow, f3))
+                    self.assertEqual(f3.response.status_code, 503)
+                    self.assertEqual(addon.resource_metrics()["scans_active"], 1)
+                    self.assertEqual(addon.resource_metrics()["scans_queued"], 1)
+                    # Cancel queued waiter f2 and active worker f1.
+                    t2.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t2
+                    self.assertEqual(addon.resource_metrics()["scans_queued"], 0)
+                    t1.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await t1
+                    self.assertEqual(addon.resource_metrics()["scans_active"], 1)
+                    release.set()
+                    for _ in range(50):
+                        if addon.resource_metrics()["scans_active"] == 0:
+                            break
+                        await asyncio.sleep(0.01)
+                self.assertEqual(addon.resource_metrics()["scans_active"], 0)
+                self.assertEqual(addon.resource_metrics()["pending_scan_bytes"], 0)
+                # Pending byte budget rejects a single request exceeding max_pending_scan_bytes.
+                f_big = FakeFlow(flow_id="f-big", request=FakeRequest(content=b'{"input":"' + (b"x" * 220) + b'"}'))
+                await addon.request(cast(HTTPFlow, f_big))
+                self.assertEqual(f_big.response.status_code, 503)
+                return addon, [f1, f2, f3, f_big]
+
+        addon, _ = asyncio.run(scenario())
+        metrics = addon.resource_metrics()
+        self.assertGreaterEqual(metrics["overload_rejections"], 2)
+        self.assertEqual(addon.stats.data["blocked_by_status"]["503"], 2)
+
+    def test_inflight_and_snapshot_budgets_enforce_limits_and_export_sanitized_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_path = Path(tmp) / "dlp-stats.json"
+            addon = DLP(
+                stats_file=stats_path,
+                max_inflight_mapping_bytes=120,
+                max_restoration_snapshot_bytes=120,
+            )
+            addon.scanner = Scanner(Policy(), max_original_bytes=48)
+            addon.config = replace(runtime_config.DEFAULT_CONFIG, vault_scope=runtime_config.VaultScope.SHARED)
+            secret = "sk-inflight11111111abcdefghij"
+            f1 = FakeFlow(flow_id="f-if-1", request=FakeRequest(content=json.dumps({"input": secret}).encode()))
+            f2 = FakeFlow(flow_id="f-if-2", request=FakeRequest(content=json.dumps({"input": secret}).encode()))
+            asyncio.run(addon.request(cast(HTTPFlow, f1)))
+            self.assertIsNone(f1.response)
+            # Slow upstream holds f1's mapping; second concurrent request hits in-flight byte budget.
+            asyncio.run(addon.request(cast(HTTPFlow, f2)))
+            self.assertEqual(f2.response.status_code, 503)
+            self.assertGreater(addon.resource_metrics()["inflight_mapping_bytes"], 0)
+
+            # Oversized single value fails closed with 413.
+            f_val = FakeFlow(flow_id="f-val-413", request=FakeRequest(content=json.dumps({"password": "P" * 60}).encode()))
+            asyncio.run(addon.request(cast(HTTPFlow, f_val)))
+            self.assertEqual(f_val.response.status_code, 413)
+
+            # Complete f1 even after scope vault is cleared (response outlives vault state).
+            placeholder = next(iter(addon.mappings[f1.id]))
+            addon.scanner.clear_vault()
+            f1.response = FakeMessage(
+                content=json.dumps({"output": placeholder}).encode(),
+                headers={"content-type": "application/json"},
+            )
+            asyncio.run(addon.response(cast(HTTPFlow, f1)))
+            self.assertEqual(json.loads(f1.response.content)["output"], secret)
+            self.assertEqual(addon.resource_metrics()["inflight_mapping_bytes"], 0)
+            self.assertEqual(addon.resource_metrics()["restoration_snapshot_bytes"], 0)
+
+            # Snapshot budget exhaustion fails buffered and SSE responses with 502 restoration_limit.
+            tight = DLP(stats_file=stats_path, max_restoration_snapshot_bytes=10)
+            tight.scanner = Scanner(Policy())
+            tight.config = replace(runtime_config.DEFAULT_CONFIG, vault_scope=runtime_config.VaultScope.SHARED)
+            f_buf = FakeFlow(flow_id="f-snap-buf", request=FakeRequest(content=json.dumps({"input": secret}).encode()))
+            asyncio.run(tight.request(cast(HTTPFlow, f_buf)))
+            f_buf.response = FakeMessage(content=b'{"output":"ok"}', headers={"content-type": "application/json"})
+            asyncio.run(tight.response(cast(HTTPFlow, f_buf)))
+            self.assertEqual(f_buf.response.status_code, 502)
+            self.assertEqual(json.loads(f_buf.response.content), {"error": {"code": "restoration_limit"}})
+
+            f_sse = FakeFlow(flow_id="f-snap-sse", request=FakeRequest(content=json.dumps({"input": secret}).encode()))
+            asyncio.run(tight.request(cast(HTTPFlow, f_sse)))
+            f_sse.response = FakeMessage(content=b"", headers={"content-type": "text/event-stream"})
+            tight.responseheaders(cast(HTTPFlow, f_sse))
+            self.assertEqual(f_sse.response.status_code, 502)
+            asyncio.run(tight.response(cast(HTTPFlow, f_sse)))
+            self.assertEqual(tight.resource_metrics()["restoration_snapshot_bytes"], 0)
+
+            # Exported stats & CLI report include resources and contain zero secret values.
+            raw_stats = stats_path.read_text(encoding="utf-8")
+            self.assertNotIn(secret, raw_stats)
+            rendered = "\n".join(format_dlp_stats(stats_path))
+            self.assertIn("Resources:", rendered)
+            self.assertIn("Budgets (bytes):", rendered)
 
 
 class CodeFirstScannerTests(unittest.TestCase):
