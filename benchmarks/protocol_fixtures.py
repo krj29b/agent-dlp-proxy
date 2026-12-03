@@ -4,7 +4,7 @@ from collections.abc import Sequence
 import json
 from typing import Any
 
-from dlp.sse import extract_delta_slots
+from agent_dlp.dlp.sse import extract_delta_slots
 
 REVISION = 2
 USAGE = {"input_tokens": 17, "output_tokens": 5}

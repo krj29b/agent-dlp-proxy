@@ -26,7 +26,7 @@ Options:
   --bin-dir DIR    Install PATH wrappers into DIR (default: ~/bin)
   --no-path-update Install wrappers without modifying shell profiles or Windows User PATH
   --recreate       Recreate virtual environments from scratch
-  --skip-tests     Skip running test_dlp.py after install
+  --skip-tests     Skip running tests/test_dlp.py after install
   --no-wrappers    Skip installing safe-* PATH wrappers
   --no-start       Skip starting the proxy stack
   -h, --help       Show this help message
@@ -134,7 +134,7 @@ printf '[1/6] Using %s\n' "$(uv --version)"
 if [[ -e "$stack_dir/logs/processes.json" ]] &&
    { [[ "$recreate" -eq 1 ]] || ! venv_python "$stack_dir/.venvs/runtime" >/dev/null; }; then
     if ! dlp_existing="$(venv_python "$stack_dir/.venvs/runtime" || venv_python "$stack_dir/.venv")" ||
-        ! "$dlp_existing" "$stack_dir/stack.py" stop; then
+        ! PYTHONPATH="$stack_dir/src${PYTHONPATH:+:$PYTHONPATH}" "$dlp_existing" -m agent_dlp.stack.manager stop; then
         printf '%s\n' 'Could not stop the installed stack. Resolve the failure before recreating its environments.' >&2
         exit 1
     fi
@@ -143,7 +143,7 @@ fi
 printf '[2/6] Ensuring runtime virtual environments...\n'
 ensure_venv "$stack_dir/.venvs/runtime" 3.12
 dlp_python="$(venv_python "$stack_dir/.venvs/runtime")"
-mode="$("$dlp_python" -c 'from runtime_config import load_runtime_config; print(load_runtime_config().mode)')"
+mode="$(PYTHONPATH="$stack_dir/src${PYTHONPATH:+:$PYTHONPATH}" "$dlp_python" -c 'from agent_dlp.config import load_runtime_config; print(load_runtime_config().mode)')"
 if [[ "$mode" != dlp-only ]]; then
     ensure_venv "$stack_dir/.venvs/headroom" 3.11 --no-project
 fi
@@ -153,6 +153,7 @@ fi
 
 printf '[3/6] Installing dependencies...\n'
 uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" "$stack_dir/constraints/dlp.txt"
+uv pip install --offline --no-deps --python "$dlp_python" -e "$stack_dir"
 if [[ "$mode" != dlp-only ]]; then
     headroom_python="$(venv_python "$stack_dir/.venvs/headroom")"
     uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" "$stack_dir/constraints/headroom.txt"
@@ -165,7 +166,7 @@ fi
 
 if [[ "$run_tests" -eq 1 ]]; then
     printf '[4/6] Running test suite...\n'
-    "$dlp_python" "$stack_dir/test_dlp.py"
+    "$dlp_python" -m tests.test_dlp
 else
     printf '[4/6] Skipping test suite (--skip-tests).\n'
 fi
@@ -183,13 +184,13 @@ fi
 
 if [[ "$start_stack" -eq 1 ]]; then
     printf '[6/6] Starting proxy stack...\n'
-    "$dlp_python" "$stack_dir/stack.py" ensure
+    "$dlp_python" -m agent_dlp.stack.manager ensure
 else
     printf '[6/6] Skipping stack startup (--no-start).\n'
 fi
 
 if [[ "$install_wrappers" -eq 0 ]]; then
-    printf '\nDone. Run %q %q --help to manage this checkout.\n' "$dlp_python" "$stack_dir/agent_dlp.py"
+    printf '\nDone. Run %q -m agent_dlp --help to manage this checkout.\n' "$dlp_python"
 elif [[ "$update_path" -eq 0 ]]; then
     printf '\nDone. Add the wrapper directory to PATH for this session, or invoke the wrappers by path.\n'
 else

@@ -108,7 +108,7 @@ def build_plan(root: Path, mapping: Path, base: str | None) -> TestPlan:
     except (OSError, ValueError) as error:
         return TestPlan(fallback=f"Git change detection failed: {error}")
     try:
-        impact = load_impact(mapping, root / "test_dlp.py")
+        impact = load_impact(mapping, root / "tests" / "test_dlp.py")
     except (OSError, ValueError) as error:
         return TestPlan(fallback=f"impact mapping unavailable or invalid: {error}")
     return select_tests(paths, impact)
@@ -125,7 +125,7 @@ def run_plan(root: Path, plan: TestPlan, *, execute: bool) -> int:
     if not execute:
         return 0
     venv_python = root / ".venvs/runtime" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    command = [str(venv_python), str(root / "test_dlp.py"), "--quiet"]
+    command = [str(venv_python), "-m", "tests.test_dlp", "--quiet"]
     if any(case.split(".", 1)[0] == "ProseNerTests" for case in plan.cases):
         command.append("--with-prose-ner")
     for case in plan.cases:

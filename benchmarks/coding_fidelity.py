@@ -12,8 +12,8 @@ from benchmarks.coding_tasks import REVISION, TASKS, Task, grade, respond
 from benchmarks.runner import git_head_sha
 from benchmarks.token_cache import Session, loopback_session
 from benchmarks.token_metrics import read_usage
-from runtime_config import Mode
-from test_integration import CANARY, ProviderCase
+from agent_dlp.config import Mode
+from tests.test_integration import CANARY, ProviderCase
 
 
 def parse_tool(raw: bytes) -> dict[str, Any]:

@@ -52,21 +52,21 @@ On Windows, set `git config core.autocrlf false` in this checkout. Otherwise Git
 ## Make a change
 
 1. Cut a short-lived branch from an up-to-date `main`: `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `test/<topic>`, or `chore/<topic>`. `main` is protected and accepts changes only through pull requests.
-2. Write typed Python 3.12+ code that follows the conventions in [AGENTS.md](AGENTS.md#code-conventions). Keep cyclomatic complexity at 10 or below and leave no dead code. The default DLP layers in `dlp/` (excluding `dlp/prose.py`) use only the standard library.
+2. Write typed Python 3.12+ code that follows the conventions in [AGENTS.md](AGENTS.md#code-conventions). Keep cyclomatic complexity at 10 or below and leave no dead code. The default DLP layers in `src/agent_dlp/dlp/` (excluding `src/agent_dlp/dlp/prose.py`) use only the standard library.
 3. Never log, persist, or print raw secret values. Keep placeholder restoration scoped to the request that created the mapping.
-4. Add tests with the change. Detector or route changes need canary round-trip, clean-code false-positive, and ReDoS latency tests in `test_dlp.py`.
+4. Add tests with the change. Detector or route changes need canary round-trip, clean-code false-positive, and ReDoS latency tests in `tests/test_dlp.py`.
 5. Before trying a non-obvious workaround, check [DEAD_ENDS.md](DEAD_ENDS.md). Record any approach you abandon there.
 
 ## Test and check
 
 ```bash
-.venvs/runtime/bin/python test_dlp.py                    # unit, transport, canary, and policy tests
-.venvs/runtime/bin/python test_dlp.py --transport-only   # fast transport and hook checks
-.venvs/runtime/bin/python test_integration.py            # loopback TLS and Headroom (needs both runtimes)
-.venvs/quality/bin/python quality_gate.py        # required before every commit; must exit 0
+.venvs/runtime/bin/python -m tests.test_dlp                    # unit, transport, canary, and policy tests
+.venvs/runtime/bin/python -m tests.test_dlp --transport-only   # fast transport and hook checks
+.venvs/runtime/bin/python -m tests.test_integration            # loopback TLS and Headroom (needs both runtimes)
+.venvs/quality/bin/python scripts/quality_gate.py              # required before every commit; must exit 0
 ```
 
-The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `quality_gate.py --audit` to also audit the installed runtimes with `pip-audit` and scan Git history reachable from `HEAD` and staged changes when Gitleaks is on PATH. CI scans the pull request commit range with a checksum-pinned Gitleaks binary and redacted output. Keep any [scanner allowlist](.gitleaks.toml) entry limited to an exact synthetic value, fixture path, and rule. Revoke a detected real credential through its issuing provider and report it privately. [Security policy](SECURITY.md)
+The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `scripts/quality_gate.py --audit` to also audit the installed runtimes with `pip-audit` and scan Git history reachable from `HEAD` and staged changes when Gitleaks is on PATH. CI scans the pull request commit range with a checksum-pinned Gitleaks binary and redacted output. Keep any [scanner allowlist](.gitleaks.toml) entry limited to an exact synthetic value, fixture path, and rule. Revoke a detected real credential through its issuing provider and report it privately. [Security policy](SECURITY.md)
 
 Suppressions such as `# noqa`, `# type: ignore`, and `# unref: ignore` must be listed in the [AGENTS.md exception register](AGENTS.md#exception-register) in the same commit, with the tool, rule, exact scope, and rationale. The gate fails if the register and the code disagree.
 

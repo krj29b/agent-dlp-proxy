@@ -33,34 +33,28 @@ from mitmproxy.proxy.layers.http._events import RequestData, RequestEndOfMessage
 from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 import psutil
 
-import agent_dlp
-import quality_gate
-from benchmarks import accuracy
-from benchmarks.corpus import build_corpus, corpus_manifest
-from benchmarks.coding_fidelity import parse_tool, run_task, summarize
-from benchmarks.coding_tasks import TASKS, grade, respond
-import benchmarks.runner as benchmark_runner
-from benchmarks.token_cache import Session, loopback_session
-from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction, shared_prefix
-from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_contract
-from benchmarks.regression import assess_timing, run_smoke, smoke_result
-import diagnostics
-import dlp.engine as engine_module
-from dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
-from dlp.local import (
+from agent_dlp import cli as agent_dlp
+from agent_dlp import config as runtime_config
+from agent_dlp import diagnostics
+from agent_dlp.config import (
+    DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, VaultScope, child_runtime_config, load_runtime_config,
+)
+from agent_dlp.dlp import engine as engine_module
+from agent_dlp.dlp import local as local_dlp
+from agent_dlp.dlp import policy as policy_module
+from agent_dlp.dlp import sse as sse_module
+from agent_dlp.dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
+from agent_dlp.dlp.local import (
     MAX_INPUT_BYTES, MAX_REPORTED_FINDINGS, UnsupportedInputError, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
 )
-import dlp.local as local_dlp
-from dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
-import dlp.policy as policy_module
-from dlp.prose import extract_prose_segments
-from dlp.secrets import _scan_structured, scan_secrets
-import dlp.sse as sse_module
-from dlp.sse import split_safe_and_hold
-from dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, is_allowed, resolve_spans
-import dlp_headroom_addon
-from dlp_headroom_addon import (
+from agent_dlp.dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
+from agent_dlp.dlp.prose import extract_prose_segments
+from agent_dlp.dlp.secrets import _scan_structured, scan_secrets
+from agent_dlp.dlp.sse import split_safe_and_hold
+from agent_dlp.dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, is_allowed, resolve_spans
+from agent_dlp.proxy import addon as dlp_headroom_addon
+from agent_dlp.proxy.addon import (
     DLP,
     DLPStats,
     MAX_BODY,
@@ -77,13 +71,7 @@ from dlp_headroom_addon import (
     sanitize_request,
     _scan_uncommitted,
 )
-import stack
-from stack import format_dlp_stats, format_headroom_stats
-from stack_state import Phase, StackState, read_state, write_state
-import runtime_config
-import service_runner
-from scripts import repo_map, select_tests
-from route_registry import (
+from agent_dlp.proxy.routes import (
     DEFAULT_ROUTES,
     AgentSpec,
     AmbiguousRouteError,
@@ -92,15 +80,26 @@ from route_registry import (
     RouteSpec,
     load_route_registry,
 )
-from runtime_config import (
-    DEFAULT_CONFIG, ENV_KEYS, SNAPSHOT_ENV, ConfigError, Mode, VaultScope, child_runtime_config, load_runtime_config,
-)
-from session_scope import (
+from agent_dlp.proxy.session import (
     clear_sessions, create_session, delete_session, session_exists, sessions_dir, verify_proxy_authorization,
 )
+from agent_dlp.stack import manager as stack
+from agent_dlp.stack import runner as service_runner
+from agent_dlp.stack.manager import format_dlp_stats, format_headroom_stats
+from agent_dlp.stack.state import Phase, StackState, read_state, write_state
+from benchmarks import accuracy
+from benchmarks.corpus import build_corpus, corpus_manifest
+from benchmarks.coding_fidelity import parse_tool, run_task, summarize
+from benchmarks.coding_tasks import TASKS, grade, respond
+import benchmarks.runner as benchmark_runner
+from benchmarks.token_cache import Session, loopback_session
+from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction, shared_prefix
+from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_contract
+from benchmarks.regression import assess_timing, run_smoke, smoke_result
+from scripts import quality_gate, repo_map, select_tests
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class AgentCliTests(unittest.TestCase):
@@ -223,7 +222,7 @@ class AgentCliTests(unittest.TestCase):
                 self._assert_stack_stats_error(1, "unreadable or corrupt", "--json")
 
     def _run_stack_stats(self, *args: str) -> None:
-        with patch.object(sys, "argv", [str(ROOT / "stack.py"), "stats", *args]):
+        with patch.object(sys, "argv", [str(ROOT / "src" / "agent_dlp" / "stack" / "manager.py"), "stats", *args]):
             run_path(sys.argv[0], run_name="__main__")
 
     def _assert_stack_stats_error(self, code: int, message: str, *args: str) -> None:
@@ -375,21 +374,19 @@ class AgentCliTests(unittest.TestCase):
                 copyfile(ROOT / name, root / name)
             python = root / ".venvs/runtime/bin/python"
             python.parent.mkdir(parents=True)
-            python.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nif [[ "$2" == run ]]; then exit 27; fi\n')
+            python.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nif [[ "$3" == run ]]; then exit 27; fi\n')
             python.chmod(0o755)
             self._check_bash_launcher(bash, root, ["install-wrappers.sh", "--bin-dir", "wrapper bin", "--no-path-update"], 0)
             version = self._check_bash_launcher(bash, root, ["wrapper bin/agent-dlp", "--version"], 0)
-            self.assertEqual(version[1:], ["--version"])
-            self.assertTrue(version[0].endswith("/agent_dlp.py"))
+            self.assertEqual(version, ["-m", "agent_dlp", "--version"])
             args = ["--", "two words", "zażółć", ""]
             for agent in ("codex", "claude"):
                 with self.subTest(agent=agent):
                     lines = self._check_bash_launcher(bash, root, [f"wrapper bin/safe-{agent}", *args], 27)
-                    self.assertTrue(lines[0].endswith("/agent_dlp.py"))
-                    self.assertEqual(lines[1:], ["run", "--legacy-wrapper", agent, "--", *args])
+                    self.assertEqual(lines, ["-m", "agent_dlp", "run", "--legacy-wrapper", agent, "--", *args])
                     cmd = root / "wrapper bin" / f"safe-{agent}.cmd"
                     if cmd.is_file():
-                        self.assertIn(f'\\agent_dlp.py" run --legacy-wrapper {agent} -- %*', cmd.read_text())
+                        self.assertIn(f'-m agent_dlp run --legacy-wrapper {agent} -- %*', cmd.read_text())
 
     def _check_bash_launcher(
         self, bash: str, root: Path, command: list[str], status: int,
@@ -566,7 +563,7 @@ class LocalScannerTests(unittest.TestCase):
                 self.assertIn("[REDACTED:PROJECT]", self._invoke(*options, "--dlp-policy-file", str(policy), *command, data=data)[1])
 
     def test_prose_policy_allow_terms_and_local_loading(self) -> None:
-        with tempfile.TemporaryDirectory() as folder, patch("dlp.prose.ProseNerScanner") as prose:
+        with tempfile.TemporaryDirectory() as folder, patch("agent_dlp.dlp.prose.ProseNerScanner") as prose:
             path = Path(folder) / "policy.toml"
             path.write_text('allow_terms = ["Allowed Name"]\n[prose_ner]\nenabled = true', encoding="utf-8")
             prose.return_value.scan.return_value = [Span(0, 12, "PERSON", PRIO_PROSE)]
@@ -625,15 +622,15 @@ class LocalScannerTests(unittest.TestCase):
 
     def test_standalone_subprocess_has_no_proxy_dependencies(self) -> None:
         script = (
-            "import sys, agent_dlp; "
-            "status = agent_dlp.main(); "
-            "assert not {'stack', 'diagnostics', 'psutil', 'mitmproxy'} & sys.modules.keys(); "
+            "import sys; from agent_dlp import cli; "
+            "status = cli.main(); "
+            "assert not {'agent_dlp.stack', 'agent_dlp.stack.manager', 'agent_dlp.diagnostics', 'psutil', 'mitmproxy'} & sys.modules.keys(); "
             "sys.exit(status)"
         )
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "-fixture"
             path.write_bytes("\ufeffżółć\r\n".encode())
-            env = dict(os.environ, PYTHONPATH=str(ROOT))
+            env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
             env.pop("DLP_CONFIG_FILE", None)
             result = run(  # noqa: S603
                 [sys.executable, "-S", "-c", script, "--ca-dir", "unused", "sanitize", "--", path.name],
@@ -1360,7 +1357,7 @@ class LifecycleTests(unittest.TestCase):
                 state_file.write_text(bad, encoding="utf-8")
                 with self.assertRaises(stack.StateError):
                     read_state(state_file)
-            with patch.object(Path, "replace", side_effect=[PermissionError, None]), patch("stack_state.time.sleep"):
+            with patch.object(Path, "replace", side_effect=[PermissionError, None]), patch("agent_dlp.stack.state.time.sleep"):
                 write_state(state_file, StackState(config="ok"))
 
             self.assertEqual(agent_dlp._npm_command(root / "missing.cmd"), [])
@@ -1454,7 +1451,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(diagnostics._response_echo(mock_services, cast(Any, case), "sse"), ("hello", "world"))
             self.assertIsNone(diagnostics._response_echo(mock_services, cast(Any, case), "json"))
             self.assertIsNone(diagnostics._response_echo(mock_services, cast(Any, case), "json"))
-            with patch("test_integration.CANARY", "CANARY"):
+            with patch("tests.test_integration.CANARY", "CANARY"):
                 self.assertEqual(diagnostics._forwarded(mock_services, "/v1/responses", 0, Mode.COMBINED), (True, 1))
                 self.assertEqual(diagnostics._forwarded(mock_services, "/other", 0, Mode.COMBINED), (False, 1))
                 self.assertEqual(diagnostics._restoration(Mode.COMPRESSION_ONLY, True, ("CANARY",)).status, "not_applicable")
@@ -1605,10 +1602,10 @@ class TransportTests(unittest.TestCase):
         payload = {"arguments": json.dumps({"key": token}), "other": token}
         expected = sse_module.dump(restore_json(payload, {token: original}))
         body = json.dumps(payload).encode()
-        with patch("dlp_headroom_addon.MAX_RESTORED_BYTES", len(expected)):
+        with patch("agent_dlp.proxy.addon.MAX_RESTORED_BYTES", len(expected)):
             restored, result = dlp_headroom_addon._restore_response_body(body, "identity", "application/json", {token: original})
             self.assertEqual((restored, result.placeholders), (expected, 2))
-        with patch("dlp_headroom_addon.MAX_RESTORED_BYTES", len(expected) - 1), self.assertRaises(sse_module.OutputLimit):
+        with patch("agent_dlp.proxy.addon.MAX_RESTORED_BYTES", len(expected) - 1), self.assertRaises(sse_module.OutputLimit):
             dlp_headroom_addon._restore_response_body(body, "identity", "application/json", {token: original})
 
     def test_restoration_capacity_recovers_after_overload(self) -> None:
@@ -1631,7 +1628,7 @@ class TransportTests(unittest.TestCase):
         mapping = {token: "x" * (limit // 2)}
         tracemalloc.start()
         try:
-            with patch("dlp_headroom_addon.MAX_RESTORED_BYTES", limit), self.assertRaises(sse_module.OutputLimit):
+            with patch("agent_dlp.proxy.addon.MAX_RESTORED_BYTES", limit), self.assertRaises(sse_module.OutputLimit):
                 dlp_headroom_addon._restore_response_body(raw, "identity", "application/json", mapping)
             _, peak = tracemalloc.get_traced_memory()
             self.assertLess(peak, 8 * limit)
@@ -1646,7 +1643,7 @@ class TransportTests(unittest.TestCase):
             message = FakeMessage(gzip.compress(wire), {"content-type": "text/event-stream", "content-encoding": "gzip"})
             flow = FakeFlow(response=message)
             addon.mappings[flow.id] = {token: "synthetic" * 20}
-            with patch("dlp.sse.MAX_RESTORED_BYTES", len(wire)):
+            with patch("agent_dlp.dlp.sse.MAX_RESTORED_BYTES", len(wire)):
                 asyncio.run(addon.response(cast(HTTPFlow, flow)))
             response = cast(HTTPFlow, flow).response
             assert response is not None
@@ -1659,7 +1656,7 @@ class TransportTests(unittest.TestCase):
         data = b'data: {"text":"fixture"}\n\n'
         end = b"data: [DONE]\n\n"
         for split in range(1, len(data + end)):
-            with patch("dlp.sse.MAX_RESTORED_BYTES", len(data + end) - 1):
+            with patch("agent_dlp.dlp.sse.MAX_RESTORED_BYTES", len(data + end) - 1):
                 stream = SSE({}, require_terminal=True)
             wire = data + end
             result = stream(wire[:split]) + stream(wire[split:]) + stream(b"")
@@ -2020,7 +2017,7 @@ class DlpHookTests(unittest.TestCase):
         response.stream = stream
         flow = cast(HTTPFlow, FakeFlow(response=response))
         addon.mappings[flow.id] = {}
-        with patch("dlp.sse.MAX_BODY", len(frame)), self.assertLogs("ai-dlp"):
+        with patch("agent_dlp.dlp.sse.MAX_BODY", len(frame)), self.assertLogs("ai-dlp"):
             self.assertIn(b"synthetic fixture", stream(frame))
             failed = stream(frame + overflow)
             self.assertIn(b"synthetic fixture", failed)
@@ -2273,7 +2270,7 @@ class DlpHookTests(unittest.TestCase):
                     mapping = {"[REDACTED_SECRET_1]": "synthetic fixture"}
                     with (
                         patch.object(addon.scanner, "sanitize", return_value=({"input": transformed}, mapping)),
-                        patch("dlp_headroom_addon.MAX_BODY", 64),
+                        patch("agent_dlp.proxy.addon.MAX_BODY", 64),
                     ):
                         flow, destinations, downstream = self._run_http_request(addon, body)
                     self.assertEqual((destinations, downstream), ([], []))
@@ -2311,7 +2308,7 @@ class DlpHookTests(unittest.TestCase):
                 return b"{}", mapping, 2
 
             real_to_thread = asyncio.to_thread
-            with patch("dlp_headroom_addon.asyncio.to_thread", new=finish_scan):
+            with patch("agent_dlp.proxy.addon.asyncio.to_thread", new=finish_scan):
                 request = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
                 worker = await asyncio.wait_for(started, timeout=2)
                 request.cancel()
@@ -2358,7 +2355,7 @@ class DlpHookTests(unittest.TestCase):
             parent = Path(folder) / "not-a-directory"
             parent.touch()
             addon = DLP(parent / "stats.json")
-            with patch("dlp_headroom_addon.Scanner", return_value=Scanner(Policy())), self.assertLogs("ai-dlp") as logs:
+            with patch("agent_dlp.proxy.addon.Scanner", return_value=Scanner(Policy())), self.assertLogs("ai-dlp") as logs:
                 addon.running()
                 flow, destinations, downstream = self._run_http_request(addon, json.dumps({"input": secret}).encode())
                 self.assertEqual(destinations, [("127.0.0.1", 8782)])
@@ -2380,7 +2377,7 @@ class DlpHookTests(unittest.TestCase):
             with self.assertLogs("ai-dlp") as logs:
                 with patch.object(Path, "replace", side_effect=InterruptedError("synthetic private diagnostic")):
                     stats.record_request({"[REDACTED_SECRET_1]": "synthetic fixture"})
-                with patch("dlp_headroom_addon.json.dumps", side_effect=TypeError("synthetic private diagnostic")):
+                with patch("agent_dlp.proxy.addon.json.dumps", side_effect=TypeError("synthetic private diagnostic")):
                     stats.record_outcome("blocked")
             self.assertEqual(path.read_bytes(), previous)
             self.assertEqual(list(path.parent.iterdir()), [path])
@@ -2610,7 +2607,7 @@ class DlpHookTests(unittest.TestCase):
                     raise PermissionError("locked")
                 return real_replace(self_path, target)
 
-            with patch.object(Path, "replace", autospec=True, side_effect=flaky_replace), patch("dlp_headroom_addon.time.sleep"):
+            with patch.object(Path, "replace", autospec=True, side_effect=flaky_replace), patch("agent_dlp.proxy.addon.time.sleep"):
                 stats.record_outcome("blocked")
             self.assertEqual(attempts, 3)
             self.assertEqual(json.loads(stats.path.read_text(encoding="utf-8"))["blocked"], 1)
@@ -2769,7 +2766,7 @@ class DlpHookTests(unittest.TestCase):
 
         coll_vault = SessionVault(max_entries=4, key=b"c" * 32)
         digests = [b"\xaa" * 32, b"\xaa" * 32, b"\xbb" * 32, b"\xbb" * 32, b"\xcc" * 32]
-        with patch("dlp.engine.hmac.digest", side_effect=digests):
+        with patch("agent_dlp.dlp.engine.hmac.digest", side_effect=digests):
             first = coll_vault.resolve("SECRET", "one", {})
             coll_vault.commit({first: "one"})
             second = coll_vault.resolve("SECRET", "two", {})
@@ -2792,7 +2789,7 @@ class DlpHookTests(unittest.TestCase):
             await release.wait()
             return fn(*args)
 
-        with patch("dlp_headroom_addon.asyncio.to_thread", new=slow_scan):
+        with patch("agent_dlp.proxy.addon.asyncio.to_thread", new=slow_scan):
             req_task = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
             worker = await asyncio.wait_for(started, timeout=2)
             req_task.cancel()
@@ -2829,7 +2826,7 @@ class DlpHookTests(unittest.TestCase):
                 flow_id="f-413-out",
                 request=FakeRequest(content=b'{"i":"sk-test3333333333abcdefghij"}'),
             )
-            with patch("dlp_headroom_addon.MAX_BODY", 42):
+            with patch("agent_dlp.proxy.addon.MAX_BODY", 42):
                 asyncio.run(addon.request(cast(HTTPFlow, big_out)))
             self.assertEqual(big_out.response.status_code, 413)
 
@@ -2839,7 +2836,7 @@ class DlpHookTests(unittest.TestCase):
                     content=b'{"input":"sk-test4444444444abcdefghij and sk-test5555555555abcdefghij"}',
                 ),
             )
-            with patch("dlp.engine.MAX_MAPPINGS", 1), patch.object(addon.scanner, "vault", addon.scanner.vault):
+            with patch("agent_dlp.dlp.engine.MAX_MAPPINGS", 1), patch.object(addon.scanner, "vault", addon.scanner.vault):
                 asyncio.run(addon.request(cast(HTTPFlow, too_many)))
             self.assertEqual(too_many.response.status_code, 422)
             self.assertEqual(MAX_MAPPINGS, 8192)
@@ -3173,7 +3170,7 @@ class DlpHookTests(unittest.TestCase):
                 f1 = FakeFlow(flow_id="f-a1", request=FakeRequest(content=body))
                 f2 = FakeFlow(flow_id="f-a2", request=FakeRequest(content=body))
                 f3 = FakeFlow(flow_id="f-a3", request=FakeRequest(content=body))
-                with patch("dlp_headroom_addon._scan_uncommitted", side_effect=blocked_scan):
+                with patch("agent_dlp.proxy.addon._scan_uncommitted", side_effect=blocked_scan):
                     t1 = asyncio.create_task(addon.request(cast(HTTPFlow, f1)))
                     await asyncio.to_thread(entered.wait, 5)
                     t2 = asyncio.create_task(addon.request(cast(HTTPFlow, f2)))
@@ -3406,12 +3403,12 @@ class CodeFirstScannerTests(unittest.TestCase):
 
     def test_clean_code_corpus_zero_false_positives(self):
         corpus_files = [
-            ROOT / "dlp_headroom_addon.py",
-            ROOT / "stack.py",
-            ROOT / "quality_gate.py",
+            ROOT / "src" / "agent_dlp" / "proxy" / "addon.py",
+            ROOT / "src" / "agent_dlp" / "stack" / "manager.py",
+            ROOT / "scripts" / "quality_gate.py",
             ROOT / "pyproject.toml",
             ROOT / "README.md",
-            *sorted((ROOT / "dlp").glob("*.py")),
+            *sorted((ROOT / "src" / "agent_dlp" / "dlp").glob("*.py")),
         ]
         for path in corpus_files:
             with self.subTest(file=path.name):
@@ -3503,7 +3500,12 @@ class CodeFirstScannerTests(unittest.TestCase):
 
         clean_sources = "\n".join(
             (ROOT / name).read_text(encoding="utf-8")
-            for name in ("dlp_headroom_addon.py", "stack.py", "quality_gate.py", "agent_dlp.py")
+            for name in (
+                "src/agent_dlp/proxy/addon.py",
+                "src/agent_dlp/stack/manager.py",
+                "scripts/quality_gate.py",
+                "src/agent_dlp/cli.py",
+            )
         )
         clean_200k = (clean_sources * ((200_000 // len(clean_sources)) + 1))[:200_000]
         structured_start = time.perf_counter()
@@ -4453,7 +4455,7 @@ class PolicyLoadingTests(unittest.TestCase):
             load_policy(Path("private-path"))
 
     def test_example_policy_file_matches_current_schema(self) -> None:
-        example_path = Path(__file__).resolve().parent / "dlp-policy.example.toml"
+        example_path = ROOT / "dlp-policy.example.toml"
         loaded = load_policy(example_path)
         self.assertTrue(loaded.mask_private_ips)
         self.assertTrue(loaded.mask_local_usernames)
@@ -5176,10 +5178,10 @@ class RepositoryToolTests(unittest.TestCase):
             for entry in ("bad toml", '[impact]\n"x" = []', '[impact]\n"x" = ["NonexistentTests"]'):
                 with self.subTest(entry=entry), self.assertRaises(ValueError):
                     mapping.write_text(entry, encoding="utf-8")
-                    select_tests.load_impact(mapping, ROOT / "test_dlp.py")
+                    select_tests.load_impact(mapping, ROOT / "tests" / "test_dlp.py")
             mapping.write_text('[impact]\n"x" = ["RepositoryToolTests.test_mapping_validates_selectors_and_syntax"]',
                                encoding="utf-8")
-            self.assertEqual(len(select_tests.load_impact(mapping, ROOT / "test_dlp.py")["x"]), 1)
+            self.assertEqual(len(select_tests.load_impact(mapping, ROOT / "tests" / "test_dlp.py")["x"]), 1)
 
     def test_known_paths_are_sorted_and_unknown_paths_widen_scope(self) -> None:
         impact = {"folder/": ("TransportTests.test_example", "TransportTests"), "folder/a": ("DlpHookTests",)}
@@ -5242,7 +5244,7 @@ class RepositoryToolTests(unittest.TestCase):
                 self.assertEqual(select_tests.run_plan(ROOT, plan, execute=True), 7)
             command = child.call_args.args[0]
             self.assertEqual(Path(command[0]).parents[1], ROOT / ".venvs/runtime")
-            self.assertEqual(command[2:], ["--quiet", "--case", "TransportTests"])
+            self.assertEqual(command[1:], ["-m", "tests.test_dlp", "--quiet", "--case", "TransportTests"])
 
     def test_ast_reports_locations_without_source_or_imports(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

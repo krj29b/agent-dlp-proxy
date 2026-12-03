@@ -95,6 +95,7 @@ jobs:
           fi
 
           uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" constraints/dlp.txt
+          uv pip install --offline --no-deps --python "$dlp_python" -e .
           if [[ "$(uname -s)-$(uname -m)" == "Linux-aarch64" ]]; then
             command -v shellcheck >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y shellcheck)
           fi
@@ -107,7 +108,7 @@ jobs:
           if [[ -x .venvs/quality/Scripts/python.exe ]]; then
             quality_python=.venvs/quality/Scripts/python.exe
           fi
-          "$quality_python" quality_gate.py
+          "$quality_python" scripts/quality_gate.py
 
       - name: Lint PowerShell scripts (Windows)
         if: runner.os == 'Windows'
@@ -144,7 +145,7 @@ jobs:
         shell: bash
         run: |
           git rev-parse HEAD
-          bash test_install.sh "${{ matrix.mode }}"
+          bash tests/test_install.sh "${{ matrix.mode }}"
 
   macos-clean-install:
     name: macOS clean-install tests
@@ -175,19 +176,19 @@ jobs:
         id: dlp-only
         working-directory: ${{ runner.temp }}/clean-install/dlp-only
         shell: bash
-        run: bash test_install.sh dlp-only
+        run: bash tests/test_install.sh dlp-only
       - name: Verify combined install and lifecycle
         id: combined
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         working-directory: ${{ runner.temp }}/clean-install/combined
         shell: bash
-        run: bash test_install.sh combined
+        run: bash tests/test_install.sh combined
       - name: Verify compression-only install and lifecycle
         id: compression-only
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         working-directory: ${{ runner.temp }}/clean-install/compression-only
         shell: bash
-        run: bash test_install.sh compression-only
+        run: bash tests/test_install.sh compression-only
 
   macos-clean-install-checks:
     # Keep the existing required status check names in Protect main.
@@ -228,10 +229,11 @@ jobs:
           uv venv --python 3.12 .venvs/runtime
           uv venv --python 3.11 .venvs/headroom
           uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/runtime/bin/python constraints/dlp.txt
+          uv pip install --offline --no-deps --python .venvs/runtime/bin/python -e .
           uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/headroom/bin/python constraints/headroom.txt
 
       - name: Verify the loopback pipeline
-        run: .venvs/runtime/bin/python test_integration.py
+        run: .venvs/runtime/bin/python -m tests.test_integration
 
   dependency-audit:
     name: Dependency audit (${{ matrix.profile }})
@@ -279,7 +281,7 @@ jobs:
 
       - name: Audit installed dependencies
         shell: bash
-        run: .venvs/quality/bin/python quality_gate.py --audit-runtime "$AUDIT_RUNTIME"
+        run: .venvs/quality/bin/python scripts/quality_gate.py --audit-runtime "$AUDIT_RUNTIME"
 
       - name: Retain dependency evidence
         if: always()
@@ -342,13 +344,13 @@ jobs:
           (cd dist && sha256sum --check SHA256SUMS)
           tar -xzf dist/*.tar.gz
           cd agent-dlp-proxy-*/
-          bash test_install.sh combined
+          bash tests/test_install.sh combined
           uv venv --python 3.12 "$RUNNER_TEMP/wheel-env"
           python="$RUNNER_TEMP/wheel-env/bin/python"
           uv pip sync --require-hashes --only-binary :all: --strict --python "$python" constraints/dlp.txt
           uv pip install --offline --no-deps --python "$python" "$RUNNER_TEMP"/dist/*.whl
           uv pip check --python "$python"
-          "$python" -I -c 'from dlp.engine import Scanner; Scanner()'
+          "$python" -I -c 'from agent_dlp.dlp.engine import Scanner; Scanner()'
       - name: Render draft release notes
         shell: bash
         run: |

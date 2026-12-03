@@ -15,10 +15,10 @@ import re
 from statistics import fmean
 from typing import TypedDict
 
-from dlp.engine import Scanner
-from dlp.policy import Policy
-from dlp.sse import restore_json
-from dlp.types import TOKEN
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.sse import restore_json
+from agent_dlp.dlp.types import TOKEN
 
 
 SCHEMA_VERSION = 1

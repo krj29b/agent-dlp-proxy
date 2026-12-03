@@ -4,8 +4,8 @@ from datetime import date
 import ipaddress
 import re
 
-from dlp.policy import Policy
-from dlp.types import PRIO_PII, Span
+from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.types import PRIO_PII, Span
 
 
 IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9_.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_.])")

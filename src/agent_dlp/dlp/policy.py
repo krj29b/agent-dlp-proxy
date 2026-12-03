@@ -9,10 +9,10 @@ import re
 import tomllib
 from typing import Any
 
-from dlp.types import PRIO_POLICY, Span
+from agent_dlp.dlp.types import PRIO_POLICY, Span
 
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[3]
 POLICY_FINGERPRINT_ENV = "_AGENT_DLP_POLICY_FINGERPRINT"
 DEFAULT_ALLOW_TERMS = frozenset(
     word.lower()

@@ -15,7 +15,7 @@ if [[ ! -x $python ]]; then
 fi
 
 # The gate checks the working tree, so unstaged edits are included in the result.
-if ! "$python" quality_gate.py; then
-    printf 'pre-commit: quality_gate.py failed. Fix the reported issues and commit again.\n' >&2
+if ! "$python" scripts/quality_gate.py; then
+    printf 'pre-commit: scripts/quality_gate.py failed. Fix the reported issues and commit again.\n' >&2
     exit 1
 fi

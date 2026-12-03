@@ -4,14 +4,14 @@
 
 `agent-dlp-proxy` is a local code-first DLP and token-compression proxy stack for CLI coding agents (`codex`, `claude`):
 
-- `dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`) plus optional Layer 4 prose NER (`prose.py`).
-- `dlp_headroom_addon.py` — mitmproxy addon routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders.
-- `stack.py` — cross-platform lifecycle manager (`start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google).
-- `agent_dlp.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI, Bash entry point, and PATH wrapper installer.
-- `test_dlp.py` — test suite (transport, mock mitmproxy hooks, canary round-trips, clean-code false positives, policy, ReDoS latency, benchmark harness).
+- `src/agent_dlp/dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`, `local.py`) plus optional Layer 4 prose NER (`prose.py`).
+- `src/agent_dlp/proxy/` — mitmproxy addon (`addon.py`) routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders, plus `routes.py` and `session.py`.
+- `src/agent_dlp/stack/` — cross-platform lifecycle manager (`manager.py`: `start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google), plus `state.py` and `runner.py`.
+- `src/agent_dlp/cli.py`, `src/agent_dlp/config.py`, `src/agent_dlp/diagnostics.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI (`python -m agent_dlp`), runtime configuration, diagnostics, Bash entry point, and PATH wrapper installer.
+- `tests/` — test suites (`tests/test_dlp.py`, `tests/test_integration.py`, `tests/test_install.sh`).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venvs/runtime/bin/python -m benchmarks.runner`).
 - `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/` and `.specs/proposals/{pending,accepted}/`.
-- `quality_gate.py` — pre-commit quality gate runner.
+- `scripts/quality_gate.py` — pre-commit quality gate runner.
 
 Environments:
 - `.venvs/runtime` (Python 3.12+): runtime environment (`mitmproxy`, `psutil`, `certifi`, optional `--extra prose`).
@@ -24,9 +24,9 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 
 - **Typing**: Annotate all new and modified function/method parameters, return types, and public attributes. Use modern built-in generics (`list[str]`, `dict[str, Any]`, `tuple[int, ...]`), union syntax (`X | None`), `collections.abc` (`Callable`, `Iterable`, `Mapping`, `Sequence`), parameterized regex types (`re.Pattern[str]`, `re.Match[str]`), and PEP 695 `type` aliases / generic syntax where appropriate. Avoid legacy `typing.Optional`, `typing.Union`, `typing.List`, `typing.Dict`, and `typing.Tuple`.
 - **Modern stdlib idioms**: Prefer `@dataclass(frozen=True)` for immutable value objects, `pathlib.Path` over `os.path`, `tomllib` for TOML, and `match`/structural patterns only when clearer than simple dispatch.
-- **Zero-ML default path**: Keep default scanning layers (`dlp/` excluding `dlp/prose.py`) strictly on the Python 3.12+ standard library so startup stays instant and dependency-free.
+- **Zero-ML default path**: Keep default scanning layers (`src/agent_dlp/dlp/` excluding `src/agent_dlp/dlp/prose.py`) strictly on the Python 3.12+ standard library so startup stays instant and dependency-free.
 - **Simplicity & structure**: Keep every function/method at cyclomatic complexity `CC <= 10` (decompose into small, cohesive helpers) and leave zero dead code (`unref`).
-- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/adr/ADR-005-deterministic-session-placeholders.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `test_dlp.py`.
+- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/adr/ADR-005-deterministic-session-placeholders.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `tests/test_dlp.py`.
 
 ## Workflow & testing
 
@@ -36,7 +36,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - Check `.specs/` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`, `status.md`), and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
 - **Protect local untracked workspaces**: Never run destructive untracked cleanups (`git clean -f`, `git clean -fd`, `git clean -fdx`) and never delete `.specs/` or `.build/` (they are gitignored local state with no Git history).
 - Run tests via `.venvs/runtime`:
-  - `.venvs/runtime/bin/python test_dlp.py` (Windows: `.venvs/runtime/Scripts/python.exe test_dlp.py`)
+  - `.venvs/runtime/bin/python -m tests.test_dlp` (Windows: `.venvs/runtime/Scripts/python.exe -m tests.test_dlp`)
   - Add `--transport-only` for fast transport/hook checks.
   - Use repeatable `--case Class` or `--case Class.test_method` for isolated test runs.
 - Start repository discovery with [the architecture map](docs/architecture-map.md) and the `architecture-navigation` skill.
@@ -53,46 +53,45 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 
 # Quality checks
 
-Before every commit, run `quality_gate.py` across the entire project. It must exit with code `0`. It enforces:
+Before every commit, run `scripts/quality_gate.py` across the entire project. It must exit with code `0`. It enforces:
 
 - **unref**: zero dead code
 - **Ruff** (`E4,E7,E9,F,B,S,UP,RUF,PTH,SIM,C4,PIE,ASYNC`, `--target-version py312`): zero violations
 - **Radon**: cyclomatic complexity `CC <= 10` for every block
 - **Pyright**: zero static type errors (`pyproject.toml` `[tool.pyright]`, Python 3.12)
 - **ShellCheck**: zero warnings/errors across `*.sh`
-- **Coverage**: `>= 85%` branch coverage on `dlp/` (excluding optional ML `dlp/prose.py`) and `dlp_headroom_addon.py`, and `>= 80%` across all configured coverage sources
+- **Coverage**: `>= 85%` branch coverage on `src/agent_dlp/dlp/` (excluding optional ML `src/agent_dlp/dlp/prose.py`) and `src/agent_dlp/proxy/addon.py`, and `>= 80%` across all configured coverage sources
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
 - **Repo hygiene**: required sensitive patterns in `.gitignore` and zero tracked secret/CA/log artifacts
 
-Run `.venvs/quality/bin/python quality_gate.py --audit` periodically to audit `.venvs/runtime` and `.venvs/headroom` with `pip-audit`, scan Git history and staged changes with Gitleaks when installed, and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the two runtime profiles separately and runs Gitleaks in the Linux x64 PR quality job.
+Run `.venvs/quality/bin/python scripts/quality_gate.py --audit` periodically to audit `.venvs/runtime` and `.venvs/headroom` with `pip-audit`, scan Git history and staged changes with Gitleaks when installed, and check `*.ps1` with `PSScriptAnalyzer` if installed on Windows. CI audits the two runtime profiles separately and runs Gitleaks in the Linux x64 PR quality job.
 
 Install the tools in a separate `.venvs/quality` environment using Python 3.12 (versions pinned in `pyproject.toml` under `[dependency-groups].dev`).
 
 ```bash
 uv venv --python 3.12 .venvs/quality
 uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/quality/bin/python constraints/quality.txt
-.venvs/quality/bin/python quality_gate.py
+.venvs/quality/bin/python scripts/quality_gate.py
 ```
 
 On Windows, use `.venvs/quality/Scripts/python.exe` in the installation and run commands.
 
 ## Exception register
 
-Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in this section. Update the corresponding entry in the same commit that adds, changes, or removes an exception. This applies to comments in code, configuration exclusions, and exceptions in `quality_gate.py`. For each exception, record the tool, the rule or threshold, the file and symbol or other exact scope, and the rationale (multiple identical inline occurrences in one file may be listed as separate rows or annotated with `(Nx)` in the Scope column). Before committing, verify that the register matches the code and configuration (`quality_gate.py` enforces this automatically).
+Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in this section. Update the corresponding entry in the same commit that adds, changes, or removes an exception. This applies to comments in code, configuration exclusions, and exceptions in `scripts/quality_gate.py`. For each exception, record the tool, the rule or threshold, the file and symbol or other exact scope, and the rationale (multiple identical inline occurrences in one file may be listed as separate rows or annotated with `(Nx)` in the Scope column). Before committing, verify that the register matches the code and configuration (`scripts/quality_gate.py` enforces this automatically).
 
 | Tool | Rule or threshold | Scope | Rationale |
 | --- | --- | --- | --- |
-| ruff | `E402` | `dlp_headroom_addon.py`, module imports (6x) | Ensures repository root is on `sys.path` before importing `dlp.*` when launched via `mitmdump -s` from another cwd. |
-| ruff | `S603` | `quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
-| ruff | `S603` | `stack.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
-| ruff | `S603` | `agent_dlp.py`, `_run_agent` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |
-| ruff | `S101,S105,S106` | `test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
-| ruff | `S603` | `test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
-| ruff | `S603` | `test_dlp.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
-| ruff | `S603` | `test_dlp.py`, `RepositoryToolTests._fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
+| ruff | `S603` | `scripts/quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
+| ruff | `S603` | `src/agent_dlp/stack/manager.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
+| ruff | `S603` | `src/agent_dlp/cli.py`, `_run_agent` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |
+| ruff | `S101,S105,S106` | `tests/test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
+| ruff | `S603` | `tests/test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
+| ruff | `S603` | `tests/test_dlp.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
+| ruff | `S603` | `tests/test_dlp.py`, `RepositoryToolTests._fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
 | ruff | `S603` | `scripts/select_tests.py`, `_git` | Runs fixed Git operations without a shell. The user-supplied ref is verified as a commit with option parsing disabled. |
 | ruff | `S603` | `scripts/select_tests.py`, `run_plan` | Runs the repository test runner through the project runtime with validated test selectors and no shell. |
-| unref | `unused-method` | `test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
-| unref | `unused-method` | `test_integration.py`, `IntegrationDLP.server_connect` | mitmproxy dispatches the fixture hook by name to connect to the loopback TLS provider. |
+| unref | `unused-method` | `tests/test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
+| unref | `unused-method` | `tests/test_integration.py`, `IntegrationDLP.server_connect` | mitmproxy dispatches the fixture hook by name to connect to the loopback TLS provider. |
 
 Radon and Pyright currently have no exceptions.

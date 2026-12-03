@@ -18,13 +18,13 @@ from typing import Any, Literal, cast
 
 from mitmproxy.http import Headers, HTTPFlow, Request, Response
 
-from dlp.engine import MAX_CACHE, MAX_SESSION_MAPPINGS, Scanner
-from dlp.policy import Policy
-from dlp.sse import MAX_BODY, SSE, dump, restore_json
-from dlp_headroom_addon import DLP, MAX_RECENT_EVENTS
-import service_runner
-import stack
-from stack_state import Phase, StackState, read_state, write_state
+from agent_dlp.dlp.engine import MAX_CACHE, MAX_SESSION_MAPPINGS, Scanner
+from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.sse import MAX_BODY, SSE, dump, restore_json
+from agent_dlp.proxy.addon import DLP, MAX_RECENT_EVENTS
+from agent_dlp.stack import manager as stack
+from agent_dlp.stack import runner as service_runner
+from agent_dlp.stack.state import Phase, StackState, read_state, write_state
 
 
 SCHEMA_VERSION = 1

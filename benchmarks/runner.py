@@ -12,9 +12,9 @@ import time
 from typing import Any, Literal
 
 from benchmarks.corpus import Workload, build_corpus, corpus_manifest
-from dlp.engine import Scanner
-from dlp.policy import Policy
-from dlp.sse import SSE
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.sse import SSE
 
 
 ROOT = Path(__file__).resolve().parent.parent

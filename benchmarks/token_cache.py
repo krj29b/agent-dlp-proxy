@@ -15,8 +15,8 @@ from typing import Any
 
 from benchmarks.runner import ROOT, git_head_sha
 from benchmarks.token_metrics import ESTIMATOR, prompt_units, read_usage, reduction, shared_prefix
-from runtime_config import Mode
-from test_integration import CANARY, MockProvider, ProviderCase, provider_cases, running_stack
+from agent_dlp.config import Mode
+from tests.test_integration import CANARY, MockProvider, ProviderCase, provider_cases, running_stack
 
 
 WORKLOAD_REVISION = 1

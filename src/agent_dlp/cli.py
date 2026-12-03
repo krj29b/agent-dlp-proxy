@@ -13,14 +13,14 @@ import sys
 import tomllib
 from typing import Never
 
-from dlp.engine import Scanner
-from dlp.local import (
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.local import (
     ScanReport, UnsupportedInputError, error_report, format_scan_report, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
 )
-from dlp.policy import PolicyError, load_policy
-from runtime_config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RuntimeConfig, VaultScope, load_runtime_config, local_policy_path
-from session_scope import SessionCredentials, create_session, delete_session
+from agent_dlp.dlp.policy import PolicyError, load_policy
+from agent_dlp.config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RuntimeConfig, VaultScope, load_runtime_config, local_policy_path
+from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session
 
 
 NPM_TARGET = re.compile(
@@ -151,7 +151,7 @@ def _launcher_session(config: RuntimeConfig) -> Iterator[SessionCredentials | No
 
 
 def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig, *, legacy_wrapper: bool) -> int:
-    import stack
+    from agent_dlp.stack import manager as stack
 
     command = _agent_command(agent)
     if legacy_wrapper and not config.mode.dlp_enabled:
@@ -185,7 +185,7 @@ def _child_exit_status(returncode: int) -> int:
 
 
 def _show_status(config: RuntimeConfig, json_output: bool) -> None:
-    import stack
+    from agent_dlp.stack import manager as stack
 
     report = stack.status(config)
     if json_output:
@@ -221,12 +221,12 @@ def _inspect_config(args: argparse.Namespace, config: RuntimeConfig) -> int:
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
     if args.command == "doctor":
-        from diagnostics import doctor
+        from agent_dlp.diagnostics import doctor
 
         return doctor(
             config_file=args.config_file, overrides=overrides, protocol_probe=args.protocol_probe, json_output=args.json,
         )
-    import stack
+    from agent_dlp.stack import manager as stack
 
     if args.command == "stats":
         stack.validate_stats_options(args.watch, args.recent, args.json)
@@ -328,7 +328,7 @@ def _run_local(args: argparse.Namespace) -> int:
 
 
 def _run_stack(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    import stack
+    from agent_dlp.stack import manager as stack
 
     try:
         return _dispatch(args, parser)

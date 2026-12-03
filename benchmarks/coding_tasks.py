@@ -9,7 +9,7 @@ import runpy
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from test_integration import CANARY, PLACEHOLDER
+from tests.test_integration import CANARY, PLACEHOLDER
 
 
 REVISION = 1

@@ -21,7 +21,7 @@ import tomllib
 from typing import Any, Literal
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = ROOT / "pyproject.toml"
 TOOL_CONFIG: dict[str, Any] = tomllib.loads(PYPROJECT.read_text(encoding="utf-8")).get("tool", {})
 GATE_CONFIG: dict[str, Any] = TOOL_CONFIG.get("quality-gate", {})
@@ -274,7 +274,11 @@ def _run_pyright(pyright: str) -> bool:
 
 def _run_shellcheck(shellcheck: str) -> bool:
     print("\n[ShellCheck] *.sh", flush=True)
-    scripts = sorted(str(path.relative_to(ROOT)) for base in (ROOT, ROOT / "scripts") for path in base.glob("*.sh"))
+    scripts = sorted(
+        str(path.relative_to(ROOT))
+        for base in (ROOT, ROOT / "scripts", ROOT / "tests")
+        for path in base.glob("*.sh")
+    )
     scripts += sorted(str(path.relative_to(ROOT)) for path in (ROOT / ".githooks").glob("*") if path.is_file())
     if not scripts:
         print("PASS: no shell scripts found")
@@ -365,15 +369,18 @@ def _run_branch_coverage() -> bool:
     cov_file = ROOT / ".coverage.quality-gate"
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{quality_site}{os.pathsep}{existing_pp}" if existing_pp else quality_site
+    extra_paths = [quality_site, str(ROOT / "src")]
+    if existing_pp:
+        extra_paths.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(extra_paths)
     env["COVERAGE_FILE"] = str(cov_file)
     try:
         ran = _passed_proc(run(
-            [str(runtime_py), "-m", "coverage", "run", f"--rcfile={PYPROJECT}", "test_dlp.py"],
+            [str(runtime_py), "-m", "coverage", "run", f"--rcfile={PYPROJECT}", "-m", "tests.test_dlp"],
             capture=True, env=env,
         ))
         if not ran:
-            print("FAIL: test_dlp.py failed under coverage", file=sys.stderr)
+            print("FAIL: tests/test_dlp.py failed under coverage", file=sys.stderr)
             return False
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
@@ -383,7 +390,7 @@ def _run_branch_coverage() -> bool:
                 "Core DLP and addon",
                 MIN_CORE_BRANCH_COVERAGE,
                 tmp_path / "core.json",
-                include="dlp/*,dlp_headroom_addon.py",
+                include="src/agent_dlp/dlp/*,src/agent_dlp/proxy/addon.py",
             )
             total_ok = _check_branch_scope(
                 runtime_py,
@@ -398,31 +405,34 @@ def _run_branch_coverage() -> bool:
         cov_file.unlink(missing_ok=True)
 
 
-def _file_top_imports(path: Path) -> list[tuple[int, str]]:
+def _file_imports(path: Path) -> list[tuple[int, str]]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            found.extend((node.lineno, alias.name.split(".", 1)[0]) for alias in node.names)
+            found.extend((node.lineno, alias.name) for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            found.append((node.lineno, node.module.split(".", 1)[0]))
+            found.append((node.lineno, node.module))
     return found
 
 
+def _is_allowed_dlp_import(module: str) -> bool:
+    return module.split(".", 1)[0] in sys.stdlib_module_names or module == "agent_dlp.dlp" or module.startswith("agent_dlp.dlp.")
+
+
 def check_import_boundaries() -> bool:
-    print("\n[Architecture] Zero-ML stdlib import boundary (dlp/)", flush=True)
-    allowed = sys.stdlib_module_names | {"dlp"}
+    print("\n[Architecture] Zero-ML stdlib import boundary (src/agent_dlp/dlp/)", flush=True)
     violations: list[str] = []
-    for path in sorted((ROOT / "dlp").glob("*.py")):
+    for path in sorted((ROOT / "src" / "agent_dlp" / "dlp").glob("*.py")):
         if path.name == "prose.py":
             continue
-        for lineno, module in _file_top_imports(path):
-            if module not in allowed:
-                violations.append(f"dlp/{path.name}:{lineno}: disallowed import '{module}'")
+        for lineno, module in _file_imports(path):
+            if not _is_allowed_dlp_import(module):
+                violations.append(f"src/agent_dlp/dlp/{path.name}:{lineno}: disallowed import '{module}'")
     for item in violations:
         print(f"FAIL: {item}")
     if not violations:
-        print("PASS: default dlp/ scanning layers import stdlib and dlp.* only")
+        print("PASS: default src/agent_dlp/dlp/ scanning layers import stdlib and agent_dlp.dlp.* only")
     return not violations
 
 

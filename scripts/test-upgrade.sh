@@ -47,7 +47,14 @@ EOF
 export UV_NO_CONFIG=1
 python=''
 installer=(bash install.sh --recreate --no-wrappers --skip-tests)
-trap 'if [[ -f logs/processes.json && -x "$python" ]]; then "$python" agent_dlp.py stop; fi' EXIT
+run_cli() {
+    if [[ -f agent_dlp.py ]]; then
+        "$python" agent_dlp.py "$@"
+    else
+        "$python" -m agent_dlp "$@"
+    fi
+}
+trap 'if [[ -f logs/processes.json && -x "$python" ]]; then run_cli stop; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -61,12 +68,12 @@ checkout_release() {
 
 check_ready() {
     local expected_version=$1 actual
-    actual=$("$python" agent_dlp.py --version)
+    actual=$(run_cli --version)
     if [[ ${actual%$'\r'} != "agent-dlp $expected_version" ]]; then
         printf 'Expected agent-dlp %s, got %s\n' "$expected_version" "$actual" >&2
         return 1
     fi
-    "$python" agent_dlp.py status --json | "$python" -c '
+    run_cli status --json | "$python" -c '
 import json, sys
 report = json.load(sys.stdin)
 actual = (report["state"], report["configured_mode"], report["protection"])
@@ -74,7 +81,7 @@ expected = ("READY", sys.argv[1], "enabled_on_mapped_routes")
 if actual != expected:
     raise SystemExit(f"Expected {expected!r}, got {actual!r}")
 ' "$mode"
-    "$python" agent_dlp.py doctor --protocol-probe --json
+    run_cli doctor --protocol-probe --json
 }
 
 check_preserved() {
@@ -113,28 +120,28 @@ test -s "$ca/mitmproxy-ca.pem"
 cp agent-dlp.toml dlp-policy.toml "$fixture/operator-routes.toml" "$fixture/expected/"
 cp -R "$ca" "$fixture/expected/"
 
-"$python" agent_dlp.py stop
+run_cli stop
 check_stopped
 checkout_release v0.2.0
 "${installer[@]}"
 check_ready 0.2.0
 check_preserved
 
-"$python" agent_dlp.py stop
+run_cli stop
 check_stopped
 checkout_release v0.1.0
 "${installer[@]}"
 check_ready 0.1.0
 check_preserved
 
-"$python" agent_dlp.py stop
+run_cli stop
 check_stopped
 checkout_release "$previous"
 "${installer[@]}"
 check_ready "${previous#v}"
 check_preserved
 
-"$python" agent_dlp.py stop
+run_cli stop
 check_stopped
 checkout_release "$candidate"
 fail_dependency_install
@@ -143,7 +150,7 @@ checkout_release "$previous"
 check_ready "${previous#v}"
 check_preserved
 
-"$python" agent_dlp.py stop
+run_cli stop
 check_stopped
 checkout_release "$candidate"
 version=$(uv run --no-project --python 3.12 -- python -Ic \
@@ -163,7 +170,10 @@ check_preserved
 "$python" -c '
 import sys, psutil
 from pathlib import Path
-from stack_state import read_state
+try:
+    from agent_dlp.stack.state import read_state
+except ImportError:
+    from stack_state import read_state
 for record in read_state(Path(sys.argv[1])).processes:
     try:
         process = psutil.Process(record["pid"])
@@ -173,6 +183,6 @@ for record in read_state(Path(sys.argv[1])).processes:
         pass
 ' "$fixture/processes-before-failure.json"
 
-"$python" agent_dlp.py stop
+run_cli stop
 check_stopped
 printf 'Upgrade and rollback qualification passed for %s.\n' "$mode"

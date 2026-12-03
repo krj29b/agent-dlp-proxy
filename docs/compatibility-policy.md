@@ -1,6 +1,6 @@
 # Compatibility, support, and deprecation policy
 
-This policy applies to `agent-dlp-proxy` 0.3.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
+This policy applies to `agent-dlp-proxy` 0.4.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
 ## Support levels
 
@@ -24,7 +24,7 @@ Only the latest release receives fixes. Security fixes follow [SECURITY.md](../S
 | macOS on Apple silicon (`macos-latest`) | Supported | Quality gate, clean install in all three modes, upgrade and rollback |
 | Windows x64 (`windows-latest`, Git Bash for installation) | Supported | Quality gate, clean install in all three modes, upgrade and rollback, PowerShell lint |
 | macOS on Intel, Windows on ARM64, other Unix systems | Best effort | No CI coverage |
-| Windows without Git Bash | Best effort | `agent_dlp.py` runs from PowerShell. `install.sh` and the shell wrappers require Bash. |
+| Windows without Git Bash | Best effort | `python -m agent_dlp` runs from PowerShell. `install.sh` and the shell wrappers require Bash. |
 
 The [CI workflow](../.github/workflows/ci.yml) lists these jobs. See the [installation qualification record](qualification/p1-qualification.md) for platform results.
 
@@ -60,9 +60,9 @@ The project does not pin or test specific `codex` or `claude` CLI versions. Supp
 
 **The project owns:**
 
-- The built-in routes in `route_registry.py` (`DEFAULT_ROUTES`) for the documented commercial API-key endpoints listed above, and the default agent allowlist (`codex`, `claude`).
+- The built-in routes in `src/agent_dlp/proxy/routes.py` (`DEFAULT_ROUTES`) for the documented commercial API-key endpoints listed above, and the default agent allowlist (`codex`, `claude`).
 - The route pack schema (`schema_version = 1`), its validation rules, and its safety limits: DNS host names only, no IP literals or `localhost`, HTTPS on port 443, at most 64 routes and 32 agents, path patterns of at most 256 characters, and files of at most 256 KiB.
-- The SSE and JSON envelopes that `dlp/sse.py` can restore. A provider whose stream framing differs from these envelopes needs a core parser change.
+- The SSE and JSON envelopes that `src/agent_dlp/dlp/sse.py` can restore. A provider whose stream framing differs from these envelopes needs a core parser change.
 
 **The operator owns:**
 

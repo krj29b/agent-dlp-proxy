@@ -10,12 +10,12 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from dlp.policy import PolicyError, load_policy
-from runtime_config import ConfigError, Mode, RuntimeConfig, load_runtime_config
-import stack
+from agent_dlp.dlp.policy import PolicyError, load_policy
+from agent_dlp.config import ConfigError, Mode, RuntimeConfig, load_runtime_config
+from agent_dlp.stack import manager as stack
 
 if TYPE_CHECKING:
-    from test_integration import ProviderCase, RunningStack
+    from tests.test_integration import ProviderCase, RunningStack
 
 
 type Transport = Literal["json", "sse"]
@@ -114,7 +114,7 @@ def _response_echo(services: RunningStack, case: ProviderCase, transport: Transp
 
 
 def _forwarded(services: RunningStack, path: str, before: int, mode: Mode) -> tuple[bool, int]:
-    from test_integration import CANARY, PLACEHOLDER
+    from tests.test_integration import CANARY, PLACEHOLDER
 
     requests = services.provider.requests()[before:]
     if len(requests) != 1 or requests[0][0] != path:
@@ -127,7 +127,7 @@ def _forwarded(services: RunningStack, path: str, before: int, mode: Mode) -> tu
 
 
 def _restoration(mode: Mode, forwarded: bool, echo: tuple[str, ...] | None) -> Diagnostic:
-    from test_integration import CANARY
+    from tests.test_integration import CANARY
 
     id = "PROBE_PLACEHOLDER_RESTORATION"
     if not mode.dlp_enabled:
@@ -159,7 +159,7 @@ def probe_route(services: RunningStack, case: ProviderCase, transport: Transport
 
 
 def _probe_sample(transport: Transport) -> ProviderCase:
-    from test_integration import CANARY, ProviderCase, provider_cases
+    from tests.test_integration import CANARY, ProviderCase, provider_cases
 
     source = provider_cases(CANARY)[0]
     body = {**source.body, "stream": transport == "sse", "metadata": {PROBE_KEY: True}}
@@ -169,7 +169,7 @@ def _probe_sample(transport: Transport) -> ProviderCase:
 def _protocol_probe(mode: Mode) -> tuple[Diagnostic, list[RouteResult]]:
     results: list[RouteResult] = []
     try:
-        from test_integration import running_stack
+        from tests.test_integration import running_stack
 
         with running_stack(mode=mode, protocol_probe=True) as services:
             for transport in ("json", "sse"):

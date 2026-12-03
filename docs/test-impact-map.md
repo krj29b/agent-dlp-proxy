@@ -24,7 +24,7 @@ configuration. On Windows, use `.venvs/runtime/Scripts/python.exe` for direct ru
 Unix, use `.venvs/runtime/bin/python`.
 
 ```sh
-.venvs/runtime/bin/python test_dlp.py --case TransportTests --case RepositoryToolTests.test_dry_run_and_failure_propagation
+.venvs/runtime/bin/python -m tests.test_dlp --case TransportTests --case RepositoryToolTests.test_dry_run_and_failure_propagation
 ```
 
 `--case` is repeatable and can be combined with `--transport-only` for

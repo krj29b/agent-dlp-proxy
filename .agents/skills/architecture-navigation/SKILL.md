@@ -4,8 +4,8 @@ description: Locate agent-dlp-proxy module owners, Python symbols, callers, test
 ---
 
 Read docs/architecture-map.md to find the owner and relevant design documents.
-From the repository root, use `python scripts/repo_map.py dlp/engine.py --symbol SessionVault`
+From the repository root, use `python scripts/repo_map.py src/agent_dlp/dlp/engine.py --symbol SessionVault`
 to locate definitions without importing the module. Pass multiple files or omit
 `--symbol` to list module functions, classes, and class members.
-Use `rg -n 'SessionVault' dlp/ test_dlp.py` for callers and associated tests.
+Use `rg -n 'SessionVault' src/ tests/` for callers and associated tests.
 Read the relevant source ranges and update the map if ownership changes.

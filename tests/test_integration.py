@@ -31,14 +31,14 @@ from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
 from benchmarks.token_metrics import prompt_units, shared_prefix
 from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, decode_stream, encode_stream, stream_contract
-import agent_dlp
-from dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
-from dlp_headroom_addon import DLP, ENDPOINTS, route
-from route_registry import load_route_registry
-from runtime_config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
-from session_scope import SessionCredentials, create_session, delete_session
-import stack
-from stack_state import Phase
+from agent_dlp import cli as agent_dlp
+from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RuntimeConfig
+from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
+from agent_dlp.proxy.addon import DLP, ENDPOINTS, route
+from agent_dlp.proxy.routes import load_route_registry
+from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session
+from agent_dlp.stack import manager as stack
+from agent_dlp.stack.state import Phase
 
 
 SOURCE = Path(__file__).resolve()
@@ -346,7 +346,7 @@ def child_environment(
         if key in allowed
     }
     env.update(
-        PYTHONPATH=str(SOURCE.parent), PYTHONUNBUFFERED="1", DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
+        PYTHONPATH=os.pathsep.join((str(SOURCE.parents[1]), str(SOURCE.parents[1] / "src"))), PYTHONUNBUFFERED="1", DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
         DLP_TEST_PROVIDER_PORT=str(provider_port), DLP_POLICY_FILE=str(policy),
         HEADROOM_WORKSPACE_DIR=str(folder / "headroom"), HEADROOM_CONFIG_DIR=str(folder / "headroom-config"),
         HF_HOME=str(folder / "models"),
@@ -617,7 +617,7 @@ class FullStackTests(unittest.TestCase):
         self.assertFalse(stack.STATE.exists())
 
     def test_doctor_observes_json_and_sse_in_the_selected_mode(self) -> None:
-        import agent_dlp
+        from agent_dlp import cli as agent_dlp
 
         for mode in (Mode.COMBINED, Mode.COMPRESSION_ONLY):
             with (self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder,
@@ -647,8 +647,8 @@ class FullStackTests(unittest.TestCase):
         self._assert_private_probe_output(payload)
 
     def test_doctor_classifies_malformed_response_and_keeps_probe_artifacts_private(self) -> None:
-        import agent_dlp
-        import diagnostics
+        from agent_dlp import cli as agent_dlp
+        from agent_dlp import diagnostics
 
         with running_stack(mode=Mode.DLP_ONLY, protocol_probe=True) as services:
             case = diagnostics._probe_sample("json")
@@ -669,7 +669,7 @@ class FullStackTests(unittest.TestCase):
                 self._assert_private_probe_output(output.getvalue())
 
     def _assert_private_probe_output(self, payload: str) -> None:
-        from diagnostics import PROBE_KEY, PROBE_QUERY
+        from agent_dlp.diagnostics import PROBE_KEY, PROBE_QUERY
 
         for fragment in (CANARY, OTHER_CANARY, PROBE_KEY, PROBE_QUERY, "integration-fixture", "[REDACTED_", "/v1/responses"):
             self.assertNotIn(fragment, payload)
@@ -1049,7 +1049,7 @@ class FullStackTests(unittest.TestCase):
                 fp = kwargs.get("policy_fingerprint")
                 base = orig_service_env(cfg, policy_fingerprint=str(fp) if fp is not None else None)
                 base.update(
-                    PYTHONPATH=str(SOURCE.parent), DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
+                    PYTHONPATH=os.pathsep.join((str(SOURCE.parents[1]), str(SOURCE.parents[1] / "src"))), DLP_TEST_ADDON="1", DLP_TEST_FOLDER=str(folder),
                     DLP_TEST_PROVIDER_PORT=str(provider.server_port), DLP_POLICY_FILE=str(policy_file),
                 )
                 return base

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (Phase 1 implemented in `98db820`)
 - **Date:** 2026-11-28
-- **Related:** [System Architecture](../architecture.md#2-operating-modes-and-route-scope) · [Threat Model](../threat-model.md) · [route_registry.py](../../route_registry.py)
+- **Related:** [System Architecture](../architecture.md#2-operating-modes-and-route-scope) · [Threat Model](../threat-model.md) · [route_registry.py](../../src/agent_dlp/proxy/routes.py)
 
 ---
 
