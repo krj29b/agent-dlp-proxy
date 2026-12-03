@@ -59,11 +59,38 @@ SECRET_KEYS = frozenset({
     "x-api-key", "api-key", "client_secret", "authorization",
 })
 MAX_CACHE = 1024
+MAX_CACHE_BYTES = 2 * 1024 * 1024
 MAX_MAPPINGS = 8192
+MAX_ORIGINAL_BYTES = 256 * 1024
+MAX_REQUEST_MAPPING_BYTES = 4 * 1024 * 1024
 MAX_SESSION_MAPPINGS = 16384
+MAX_SCOPE_VAULT_BYTES = 16 * 1024 * 1024
+MAX_TOTAL_VAULT_BYTES = 64 * 1024 * 1024
 MAX_VAULT_SCOPES = 256
 DEFAULT_SCOPE = "default"
 _HMAC_BYTES = 12
+
+
+class BudgetExceeded(ValueError):
+    """A DLP logical byte or entry budget was exceeded."""
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def entry_bytes(placeholder: str, kind: str, original: str) -> int:
+    """Logical UTF-8 byte cost of a single vault mapping entry."""
+    return _utf8_len(placeholder) + _utf8_len(kind) + _utf8_len(original)
+
+
+def mapping_bytes(mapping: Mapping[str, str]) -> int:
+    """Logical UTF-8 byte cost of a placeholder-to-original mapping."""
+    return sum(_utf8_len(placeholder) + _utf8_len(original) for placeholder, original in mapping.items())
+
+
+def _cache_entry_bytes(digest: bytes, compact: tuple[tuple[int, int, str], ...]) -> int:
+    return len(digest) + sum(16 + _utf8_len(kind) for _, _, kind in compact)
 
 
 def _token_kind(placeholder: str) -> str:
@@ -93,6 +120,9 @@ class VaultMetrics:
     minted_total: int
     reused_total: int
     evictions_total: int
+    bytes: int = 0
+    max_bytes: int = MAX_TOTAL_VAULT_BYTES
+    peak_bytes: int = 0
 
     @property
     def occupancy_pct(self) -> float:
@@ -109,6 +139,9 @@ class CacheMetrics:
     misses: int
     entries: int
     capacity: int
+    bytes: int = 0
+    max_bytes: int = MAX_CACHE_BYTES
+    peak_bytes: int = 0
 
     @property
     def hit_rate_pct(self) -> float:
@@ -118,12 +151,22 @@ class CacheMetrics:
 class SessionVault:
     """Thread-safe bounded LRU vault for deterministic session-scoped DLP placeholders."""
 
-    def __init__(self, max_entries: int = MAX_SESSION_MAPPINGS, key: bytes | None = None) -> None:
+    def __init__(
+        self,
+        max_entries: int = MAX_SESSION_MAPPINGS,
+        key: bytes | None = None,
+        *,
+        max_bytes: int = MAX_SCOPE_VAULT_BYTES,
+    ) -> None:
         self.max_entries = max(1, max_entries)
+        self.max_bytes = max(1, max_bytes)
         self._hmac_key = secrets.token_bytes(32) if key is None else bytes(key)
         self._lock = Lock()
         self._by_placeholder: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._by_value: dict[tuple[str, str], str] = {}
+        self._entry_sizes: dict[str, int] = {}
+        self._bytes = 0
+        self._peak_bytes = 0
         self._snapshot_cache: tuple[dict[str, str], tuple[str, ...], int] | None = None
         self._minted_total = 0
         self._reused_total = 0
@@ -159,25 +202,54 @@ class SessionVault:
                     return candidate
                 counter += 1
 
+    def _evict_one(self) -> int:
+        token, evicted_pair = self._by_placeholder.popitem(last=False)
+        self._by_value.pop(evicted_pair, None)
+        freed = self._entry_sizes.pop(token, 0)
+        self._bytes = max(0, self._bytes - freed)
+        self._evictions_total += 1
+        return freed
+
     def _upsert_entry(self, placeholder: str, original: str) -> bool:
-        pair = (_token_kind(placeholder), original)
+        kind = _token_kind(placeholder)
+        pair = (kind, original)
         if self._by_placeholder.get(placeholder) == pair:
             self._by_placeholder.move_to_end(placeholder)
             self._reused_total += 1
             return False
+        size = entry_bytes(placeholder, kind, original)
+        if size > self.max_bytes:
+            self._evictions_total += 1
+            return False
+        previous = self._entry_sizes.pop(placeholder, 0)
+        if previous:
+            self._bytes = max(0, self._bytes - previous)
         self._by_placeholder[placeholder] = pair
         self._by_value[pair] = placeholder
+        self._entry_sizes[placeholder] = size
+        self._bytes += size
         self._minted_total += 1
         return True
 
     def _evict_overflow(self) -> bool:
         evicted = False
-        while len(self._by_placeholder) > self.max_entries:
-            _, evicted_pair = self._by_placeholder.popitem(last=False)
-            self._by_value.pop(evicted_pair, None)
-            self._evictions_total += 1
+        while len(self._by_placeholder) > self.max_entries or self._bytes > self.max_bytes:
+            self._evict_one()
             evicted = True
+        self._peak_bytes = max(self._peak_bytes, self._bytes)
         return evicted
+
+    def evict_oldest(self) -> int:
+        with self._lock:
+            if not self._by_placeholder:
+                return 0
+            freed = self._evict_one()
+            self._snapshot_cache = None
+            return freed
+
+    def current_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
 
     def commit(self, mapping: Mapping[str, str]) -> None:
         if not mapping:
@@ -223,12 +295,18 @@ class SessionVault:
                 minted_total=self._minted_total,
                 reused_total=self._reused_total,
                 evictions_total=self._evictions_total,
+                bytes=self._bytes,
+                max_bytes=self.max_bytes,
+                peak_bytes=self._peak_bytes,
             )
 
     def clear(self) -> None:
         with self._lock:
             self._by_placeholder.clear()
             self._by_value.clear()
+            self._entry_sizes.clear()
+            self._bytes = 0
+            self._peak_bytes = 0
             self._snapshot_cache = None
             self._minted_total = 0
             self._reused_total = 0
@@ -322,16 +400,37 @@ def walk(value: Any, transform: Callable[[str, str], str]) -> Any:
 class Scanner:
     """Code-first DLP scanner with deterministic Layers 1-3 and opt-in Layer 4 prose NER."""
 
-    def __init__(self, policy: Policy | None = None, *, local_models_only: bool = False) -> None:
+    def __init__(
+        self,
+        policy: Policy | None = None,
+        *,
+        local_models_only: bool = False,
+        max_original_bytes: int = MAX_ORIGINAL_BYTES,
+        max_request_mapping_bytes: int = MAX_REQUEST_MAPPING_BYTES,
+        max_scope_vault_bytes: int = MAX_SCOPE_VAULT_BYTES,
+        max_total_vault_bytes: int = MAX_TOTAL_VAULT_BYTES,
+        max_cache_bytes: int = MAX_CACHE_BYTES,
+        max_cache_entries: int = MAX_CACHE,
+    ) -> None:
         self.policy = policy if policy is not None else load_policy()
+        self.max_original_bytes = max(1, max_original_bytes)
+        self.max_request_mapping_bytes = max(1, max_request_mapping_bytes)
+        self.max_total_vault_bytes = max(1, max_total_vault_bytes)
+        self.max_scope_vault_bytes = min(max(1, max_scope_vault_bytes), self.max_total_vault_bytes)
+        self.max_cache_bytes = max(1, max_cache_bytes)
+        self.max_cache_entries = max(1, max_cache_entries)
         self.lock = Lock()
         self._vault_lock = Lock()
-        self.vault = SessionVault()
+        self.vault = SessionVault(max_bytes=self.max_scope_vault_bytes)
         self._vaults: OrderedDict[str, SessionVault] = OrderedDict()
+        self._vault_peak_bytes = 0
         self._retired_minted = 0
         self._retired_reused = 0
         self._retired_evictions = 0
         self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str], ...]] = OrderedDict()
+        self._cache_sizes: dict[bytes, int] = {}
+        self._cache_bytes = 0
+        self._cache_peak_bytes = 0
         self._cache_hits = 0
         self._cache_misses = 0
         self._deny_patterns, self._domain_pattern = compile_policy_patterns(self.policy)
@@ -352,7 +451,7 @@ class Scanner:
                 return vault
             if not create:
                 return None
-            vault = SessionVault()
+            vault = SessionVault(max_bytes=self.max_scope_vault_bytes)
             self._vaults[scope] = vault
             while len(self._vaults) > MAX_VAULT_SCOPES:
                 _, victim = self._vaults.popitem(last=False)
@@ -363,9 +462,41 @@ class Scanner:
 
     def _resolve_vault(self, scope: str | None) -> SessionVault:
         if not scope:
-            return SessionVault()
+            return SessionVault(max_bytes=self.max_scope_vault_bytes)
         vault = self._vault_for(scope, create=True)
-        return vault if vault is not None else SessionVault()
+        return vault if vault is not None else SessionVault(max_bytes=self.max_scope_vault_bytes)
+
+    def _all_vaults(self) -> list[tuple[str | None, SessionVault]]:
+        with self._vault_lock:
+            return [(None, self.vault), *self._vaults.items()]
+
+    def _evict_victim_vault(self, protected: SessionVault) -> tuple[int, SessionVault | None]:
+        candidates = self._all_vaults()
+        ordered = [item for item in candidates if item[1] is not protected] + [
+            item for item in candidates if item[1] is protected
+        ]
+        for scope_name, candidate in ordered:
+            freed = candidate.evict_oldest()
+            if not freed:
+                continue
+            if scope_name is not None and len(candidate) == 0:
+                with self._vault_lock:
+                    removed = self._vaults.pop(scope_name, None) if self._vaults.get(scope_name) is candidate else None
+                return freed, removed
+            return freed, None
+        return 0, None
+
+    def _enforce_total_vault_budget(self, protected: SessionVault) -> None:
+        total = sum(vault.current_bytes() for _, vault in self._all_vaults())
+        with self._vault_lock:
+            self._vault_peak_bytes = max(self._vault_peak_bytes, total)
+        while total > self.max_total_vault_bytes:
+            freed, removed = self._evict_victim_vault(protected)
+            if removed is not None:
+                self._retire_vault(removed)
+            if not freed:
+                break
+            total = max(0, total - freed)
 
     def commit_mappings(self, mapping: Mapping[str, str], *, scope: str | None = DEFAULT_SCOPE) -> None:
         if not mapping or not scope:
@@ -373,6 +504,7 @@ class Scanner:
         vault = self._vault_for(scope, create=True)
         if vault is not None:
             vault.commit(mapping)
+            self._enforce_total_vault_budget(vault)
 
     def restoration_snapshot(
         self, extra: Mapping[str, str] | None = None, *, scope: str | None = DEFAULT_SCOPE,
@@ -416,18 +548,25 @@ class Scanner:
         with self._vault_lock:
             vaults = [self.vault, *self._vaults.values()]
             retired = (self._retired_minted, self._retired_reused, self._retired_evictions)
+            peak_bytes = self._vault_peak_bytes
         active = [m for vault in vaults if self._has_activity(m := vault.metrics())]
         entries = sum(item.entries for item in active)
         capacity = sum(item.capacity for item in active) if active else self.vault.max_entries
         minted = retired[0] + sum(item.minted_total for item in active)
         reused = retired[1] + sum(item.reused_total for item in active)
         evictions = retired[2] + sum(item.evictions_total for item in active)
-        return VaultMetrics(entries, capacity, minted, reused, evictions)
+        current_bytes = sum(item.bytes for item in active)
+        peak_bytes = max(peak_bytes, current_bytes)
+        return VaultMetrics(
+            entries, capacity, minted, reused, evictions,
+            bytes=current_bytes, max_bytes=self.max_total_vault_bytes, peak_bytes=peak_bytes,
+        )
 
     def clear_vault(self) -> None:
         with self._vault_lock:
             vaults = [self.vault, *self._vaults.values()]
             self._vaults.clear()
+            self._vault_peak_bytes = 0
             self._retired_minted = 0
             self._retired_reused = 0
             self._retired_evictions = 0
@@ -436,19 +575,33 @@ class Scanner:
 
     def cache_metrics(self) -> CacheMetrics:
         with self.lock:
-            return CacheMetrics(self._cache_hits, self._cache_misses, len(self.sanitize_cache), MAX_CACHE)
+            return CacheMetrics(
+                self._cache_hits, self._cache_misses, len(self.sanitize_cache), self.max_cache_entries,
+                bytes=self._cache_bytes, max_bytes=self.max_cache_bytes, peak_bytes=self._cache_peak_bytes,
+            )
 
     def reset_metrics(self) -> None:
         with self.lock:
             self._cache_hits = 0
             self._cache_misses = 0
+            self._cache_peak_bytes = self._cache_bytes
 
     def _remember(self, digest: bytes, spans: list[Span]) -> None:
         compact = tuple((span.start, span.end, span.kind) for span in spans)
+        size = _cache_entry_bytes(digest, compact)
+        if size > self.max_cache_bytes:
+            return
+        previous = self._cache_sizes.pop(digest, 0)
+        if previous:
+            self._cache_bytes = max(0, self._cache_bytes - previous)
         self.sanitize_cache[digest] = compact
         self.sanitize_cache.move_to_end(digest)
-        if len(self.sanitize_cache) > MAX_CACHE:
-            self.sanitize_cache.popitem(last=False)
+        self._cache_sizes[digest] = size
+        self._cache_bytes += size
+        while len(self.sanitize_cache) > self.max_cache_entries or self._cache_bytes > self.max_cache_bytes:
+            old_digest, _ = self.sanitize_cache.popitem(last=False)
+            self._cache_bytes = max(0, self._cache_bytes - self._cache_sizes.pop(old_digest, 0))
+        self._cache_peak_bytes = max(self._cache_peak_bytes, self._cache_bytes)
 
     def detect_text(self, text: str, *, include_literals: bool = False) -> tuple[Span, ...]:
         """Resolve detections without updating the vault or the span cache."""
@@ -489,16 +642,25 @@ class Scanner:
         mapping: dict[str, str] = {}
         by_value: dict[tuple[str, str], str] = {}
         local_reverse: dict[str, tuple[str, str]] = {}
+        request_bytes = 0
 
         def mask(kind: str, original: str) -> str:
+            nonlocal request_bytes
             key = (kind, original)
             if key not in by_value:
                 if len(mapping) >= MAX_MAPPINGS:
                     raise ValueError("Too many DLP mappings")
+                orig_size = _utf8_len(original)
+                if orig_size > self.max_original_bytes:
+                    raise BudgetExceeded("Masked value exceeds DLP byte budget")
                 placeholder = vault.resolve(kind, original, local_reverse)
+                pair_size = _utf8_len(placeholder) + orig_size
+                if request_bytes + pair_size > self.max_request_mapping_bytes:
+                    raise BudgetExceeded("Request DLP mappings exceed byte budget")
                 by_value[key] = placeholder
                 local_reverse[placeholder] = key
                 mapping[placeholder] = original
+                request_bytes += pair_size
             return by_value[key]
 
         def sanitize_text(text: str, key: str) -> str:
@@ -512,4 +674,5 @@ class Scanner:
         sanitized = walk(payload, sanitize_text)
         if commit and scope:
             vault.commit(mapping)
+            self._enforce_total_vault_budget(vault)
         return sanitized, mapping

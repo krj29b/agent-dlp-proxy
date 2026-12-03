@@ -168,10 +168,19 @@ sequenceDiagram
 
 | Status | Trigger |
 | --- | --- |
-| `413` | Original or sanitized JSON body exceeds `MAX_BODY` (8 MiB). |
-| `415` | Mapped route uses non-POST, non-HTTPS, non-JSON, non-`identity` encoding, or HTTP trailers. |
+| `413` | Declared `Content-Length` (`requestheaders`), original/decompressed/sanitized JSON body exceeds `MAX_BODY` (8 MiB), single masked value exceeds `MAX_ORIGINAL_BYTES` (256 KiB), or per-request unique mappings exceed `MAX_REQUEST_MAPPING_BYTES` (4 MiB). |
+| `415` | Mapped route uses non-POST, non-HTTPS, non-JSON, unsupported encoding, or HTTP trailers. |
 | `422` | Invalid JSON, non-object root, > 8,192 mappings, or unexpected sanitization/forwarding error. |
-| `503` | Mapped protected request arrives before `Scanner` finishes startup warmup. |
+| `503` | Mapped protected request arrives before `Scanner` finishes startup warmup, or scan admission / in-flight mapping capacity is exhausted. |
+
+### Resource budgets and admission control
+
+Logical UTF-8 byte budgets and concurrency limits bound retained state across concurrent and long-running sessions:
+
+- **Per-value & per-request (`dlp/engine.py`)**: `MAX_ORIGINAL_BYTES` (256 KiB per masked value), `MAX_REQUEST_MAPPING_BYTES` (4 MiB per request), `MAX_MAPPINGS` (8,192 distinct mappings per request).
+- **Vault & span cache (`dlp/engine.py`)**: `MAX_SCOPE_VAULT_BYTES` (16 MiB per scope), `MAX_TOTAL_VAULT_BYTES` (64 MiB aggregate across all active scopes with cross-scope LRU eviction), `MAX_CACHE_BYTES` (2 MiB offset-only span cache metadata).
+- **Admission & in-flight state (`dlp_headroom_addon.py`)**: `MAX_ACTIVE_SCANS` (8 concurrent worker-thread scans), `MAX_QUEUED_SCANS` (16 queued waiters), `MAX_PENDING_SCAN_BYTES` (32 MiB queued + active raw request bytes), `MAX_INFLIGHT_MAPPING_BYTES` (32 MiB active `mappings[flow.id]` entries), and `MAX_RESTORATION_SNAPSHOT_BYTES` (32 MiB active restoration snapshots; overflow fails the response with `502 restoration_limit`).
+- **Transport & RSS distinction**: `requestheaders()` rejects mapped requests declaring `Content-Length > MAX_BODY` before full buffering; chunked or unknown-length requests are still buffered by mitmproxy before `_checked_body()` enforces `MAX_BODY`. Logical byte budgets measure retained UTF-8 payloads and metadata deterministically and do not equal measured process RSS, which additionally includes Python object headers, decoded JSON trees, worker thread stacks, and mitmproxy transport buffers. Current and peak logical budget usage (without raw values) is exported under `resources`, `vault`, and `performance.span_cache` in `logs/dlp-stats.json`.
 
 ### Cross-event SSE restoration (`dlp/sse.py`)
 

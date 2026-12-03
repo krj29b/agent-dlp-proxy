@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import replace
@@ -796,13 +796,43 @@ def _valid_stat(value: Any, shape: type) -> bool:
     return type(value) is shape and (shape is not int or value >= 0)
 
 
+RESOURCE_FIELDS = dict.fromkeys(
+    (
+        "scans_active", "scans_active_peak", "scans_active_limit",
+        "scans_queued", "scans_queued_peak", "scans_queued_limit",
+        "pending_scan_bytes", "pending_scan_peak_bytes", "pending_scan_limit_bytes",
+        "inflight_mapping_bytes", "inflight_mapping_peak_bytes", "inflight_mapping_limit_bytes",
+        "restoration_snapshot_bytes", "restoration_snapshot_peak_bytes", "restoration_snapshot_limit_bytes",
+        "overload_rejections",
+    ),
+    int,
+)
+BYTE_BUDGET_FIELDS = ("bytes", "max_bytes", "peak_bytes")
+
+
+def _project_optional_ints(source: Mapping[str, Any], target: dict[str, Any], keys: tuple[str, ...]) -> None:
+    for key in keys:
+        if key in source:
+            target[key] = _project_stat(source[key], int)
+
+
+def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
+    if out["restoration"] is not None:
+        count = data["restoration"]["fallbacks"].get("output_limit", 0)
+        out["restoration"]["fallbacks"]["output_limit"] = _project_stat(count, int)
+    if out["vault"] is not None:
+        _project_optional_ints(data["vault"], out["vault"], BYTE_BUDGET_FIELDS)
+    if out["performance"] is not None:
+        _project_optional_ints(data["performance"]["span_cache"], out["performance"]["span_cache"], BYTE_BUDGET_FIELDS)
+    resources = data.get("resources")
+    out["resources"] = _project_stat(resources, RESOURCE_FIELDS) if resources else None
+
+
 def _dlp_extensions(data: dict[str, Any]) -> dict[str, Any]:
     shapes = {**DLP_RECORDS, "started_at": str, "uptime_seconds": int, "in_flight": int}
     out = {key: _project_stat(value, shape) if (value := data.get(key)) is not None else None
            for key, shape in shapes.items()}
-    if out["restoration"] is not None:
-        count = data["restoration"]["fallbacks"].get("output_limit", 0)
-        out["restoration"]["fallbacks"]["output_limit"] = _project_stat(count, int)
+    _apply_optional_extensions(data, out)
     endpoints = data.get("by_endpoint")
     if endpoints is not None and not isinstance(endpoints, dict):
         raise ValueError
@@ -851,6 +881,18 @@ def _dlp_details(data: dict[str, Any]) -> list[str]:
             f"Performance: {performance['bytes_scanned_total']:,} bytes scanned | "
             f"scan avg {latency['avg']:.1f}ms, p95 {latency['p95']:.1f}ms, max {latency['max']:.1f}ms\n"
             f"  Span cache: {cache['hit_rate_pct']:.1f}% ({cache['hits']}/{cache['hits'] + cache['misses']})"
+        )
+    if resources := data.get("resources"):
+        lines.append(
+            f"Resources: scans {resources['scans_active']}/{resources['scans_active_limit']} active "
+            f"(peak {resources['scans_active_peak']}), {resources['scans_queued']}/{resources['scans_queued_limit']} queued "
+            f"(peak {resources['scans_queued_peak']}) | overload rejections {resources['overload_rejections']}\n"
+            f"  Budgets (bytes): pending {resources['pending_scan_bytes']:,}/{resources['pending_scan_limit_bytes']:,} "
+            f"(peak {resources['pending_scan_peak_bytes']:,}), "
+            f"in-flight {resources['inflight_mapping_bytes']:,}/{resources['inflight_mapping_limit_bytes']:,} "
+            f"(peak {resources['inflight_mapping_peak_bytes']:,}), "
+            f"snapshots {resources['restoration_snapshot_bytes']:,}/{resources['restoration_snapshot_limit_bytes']:,} "
+            f"(peak {resources['restoration_snapshot_peak_bytes']:,})"
         )
     return lines
 
