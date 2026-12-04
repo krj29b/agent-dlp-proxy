@@ -19,6 +19,7 @@ Implement diagnostics in `diagnostics.py` (`agent-dlp doctor`) as two strictly s
 1. **Read-only preflight *(default `agent-dlp doctor`)*:** Checks runtime executables and imports for the selected mode, runtime configuration validity, DLP policy validity (`not_applicable` in `compression-only`), and port availability without mutating any running stack or state files.
 2. **Opt-in isolated synthetic protocol probe (`agent-dlp doctor --protocol-probe`):** Spins up a completely isolated temporary loopback stack (ephemeral ports, temporary state/CA directories, and a local mock OpenAI Responses JSON + SSE provider) using a synthetic canary fixture (`PROBE_QUERY` / `PROBE_KEY`), verifies recognition, acceptance, forwarding, completion, and mode-appropriate restoration, and cleans up all temporary artifacts afterward.
 3. **Sanitized diagnostic schema:** Emit only fixed stage/check IDs, `pass` / `fail` / `not_run` / `not_applicable` statuses, counts, and generic remediation strings — never raw request/response payloads, canary values, headers, or local secrets.
+4. **Functional health in `status`:** Plain `status` reports `not_run` in protected modes. `status --protocol-probe` uses the same temporary fixture and reports its result separately from lifecycle readiness. In protected strict mode, the fixture verifies that an unregistered request receives a local 403 with zero upstream requests. The check uses the selected mode and route policy with a fixed route registry and fixture settings.
 
 ## Alternatives Considered
 
