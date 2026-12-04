@@ -64,6 +64,10 @@ class RequestTooLarge(ValueError):
     """A request body exceeds the DLP size limit."""
 
 
+class BodyEncodingError(ValueError):
+    """A fixed, safe reason for rejecting an encoded body."""
+
+
 class CapacityExceeded(RuntimeError):
     """A process-wide DLP capacity budget was exhausted."""
 
@@ -590,6 +594,13 @@ def _classify_request(
     return outcome, port
 
 
+def _check_stream_end(eof: bool, unused_data: bytes) -> None:
+    if not eof:
+        raise BodyEncodingError("truncated_compressed_body")
+    if unused_data:
+        raise BodyEncodingError("trailing_compressed_data")
+
+
 def _decompress_zlib(body: bytes, wbits: int) -> bytes:
     decompressor = zlib.decompressobj(wbits)
     decoded = decompressor.decompress(body, MAX_BODY + 1)
@@ -598,18 +609,16 @@ def _decompress_zlib(body: bytes, wbits: int) -> bytes:
     decoded += decompressor.flush(MAX_BODY + 1 - len(decoded))
     if len(decoded) > MAX_BODY:
         raise RequestTooLarge
-    if not decompressor.eof:
-        raise ValueError("Truncated compressed request body")
+    _check_stream_end(decompressor.eof, decompressor.unused_data)
     return decoded
 
 
 def _decompress_zstd(body: bytes) -> bytes:
     decompressor = zstd_codec.ZstdDecompressor()
     decoded = decompressor.decompress(body, max_length=MAX_BODY + 1)
-    if len(decoded) > MAX_BODY or (not decompressor.eof and len(decoded) >= MAX_BODY):
+    if len(decoded) > MAX_BODY:
         raise RequestTooLarge
-    if not decompressor.eof:
-        raise ValueError("Truncated zstd request body")
+    _check_stream_end(decompressor.eof, decompressor.unused_data)
     return decoded
 
 
@@ -620,13 +629,16 @@ def _checked_body(body: bytes | None, encoding: str = "identity") -> bytes:
         raise RequestTooLarge
     if encoding == "identity":
         return body
-    if encoding == "gzip":
-        return _decompress_zlib(body, 16 + zlib.MAX_WBITS)
-    if encoding == "deflate":
-        return _decompress_zlib(body, zlib.MAX_WBITS)
-    if encoding == "zstd":
-        return _decompress_zstd(body)
-    raise ValueError("Unsupported request encoding")
+    try:
+        if encoding == "gzip":
+            return _decompress_zlib(body, 16 + zlib.MAX_WBITS)
+        if encoding == "deflate":
+            return _decompress_zlib(body, zlib.MAX_WBITS)
+        if encoding == "zstd":
+            return _decompress_zstd(body)
+    except (zlib.error, zstd_codec.ZstdError):
+        raise BodyEncodingError("invalid_compressed_body") from None
+    raise BodyEncodingError("unsupported_content_encoding")
 
 
 def _json_body(body: bytes) -> dict[str, Any]:
@@ -901,6 +913,8 @@ class DLP:
             self.forward(request, port, body, spec)
         except RequestTooLarge:
             flow.response = http.Response.make(413, b"Proxy request body exceeds the size limit")
+        except BodyEncodingError as exc:
+            flow.response = http.Response.make(422, str(exc).encode("ascii"))
         except Exception:
             return
         else:
@@ -1025,6 +1039,9 @@ class DLP:
         except RequestTooLarge:
             mapping.clear()
             await self._fail_protected(flow, 413, b"DLP request body exceeds the size limit")
+        except BodyEncodingError as exc:
+            mapping.clear()
+            await self._fail_protected(flow, 422, str(exc).encode("ascii"))
         except BudgetExceeded:
             mapping.clear()
             await self._fail_protected(flow, 413, b"DLP request exceeds the mapping budget")
@@ -1154,19 +1171,24 @@ class DLP:
         try:
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope)
             if not mapping and mime != "text/event-stream":
+                encoding = message_encoding(response)
+                if encoding != "identity":
+                    await asyncio.to_thread(_checked_body, response.raw_content, encoding)
                 return Restoration()
             reserved = mapping_bytes(mapping)
             if not self._snapshot_budget.reserve(reserved):
                 raise OutputLimit("restoration snapshot budget")
             snap_bytes = reserved
             return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
-        except (ValueError, TypeError, RecursionError, zlib.error, zstd_codec.ZstdError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             LOG.warning("DLP response restoration failed")
-            reason = "restoration_limit" if isinstance(exc, OutputLimit) else "restoration_failed"
+            limited = isinstance(exc, (OutputLimit, RequestTooLarge))
+            reason = "restoration_limit" if limited else "restoration_failed"
+            if isinstance(exc, BodyEncodingError):
+                reason = str(exc)
             _write_restoration_error(response, reason)
             return Restoration(
-                decode_errors=int(not isinstance(exc, OutputLimit)), sse_abort=mime == "text/event-stream",
-                output_limit=isinstance(exc, OutputLimit),
+                decode_errors=int(not limited), sse_abort=mime == "text/event-stream", output_limit=limited,
             )
         finally:
             self._snapshot_budget.release(snap_bytes)

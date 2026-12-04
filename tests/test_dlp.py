@@ -24,7 +24,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 import unittest
 from unittest.mock import Mock, patch
+import zlib
 
+from backports import zstd as zstd_codec
 from mitmproxy import connection, ctx, exceptions, options
 from mitmproxy.http import HTTPFlow, Request
 from mitmproxy.proxy import commands, events
@@ -2190,10 +2192,6 @@ class DlpHookTests(unittest.TestCase):
             self.assertNotIn("br", rendered)
 
     def test_compressed_request_bodies_decompress_sanitize_and_block_bombs(self) -> None:
-        import gzip
-        import zlib
-        from backports import zstd as zstd_codec
-
         secret = "sk-ant-api03-compressedBodyCanary1234567890"
         raw_json = json.dumps({"input": f"key={secret}"}).encode("utf-8")
         encoded_cases = [
@@ -2234,6 +2232,48 @@ class DlpHookTests(unittest.TestCase):
             asyncio.run(addon.request(cast(HTTPFlow, zstd_flow)))
             self.assertEqual(zstd_flow.response.status_code, 413)
             self.assertNotIn(zstd_flow.id, addon.mappings)
+
+    def test_single_stream_codec_boundaries(self) -> None:
+        limit = 1024
+        with patch.object(dlp_headroom_addon, "MAX_BODY", limit):
+            for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress), ("zstd", zstd_codec.compress)):
+                with self.subTest(encoding=encoding):
+                    decode = dlp_headroom_addon._checked_body
+                    for payload in (b"", b"x" * limit):
+                        self.assertEqual(decode(compress(payload), encoding), payload)
+                    with self.assertRaises(dlp_headroom_addon.RequestTooLarge):
+                        decode(compress(b"x" * (limit + 1)), encoding)
+                    for wire, reason in (
+                        (b"", "truncated_compressed_body"),
+                        (compress(b"body")[:-1], "truncated_compressed_body"),
+                        (b"invalid framing", "invalid_compressed_body"),
+                        (compress(b"body") + b"suffix", "trailing_compressed_data"),
+                        (compress(b"x" * limit) + compress(b"more"), "trailing_compressed_data"),
+                    ):
+                        with self.assertRaisesRegex(dlp_headroom_addon.BodyEncodingError, reason):
+                            decode(wire, encoding)
+
+    def test_trailing_compressed_data_rejected_by_proxy_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress), ("zstd", zstd_codec.compress)):
+                with self.subTest(encoding=encoding):
+                    headers = {"content-type": "application/json", "content-encoding": encoding}
+                    content = compress(b"{}") + compress(b"{}")
+                    flow = FakeFlow(request=FakeRequest(content=content, headers=headers))
+                    with patch.object(addon, "forward") as forward:
+                        asyncio.run(addon.request(cast(HTTPFlow, flow)))
+                        forward.assert_not_called()
+                    self.assertEqual((flow.response.status_code, flow.response.content), (422, b"trailing_compressed_data"))
+                    self.assertNotIn(flow.id, addon.mappings)
+                    for mime in ("application/json", "text/event-stream"):
+                        flow.response = FakeMessage(content, {**headers, "content-type": mime})
+                        addon.mappings[flow.id] = {}
+                        with self.assertLogs("ai-dlp", level="WARNING"):
+                            asyncio.run(addon.response(cast(HTTPFlow, flow)))
+                        self.assertEqual(flow.response.status_code, 502)
+                        self.assertEqual(json.loads(flow.response.content)["error"]["code"], "trailing_compressed_data")
+                        self.assertNotIn(flow.id, addon.mappings)
 
     def test_request_blocks_oversized_and_invalid_json(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -2618,11 +2658,11 @@ class DlpHookTests(unittest.TestCase):
             )
             with self.assertLogs("ai-dlp", level="WARNING"):
                 asyncio.run(dlp_addon.response(cast(HTTPFlow, bomb_flow)))
-            self.assertEqual(json.loads(bomb_flow.response.content)["error"]["code"], "restoration_failed")
+            self.assertEqual(json.loads(bomb_flow.response.content)["error"]["code"], "restoration_limit")
             self.assertNotIn("gzip-bomb", dlp_addon.mappings)
             self.assertEqual(dlp_addon.stats.data["restoration"], {
                 "responses_json": 2, "responses_sse": 2, "placeholders_restored_total": 2,
-                "fallbacks": {"decode_error": 2, "sse_abort": 1, "output_limit": 0},
+                "fallbacks": {"decode_error": 1, "sse_abort": 1, "output_limit": 1},
             })
 
             dlp_addon.mappings["plain-resp"] = {tok: secret}
