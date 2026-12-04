@@ -28,6 +28,7 @@ from agent_dlp.dlp.engine import (
 )
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, MalformedStream, OutputLimit, ReplacementCount, StreamProtocol, dump, output_budget, restoration_slot, restore_json
+from agent_dlp.dlp.usage import UsageSnapshot, extract_usage
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec
 from agent_dlp.proxy.session import session_exists, verify_proxy_authorization
 
@@ -190,16 +191,54 @@ class ScanAdmission:
         self.rejections = 0
 
 
+EMPTY_USAGE = UsageSnapshot()
+
+
 @dataclass(frozen=True)
 class Restoration:
     placeholders: int = 0
     decode_errors: int = 0
     sse_abort: bool = False
     output_limit: bool = False
+    usage: UsageSnapshot = EMPTY_USAGE
 
     @classmethod
     def from_stream(cls, stream: SSE) -> "Restoration":
-        return cls(stream.restored_placeholders, stream.decode_fallbacks, stream.aborted, stream.limit_exceeded)
+        return cls(
+            stream.restored_placeholders, stream.decode_fallbacks, stream.aborted, stream.limit_exceeded, stream.usage,
+        )
+
+
+MAX_USAGE_MODELS = 64
+MAX_USAGE_SESSIONS = 32
+
+
+def _empty_usage_bucket() -> dict[str, int]:
+    return {
+        "calls": 0,
+        "uncached_input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+
+
+def _add_usage_bucket(bucket: dict[str, int], usage: UsageSnapshot) -> None:
+    bucket["calls"] += 1
+    bucket["uncached_input_tokens"] += usage.uncached_input_tokens
+    bucket["cache_read_tokens"] += usage.cache_read_tokens
+    bucket["cache_write_tokens"] += usage.cache_write_tokens
+    bucket["output_tokens"] += usage.output_tokens
+    bucket["reasoning_tokens"] += usage.reasoning_tokens
+
+
+def _bounded_model_key(models: dict[str, Any], model: str) -> str:
+    if not model:
+        return "_unknown"
+    if model in models or len(models) < MAX_USAGE_MODELS - int("_other" not in models):
+        return model
+    return "_other"
 
 
 def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
@@ -291,6 +330,7 @@ class DLPStats:
             },
             "resources": {},
             "policy": None,
+            "upstream_usage": {"total": _empty_usage_bucket(), "by_model": {}, "by_session": {}},
             "recent": [],
         }
 
@@ -469,7 +509,24 @@ class DLPStats:
         if staged:
             await asyncio.to_thread(self._flush_pending)
 
-    def _stage_terminal(self, mime: str, result: Restoration) -> bool:
+    def _apply_usage(self, usage: UsageSnapshot, *, scope: str | None) -> None:
+        if not usage.has_tokens:
+            return
+        block = self.data.setdefault("upstream_usage", {"total": _empty_usage_bucket(), "by_model": {}, "by_session": {}})
+        _add_usage_bucket(block["total"], usage)
+        model_key = _bounded_model_key(block["by_model"], usage.model)
+        _add_usage_bucket(block["by_model"].setdefault(model_key, _empty_usage_bucket()), usage)
+        if not scope or scope == DEFAULT_SCOPE:
+            return
+        sessions: dict[str, dict[str, Any]] = block["by_session"]
+        if scope not in sessions and len(sessions) >= MAX_USAGE_SESSIONS:
+            sessions.pop(next(iter(sessions)))
+        entry = sessions.setdefault(scope, {"total": _empty_usage_bucket(), "by_model": {}})
+        _add_usage_bucket(entry["total"], usage)
+        sess_model = _bounded_model_key(entry["by_model"], usage.model)
+        _add_usage_bucket(entry["by_model"].setdefault(sess_model, _empty_usage_bucket()), usage)
+
+    def _stage_terminal(self, mime: str, result: Restoration, *, scope: str | None = None) -> bool:
         with self.lock:
             if _is_restorable_mime(mime):
                 stats = self.data["restoration"]
@@ -479,10 +536,13 @@ class DLPStats:
                 stats["fallbacks"]["decode_error"] += result.decode_errors
                 stats["fallbacks"]["output_limit"] += int(result.output_limit)
                 stats["fallbacks"]["sse_abort"] += int(result.sse_abort)
+            self._apply_usage(result.usage, scope=scope)
             return self._stage_snapshot()
 
-    async def record_terminal_async(self, mime: str = "", result: Restoration = Restoration()) -> None:
-        if self._stage_terminal(mime, result):
+    async def record_terminal_async(
+        self, mime: str = "", result: Restoration = Restoration(), *, scope: str | None = None,
+    ) -> None:
+        if self._stage_terminal(mime, result, scope=scope):
             await asyncio.to_thread(self._flush_pending)
 
     async def _flush_background(self) -> None:
@@ -803,8 +863,17 @@ def _restore_response_body(
         return restored, Restoration.from_stream(stream)
     count = ReplacementCount()
     with restoration_slot(), output_budget(MAX_RESTORED_BYTES):
-        restored = dump(restore_json(json.loads(body), mapping, count=count))
-    return restored, Restoration(placeholders=count.total)
+        parsed = json.loads(body)
+        usage = extract_usage(parsed)
+        restored = dump(restore_json(parsed, mapping, count=count))
+    return restored, Restoration(placeholders=count.total, usage=usage)
+
+
+def _extract_json_usage(body: bytes) -> UsageSnapshot:
+    try:
+        return extract_usage(json.loads(body))
+    except (ValueError, TypeError, RecursionError):
+        return UsageSnapshot()
 
 
 def _finish_stream(response: http.Response | None) -> Restoration:
@@ -1210,9 +1279,12 @@ class DLP:
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope)
             if not mapping and mime != "text/event-stream":
                 encoding = message_encoding(response)
-                if encoding != "identity":
+                body = (
                     await asyncio.to_thread(_checked_body, response.raw_content, encoding)
-                return Restoration()
+                    if encoding != "identity"
+                    else (response.raw_content or b"")
+                )
+                return Restoration(usage=_extract_json_usage(body))
             reserved = mapping_bytes(mapping)
             if not self._snapshot_budget.reserve(reserved):
                 raise OutputLimit("restoration snapshot budget")
@@ -1252,7 +1324,7 @@ class DLP:
                 flow_mapping.clear()
             if owned:
                 self.stats.end_flow()
-            await self.stats.record_terminal_async(mime, result)
+            await self.stats.record_terminal_async(mime, result, scope=flow_scope)
 
     async def _response_result(
         self, response: http.Response, mime: str, mapping: dict[str, str] | None, *, scope: str | None, protocol: StreamProtocol,

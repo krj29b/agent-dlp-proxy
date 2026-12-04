@@ -986,6 +986,10 @@ def _collect_stats(recent_limit: int, config: RuntimeConfig) -> dict[str, Any]:
     }
 
 
+def stats_report(*, recent_limit: int = 0, config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, Any]:
+    return _collect_stats(recent_limit, config)
+
+
 def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
     report = _collect_stats(recent_limit, config)
     lines = [config.mode.summary]

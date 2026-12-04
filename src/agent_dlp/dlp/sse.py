@@ -13,6 +13,7 @@ from threading import BoundedSemaphore
 from typing import Any
 
 from agent_dlp.dlp.types import TOKEN
+from agent_dlp.dlp.usage import UsageSnapshot, UsageTracker
 
 
 LOG = logging.getLogger("ai-dlp")
@@ -686,6 +687,11 @@ class SSE:
         self.decode_fallbacks: int = 0
         self.aborted: bool = False
         self.limit_exceeded = False
+        self._usage = UsageTracker()
+
+    @property
+    def usage(self) -> UsageSnapshot:
+        return self._usage.snapshot()
 
     @property
     def restored_placeholders(self) -> int:
@@ -919,6 +925,8 @@ class SSE:
         sep: bytes,
     ) -> bytes:
         payload = json.loads(raw)
+        if isinstance(payload, dict):
+            self._usage.observe(payload)
         if self.require_terminal:
             if not isinstance(payload, dict):
                 raise MalformedStream("expected an SSE object")

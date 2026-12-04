@@ -5653,6 +5653,313 @@ class ProseNerTests(unittest.TestCase):
         self.assertEqual(restore_json(masked, mapping), payload)
 
 
+class SessionReportTests(unittest.TestCase):
+    def test_usage_extraction_normalizes_anthropic_openai_and_gemini(self) -> None:
+        from agent_dlp.dlp.usage import UsageSnapshot, UsageTracker, extract_usage
+
+        tracker = UsageTracker()
+        tracker.observe({
+            "type": "message_start",
+            "message": {
+                "model": "claude-opus-5-5",
+                "usage": {
+                    "input_tokens": 120,
+                    "cache_read_input_tokens": 5000,
+                    "cache_creation_input_tokens": 300,
+                    "output_tokens": 10,
+                },
+            },
+        })
+        tracker.observe({"type": "message_delta", "usage": {"output_tokens": 250}})
+        self.assertEqual(
+            tracker.snapshot(),
+            UsageSnapshot(
+                model="claude-opus-5-5",
+                uncached_input_tokens=120,
+                cache_read_tokens=5000,
+                cache_write_tokens=300,
+                output_tokens=250,
+            ),
+        )
+        tracker.clear()
+        self.assertFalse(tracker.snapshot().has_tokens)
+
+        openai_resp = extract_usage({
+            "type": "response.completed",
+            "response": {
+                "model": "gpt-6.2-sol",
+                "usage": {
+                    "input_tokens": 1000,
+                    "input_tokens_details": {"cached_tokens": 900},
+                    "output_tokens": 80,
+                    "output_tokens_details": {"reasoning_tokens": 20},
+                },
+            },
+        })
+        self.assertEqual(
+            openai_resp,
+            UsageSnapshot(
+                model="gpt-6.2-sol",
+                uncached_input_tokens=100,
+                cache_read_tokens=900,
+                output_tokens=80,
+                reasoning_tokens=20,
+            ),
+        )
+
+        chat_resp = extract_usage({
+            "model": "gpt-4o",
+            "usage": {
+                "prompt_tokens": 500,
+                "prompt_tokens_details": {"cached_tokens": 200},
+                "completion_tokens": 40,
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            },
+        })
+        self.assertEqual((chat_resp.uncached_input_tokens, chat_resp.cache_read_tokens, chat_resp.output_tokens), (300, 200, 40))
+
+        gemini = extract_usage({
+            "modelVersion": "gemini-2.5-pro",
+            "response": {
+                "usageMetadata": {
+                    "promptTokenCount": 400,
+                    "cachedContentTokenCount": 100,
+                    "candidatesTokenCount": 50,
+                    "thoughtsTokenCount": 15,
+                },
+            },
+        })
+        self.assertEqual(
+            gemini,
+            UsageSnapshot(
+                model="gemini-2.5-pro",
+                uncached_input_tokens=300,
+                cache_read_tokens=100,
+                output_tokens=50,
+                reasoning_tokens=15,
+            ),
+        )
+        self.assertFalse(extract_usage("not-a-dict").has_tokens)
+        self.assertFalse(extract_usage({"usage": {"input_tokens": True, "output_tokens": -5}}).has_tokens)
+
+    def test_sse_and_dlp_stats_record_per_session_upstream_usage(self) -> None:
+        from agent_dlp.dlp.sse import SSE, StreamProtocol
+        from agent_dlp.dlp.usage import UsageSnapshot
+        from agent_dlp.proxy.addon import Restoration
+
+        stream = SSE({}, require_terminal=True, protocol=StreamProtocol.ANTHROPIC)
+        chunk = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-opus-5-5",'
+            b'"usage":{"input_tokens":50,"cache_read_input_tokens":1000,"cache_creation_input_tokens":20}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":75}}\n\n'
+            b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        stream.transform(chunk, final=True)
+        self.assertEqual(stream.usage.model, "claude-opus-5-5")
+        self.assertEqual(stream.usage.output_tokens, 75)
+        self.assertEqual(stream.usage.cache_read_tokens, 1000)
+
+        with tempfile.TemporaryDirectory() as folder:
+            stats = DLPStats(Path(folder) / "dlp-stats.json")
+            res = Restoration.from_stream(stream)
+            asyncio.run(stats.record_terminal_async("text/event-stream", res, scope="a" * 32))
+            asyncio.run(
+                stats.record_terminal_async(
+                    "application/json",
+                    Restoration(usage=UsageSnapshot(model="", uncached_input_tokens=10, output_tokens=5)),
+                    scope=None,
+                ),
+            )
+            upstream = stats.data["upstream_usage"]
+            self.assertEqual(upstream["total"]["calls"], 2)
+            self.assertEqual(upstream["by_model"]["claude-opus-5-5"]["cache_read_tokens"], 1000)
+            self.assertEqual(upstream["by_model"]["_unknown"]["uncached_input_tokens"], 10)
+            self.assertEqual(upstream["by_session"]["a" * 32]["total"]["output_tokens"], 75)
+
+            for idx in range(35):
+                asyncio.run(
+                    stats.record_terminal_async(
+                        "application/json",
+                        Restoration(usage=UsageSnapshot(model="m", uncached_input_tokens=1)),
+                        scope=f"{idx:032x}",
+                    ),
+                )
+            self.assertLessEqual(len(stats.data["upstream_usage"]["by_session"]), 32)
+
+    def test_build_session_report_deltas_and_local_agent_logs(self) -> None:
+        from datetime import UTC, datetime, timedelta
+
+        from agent_dlp.stack.report import build_session_report, collect_agent_log_usage, write_session_report
+
+        started = datetime(2026, 12, 4, 16, 0, 0, tzinfo=UTC)
+        ended = started + timedelta(seconds=120)
+        scope = "b" * 32
+        before = {
+            "headroom": {
+                "services": {
+                    "anthropic": {"source": "live", "requests": 10, "compressed": 5, "tokens_before": 1000, "tokens_saved": 100, "saved_usd": 0.1},
+                },
+                "totals": {"requests": 10, "compressed": 5, "tokens_before": 1000, "tokens_saved": 100, "saved_usd": 0.1},
+            },
+            "dlp": {
+                "requests": 10, "requests_with_redactions": 8, "rejected": 0, "rejected_by_reason": {},
+                "blocked": 0, "blocked_by_status": {"413": 0, "422": 0, "503": 0},
+                "unmapped_routes": {"allowed": 5, "blocked": 0}, "secrets_total": 0, "redactions_total": 20,
+                "by_kind": {"USERNAME": 8}, "by_endpoint": {"api.anthropic.com/v1/messages": {"requests": 10, "masked": 8, "redactions": 20}},
+                "restoration": {"responses_json": 1, "responses_sse": 9, "placeholders_restored_total": 4, "fallbacks": {"decode_error": 0, "sse_abort": 0, "output_limit": 0}},
+                "performance": {"bytes_scanned_total": 5000, "scan_latency_ms": {"count": 10, "avg": 5.0, "p95": 10.0, "max": 12.0}, "span_cache": {}},
+                "upstream_usage": {"total": {"calls": 10, "uncached_input_tokens": 500, "cache_read_tokens": 1000, "cache_write_tokens": 0, "output_tokens": 200, "reasoning_tokens": 0}, "by_model": {}, "by_session": {}},
+            },
+        }
+        after = {
+            "headroom": {
+                "services": {
+                    "anthropic": {"source": "live", "requests": 15, "compressed": 9, "tokens_before": 3000, "tokens_saved": 500, "saved_usd": 0.35},
+                },
+                "totals": {"requests": 15, "compressed": 9, "tokens_before": 3000, "tokens_saved": 500, "saved_usd": 0.35},
+            },
+            "dlp": {
+                "requests": 15, "requests_with_redactions": 13, "rejected": 1, "rejected_by_reason": {"websocket_upgrade": 1},
+                "blocked": 0, "blocked_by_status": {"413": 0, "422": 0, "503": 0},
+                "unmapped_routes": {"allowed": 8, "blocked": 0}, "secrets_total": 2, "redactions_total": 35,
+                "by_kind": {"USERNAME": 13, "SECRET": 2},
+                "by_endpoint": {"api.anthropic.com/v1/messages": {"requests": 15, "masked": 13, "redactions": 35}},
+                "restoration": {"responses_json": 1, "responses_sse": 14, "placeholders_restored_total": 9, "fallbacks": {"decode_error": 0, "sse_abort": 0, "output_limit": 0}},
+                "performance": {"bytes_scanned_total": 12000, "scan_latency_ms": {"count": 15, "avg": 6.0, "p95": 12.0, "max": 15.0}, "span_cache": {}},
+                "upstream_usage": {
+                    "total": {"calls": 15, "uncached_input_tokens": 700, "cache_read_tokens": 4000, "cache_write_tokens": 100, "output_tokens": 450, "reasoning_tokens": 0},
+                    "by_model": {"claude-opus-5-5": {"calls": 5, "uncached_input_tokens": 200, "cache_read_tokens": 3000, "cache_write_tokens": 100, "output_tokens": 250, "reasoning_tokens": 0}},
+                    "by_session": {
+                        scope: {
+                            "total": {"calls": 5, "uncached_input_tokens": 200, "cache_read_tokens": 3000, "cache_write_tokens": 100, "output_tokens": 250, "reasoning_tokens": 0},
+                            "by_model": {"claude-opus-5-5": {"calls": 5, "uncached_input_tokens": 200, "cache_read_tokens": 3000, "cache_write_tokens": 100, "output_tokens": 250, "reasoning_tokens": 0}},
+                        },
+                    },
+                },
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            claude_dir = home / ".claude" / "projects" / "demo"
+            claude_dir.mkdir(parents=True)
+            claude_log = claude_dir / "session.jsonl"
+            claude_log.write_text(
+                "\n".join([
+                    "{bad json",
+                    json.dumps({
+                        "timestamp": "2026-12-04T15:00:00Z", "requestId": "old",
+                        "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 999, "output_tokens": 99}},
+                    }),
+                    json.dumps({
+                        "timestamp": "2026-12-04T16:00:30Z", "requestId": "req-1",
+                        "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 200, "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 100, "output_tokens": 20}},
+                    }),
+                    json.dumps({
+                        "timestamp": "2026-12-04T16:00:31Z", "requestId": "req-1",
+                        "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 200, "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 100, "output_tokens": 250}},
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(claude_log, (ended.timestamp(), ended.timestamp()))
+
+            report = build_session_report(
+                agent="claude", mode="combined", scope_id=scope, exit_code=0,
+                started_at=started, ended_at=ended, before_stats=before, after_stats=after, home=home,
+            )
+            self.assertEqual(report["proxy"]["headroom"]["totals"]["tokens_saved"], 400)
+            self.assertEqual(report["proxy"]["headroom"]["totals"]["compression_pct"], 20.0)
+            self.assertEqual(report["proxy"]["dlp"]["requests"], 5)
+            self.assertEqual(report["proxy"]["dlp"]["by_kind"], {"SECRET": 2, "USERNAME": 5})
+            self.assertEqual(report["proxy"]["upstream_usage"]["scope"], "session")
+            self.assertEqual(report["proxy"]["upstream_usage"]["total"]["output_tokens"], 250)
+            self.assertEqual(report["agent_log"]["source"], "claude_jsonl")
+            self.assertEqual(report["agent_log"]["total"]["calls"], 1)
+            self.assertEqual(report["agent_log"]["total"]["output_tokens"], 250)
+
+            fallback_report = build_session_report(
+                agent="other", mode="combined", scope_id=None, exit_code=0,
+                started_at=started, ended_at=ended, before_stats=before, after_stats=after, home=home,
+            )
+            self.assertEqual(fallback_report["proxy"]["upstream_usage"]["scope"], "stack_delta")
+            self.assertEqual(fallback_report["proxy"]["upstream_usage"]["total"]["calls"], 5)
+            self.assertEqual(fallback_report["agent_log"]["source"], "unsupported")
+
+            codex_dir = home / ".codex" / "sessions" / "2026" / "12" / "04"
+            codex_dir.mkdir(parents=True)
+            codex_log = codex_dir / "rollout-1.jsonl"
+            codex_log.write_text(
+                "\n".join([
+                    json.dumps({"timestamp": "2026-12-04T16:00:05Z", "payload": {"type": "turn_context", "model": "gpt-6.2-sol"}}),
+                    json.dumps({
+                        "timestamp": "2026-12-04T16:00:10Z",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {"last_token_usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 800}, "output_tokens": 60, "output_tokens_details": {"reasoning_tokens": 10}}},
+                        },
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(codex_log, (ended.timestamp(), ended.timestamp()))
+            codex_usage = collect_agent_log_usage("codex", started_at=started, ended_at=ended, home=home)
+            self.assertEqual(codex_usage["source"], "codex_jsonl")
+            self.assertEqual(codex_usage["by_model"]["gpt-6.2-sol"]["cache_read_tokens"], 800)
+            self.assertEqual(codex_usage["total"]["uncached_input_tokens"], 200)
+
+            out_dir = home / "reports"
+            out_dir.mkdir()
+            written_dir = write_session_report(out_dir, report, agent="claude", ended_at=ended)
+            self.assertEqual(written_dir.name, "claude_20261204_160200.json")
+            self.assertEqual(json.loads(written_dir.read_text(encoding="utf-8"))["schema_version"], 1)
+
+            explicit = home / "nested" / "custom.json"
+            written_file = write_session_report(explicit, report, agent="claude", ended_at=ended)
+            self.assertEqual(written_file, explicit)
+            self.assertTrue(explicit.is_file())
+
+    def test_cli_run_save_report_writes_json_and_preserves_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            report_path = root / "out" / "session.json"
+            cfg = runtime_config.RuntimeConfig(
+                mode=runtime_config.Mode.COMBINED,
+                state_dir=root / "state",
+            )
+            cfg.ca_bundle.parent.mkdir(parents=True, exist_ok=True)
+            cfg.ca_bundle.write_text("dummy", encoding="utf-8")
+            sample_stats = {"uses_headroom": True, "headroom": None, "dlp": None}
+            with (
+                patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
+                patch.object(stack, "stack_lock", return_value=nullcontext()),
+                patch.object(stack, "ensure"),
+                patch.object(stack, "stats_report", return_value=sample_stats),
+                patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=7)),
+                redirect_stderr(err_out := StringIO()),
+            ):
+                rc = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=report_path)
+            self.assertEqual(rc, 7)
+            self.assertTrue(report_path.is_file())
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["session"]["agent"], "claude")
+            self.assertEqual(payload["session"]["exit_code"], 7)
+            self.assertIn("saved session report", err_out.getvalue())
+
+            with (
+                patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
+                patch.object(stack, "stack_lock", return_value=nullcontext()),
+                patch.object(stack, "ensure"),
+                patch.object(stack, "stats_report", side_effect=OSError("unavailable")),
+                patch("agent_dlp.stack.report.write_session_report", side_effect=OSError("disk full")),
+                patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=3)),
+                redirect_stderr(fail_err := StringIO()),
+            ):
+                rc_fail = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=report_path)
+            self.assertEqual(rc_fail, 3)
+            self.assertIn("could not save session report", fail_err.getvalue())
+
+
 def _selected_suite(
     classes: Sequence[type[unittest.TestCase]], selectors: Sequence[str], parser: argparse.ArgumentParser,
 ) -> unittest.TestSuite:
@@ -5691,6 +5998,7 @@ def main(argv: list[str] | None = None) -> int:
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
             TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
+            SessionReportTests,
         ))
     if args.with_prose_ner:
         classes.append(ProseNerTests)

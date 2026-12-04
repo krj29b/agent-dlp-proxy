@@ -1,9 +1,10 @@
 """Management CLI for the local agent-dlp-proxy checkout."""
 
 import argparse
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -12,7 +13,7 @@ from shutil import which
 import subprocess
 import sys
 import tomllib
-from typing import Never
+from typing import Any, Never
 
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.dlp.local import (
@@ -62,6 +63,10 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     run = commands.add_parser("run", help="Start the selected mode and run a coding agent")
     run.add_argument("--legacy-wrapper", action="store_true", help=argparse.SUPPRESS)
+    run.add_argument(
+        "--save-report", type=Path, metavar="PATH",
+        help="Save a JSON session report (proxy deltas, upstream usage, and local agent logs) on exit",
+    )
     run.add_argument("agent", help="Agent CLI name (default: codex, claude)")
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
@@ -152,7 +157,46 @@ def _launcher_session(config: RuntimeConfig) -> Iterator[SessionCredentials | No
         delete_session(config.state_dir, session.scope_id)
 
 
-def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig, *, legacy_wrapper: bool) -> int:
+def _capture_stats_safe(config: RuntimeConfig) -> dict[str, Any] | None:
+    from agent_dlp.stack import manager as stack
+
+    with suppress(Exception):
+        return stack.stats_report(config=config)
+    return None
+
+
+def _persist_session_report(
+    target: Path,
+    *,
+    agent: str,
+    config: RuntimeConfig,
+    scope_id: str | None,
+    exit_code: int,
+    started_at: datetime,
+    before_stats: Mapping[str, Any] | None,
+) -> None:
+    from agent_dlp.stack.report import build_session_report, write_session_report
+
+    ended_at = datetime.now(UTC)
+    after_stats = _capture_stats_safe(config)
+    try:
+        report = build_session_report(
+            agent=agent,
+            mode=str(config.mode),
+            scope_id=scope_id,
+            exit_code=exit_code,
+            started_at=started_at,
+            ended_at=ended_at,
+            before_stats=before_stats,
+            after_stats=after_stats,
+        )
+        written = write_session_report(target, report, agent=agent, ended_at=ended_at)
+        print(f"agent-dlp: saved session report to {written}", file=sys.stderr)
+    except Exception as exc:
+        print(f"agent-dlp: could not save session report: {exc}", file=sys.stderr)
+
+
+def _prepare_run_stack(agent: str, config: RuntimeConfig, *, legacy_wrapper: bool) -> list[str]:
     from agent_dlp.stack import manager as stack
 
     command = _agent_command(agent)
@@ -164,17 +208,45 @@ def _run_agent(agent: str, arguments: list[str], config: RuntimeConfig, *, legac
         raise RuntimeError("Missing CA bundle. Run agent-dlp start to prepare the stack.")
     if not config.mode.dlp_enabled:
         print(config.mode.summary, file=sys.stderr)
+    return command
+
+
+def _run_agent(
+    agent: str,
+    arguments: list[str],
+    config: RuntimeConfig,
+    *,
+    legacy_wrapper: bool,
+    save_report: Path | None = None,
+) -> int:
+    from agent_dlp.stack import manager as stack
+
+    command = _prepare_run_stack(agent, config, legacy_wrapper=legacy_wrapper)
     forwarded = arguments[1:] if not legacy_wrapper and arguments[:1] == ["--"] else arguments
+    started_at = datetime.now(UTC)
+    before_stats = _capture_stats_safe(config) if save_report is not None else None
     with _launcher_session(config) as session:
+        scope_id = session.scope_id if session is not None else None
         try:
             child = subprocess.run([*command, *forwarded], env=_agent_environment(config, session), check=False)  # noqa: S603
         except OSError as exc:
             raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
+    exit_code = _child_exit_status(child.returncode)
+    if save_report is not None:
+        _persist_session_report(
+            save_report,
+            agent=agent,
+            config=config,
+            scope_id=scope_id,
+            exit_code=exit_code,
+            started_at=started_at,
+            before_stats=before_stats,
+        )
     if legacy_wrapper:
         # A statistics failure must preserve the agent's exit status.
         with suppress(Exception):
             print(f"\n{stack.format_stats_snapshot(config=config)}", file=sys.stderr)
-    return _child_exit_status(child.returncode)
+    return exit_code
 
 
 def _child_exit_status(returncode: int) -> int:
@@ -250,7 +322,9 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if args.agent not in allowed_agents:
             choices = ", ".join(allowed_agents)
             parser.error(f"argument agent: invalid choice: {args.agent!r} (choose from {choices})")
-        return _run_agent(args.agent, args.agent_args, config, legacy_wrapper=args.legacy_wrapper)
+        return _run_agent(
+            args.agent, args.agent_args, config, legacy_wrapper=args.legacy_wrapper, save_report=args.save_report,
+        )
     if args.command == "config":
         return _inspect_config(args, config)
     elif args.command == "status":
