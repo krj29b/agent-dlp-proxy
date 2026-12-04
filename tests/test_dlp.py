@@ -3228,6 +3228,33 @@ class DlpHookTests(unittest.TestCase):
         asyncio.run(addon.response(cast(HTTPFlow, flow)))
         return sent, json.loads(flow.response.content)["content"][0]["text"]
 
+    def test_follow_up_restores_retained_mapping_after_scoped_eviction(self) -> None:
+        older, newer = "ProjectAlpha", "ProjectBravo"
+        policy = Policy(deny_terms=(("PROJECT", older), ("PROJECT", newer)))
+        with tempfile.TemporaryDirectory() as folder:
+            state_dir = Path(folder)
+            addon = DLP(state_dir / "dlp-stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=state_dir)
+            # Fit one PROJECT mapping per scope and keep aggregate capacity available.
+            addon.scanner = Scanner(policy, max_scope_vault_bytes=80)
+            _, owner = self._connect_scope(addon, state_dir, "owner")
+            _, other = self._connect_scope(addon, state_dir, "other")
+
+            old_token, _ = self._roundtrip_json(addon, "old", older, "Acknowledged", conn=owner)
+            self.assertRegex(old_token, r"^\[REDACTED_PROJECT_\d{29}\]$")
+            _, reply = self._roundtrip_json(addon, "before", "Continue", old_token, conn=owner)
+            self.assertEqual(reply, older)
+
+            new_token, _ = self._roundtrip_json(addon, "new", newer, "Acknowledged", conn=owner)
+            self.assertRegex(new_token, r"^\[REDACTED_PROJECT_\d{29}\]$")
+            self.assertEqual(addon.scanner.vault_metrics().evictions_total, 1)
+            echo = f"{old_token} / {new_token}"
+            sent, reply = self._roundtrip_json(addon, "after", "Continue", echo, conn=owner)
+            self.assertEqual((sent, reply), ("Continue", f"{old_token} / {newer}"))
+            _, other_reply = self._roundtrip_json(addon, "other", "Continue", echo, conn=other)
+            self.assertEqual(other_reply, echo)
+            self.assertFalse(addon.mappings)
+
     def test_vault_scope_isolation_concurrent_turns_deletion_untrusted_and_shutdown(self) -> None:
         with self.assertRaises(ConfigError):
             load_runtime_config(overrides={"vault_scope": "invalid"})

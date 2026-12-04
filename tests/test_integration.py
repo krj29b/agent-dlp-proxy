@@ -36,7 +36,7 @@ from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, Route
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
 from agent_dlp.proxy.addon import DLP, ENDPOINTS, route
 from agent_dlp.proxy.routes import load_route_registry
-from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session
+from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session, session_exists
 from agent_dlp.stack import manager as stack
 from agent_dlp.stack.state import Phase
 
@@ -903,6 +903,66 @@ class FullStackTests(unittest.TestCase):
             self.assertEqual(PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1])), [])
         finally:
             services.provider.responder = None
+
+    def test_stack_restart_invalidates_historical_restoration_mappings(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dlp-vault-restart-") as temp, MockProvider() as provider:
+            folder = Path(temp)
+            config = fixture_config(folder, Mode.DLP_ONLY, stats_unavailable=False)
+            upstream_ca = enable_provider_tls(provider, folder, config.routes.hosts())
+            env = child_environment(folder, config, provider.server_port, None)
+            commands = local_services(config, provider.server_port, upstream_ca)
+            server = Thread(target=provider.serve_forever, daemon=True)
+            server.start()
+            try:
+                with (
+                    patch.object(stack, "STATE", config.state_dir / "processes.json"),
+                    patch.object(stack, "service_environment", return_value=env),
+                    patch.object(stack, "service_commands", return_value=commands),
+                    patch.dict(os.environ, {"DLP_POLICY_FILE": env["DLP_POLICY_FILE"]}),
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()), stack.stack_lock(),
+                ):
+                    try:
+                        stack.start(config)
+                        services = RunningStack(folder, config.proxy_port, provider, {})
+                        self._assert_vault_restart(config, services)
+                    finally:
+                        stack.stop(config)
+                self.assertFalse(stack.listening(config.proxy_port))
+            finally:
+                provider.shutdown()
+                server.join()
+
+    def _assert_vault_restart(self, config: RuntimeConfig, services: RunningStack) -> None:
+        seed = provider_cases(CANARY)[0]
+        clean = provider_cases("Continue the conversation")[0]
+        old_session = services.open_session()
+        previous = replace(services, session=old_session)
+        status, response = previous.request(seed)
+        self.assertEqual(status, 200)
+        self.assertIn(CANARY.encode(), response)
+        (old_token,) = PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1]))
+        services.provider.responder = (
+            lambda path, _body: ("application/json", json.dumps(fixture_response(path, old_token)).encode())
+        )
+        status, response = previous.request(clean)
+        self.assertEqual(status, 200)
+        self.assertIn(CANARY.encode(), response)
+
+        stack.restart(config)
+        self.assertFalse(session_exists(config.state_dir, old_session.scope_id))
+        current = replace(services, session=services.open_session())
+        status, response = current.request(clean)
+        self.assertEqual(status, 200)
+        self.assertIn(old_token.encode(), response)
+        self.assertNotIn(CANARY.encode(), response)
+
+        services.provider.responder = None
+        status, response = current.request(seed)
+        self.assertEqual(status, 200)
+        self.assertIn(CANARY.encode(), response)
+        (new_token,) = PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1]))
+        self.assertNotEqual(new_token, old_token)
+        self.assertNotIn(CANARY, config.stats_file.read_text(encoding="utf-8"))
 
     def test_session_vault_isolation_across_concurrent_conversations(self) -> None:
         with running_stack(mode=Mode.DLP_ONLY) as services:
