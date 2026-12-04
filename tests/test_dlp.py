@@ -1955,6 +1955,94 @@ class TransportTests(unittest.TestCase):
         self.assertIn("SNAPSHOT", printed[0])
         self.assertIn("every 1.5s", printed[0])
 
+    def test_headroom_live_stats_includes_codex_ws_savings(self) -> None:
+        payload = json.dumps({
+            "summary": {
+                "api_requests": 10,
+                "compression": {"requests_compressed": 10, "total_tokens_before": 3000, "total_tokens_saved_all_layers": 100},
+                "codex_ws": {"units_total": 50, "units_modified": 10, "tokens_saved": 900},
+                "cost": {"total_saved_usd": 0.0},
+            },
+        }).encode("utf-8")
+        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: payload))))):
+            live = stack.headroom_live_stats(8782)
+        assert live is not None
+        self.assertEqual((live["tokens_before"], live["tokens_saved"]), (3900, 1000))
+        self.assertAlmostEqual(live["compression_pct"], 1000 * 100.0 / 3900, places=4)
+
+        invalid_ws = json.dumps({
+            "summary": {
+                "api_requests": 1,
+                "compression": {"requests_compressed": 1, "total_tokens_before": 100, "total_tokens_saved_all_layers": 20},
+                "codex_ws": {"tokens_saved": -5},
+            },
+        }).encode("utf-8")
+        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: invalid_ws))))):
+            live_invalid = stack.headroom_live_stats(8782)
+        assert live_invalid is not None
+        self.assertEqual((live_invalid["tokens_before"], live_invalid["tokens_saved"]), (100, 20))
+
+    def test_read_dlp_report_retries_transient_permission_error(self) -> None:
+        body = json.dumps({"schema_version": 2, "requests": 3})
+        calls = 0
+
+        def flaky_read(self_path: Path, *args: Any, **kwargs: Any) -> str:
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                raise PermissionError("sharing violation")
+            return body
+
+        with patch.object(Path, "read_text", autospec=True, side_effect=flaky_read), patch.object(stack.time, "sleep") as sleep_mock:
+            report = stack._read_dlp_report(Path("dlp-stats.json"), 8)
+        self.assertTrue(report["available"])
+        self.assertEqual(report["requests"], 3)
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+        with (
+            patch.object(Path, "read_text", side_effect=PermissionError("locked")),
+            patch.object(stack.time, "sleep") as sleep_fail,
+            self.assertRaisesRegex(RuntimeError, "unreadable or corrupt"),
+        ):
+            stack._read_dlp_report(Path("dlp-stats.json"), 8)
+        self.assertEqual(sleep_fail.call_count, 4)
+
+    def test_disable_script_reload_cancels_active_watchers(self) -> None:
+        active_task = Mock(done=Mock(return_value=False))
+        finished_task = Mock(done=Mock(return_value=True))
+        loader = SimpleNamespace(addons=[
+            SimpleNamespace(reloadtask=active_task),
+            SimpleNamespace(reloadtask=finished_task),
+            SimpleNamespace(reloadtask=None),
+        ])
+        addons = Mock(get=Mock(return_value=loader))
+        fake_ctx = SimpleNamespace(master=SimpleNamespace(addons=addons))
+        with patch.object(dlp_headroom_addon, "ctx", fake_ctx):
+            dlp_headroom_addon._disable_script_reload()
+        addons.get.assert_called_once_with("scriptloader")
+        active_task.cancel.assert_called_once()
+        finished_task.cancel.assert_not_called()
+
+        with patch.object(dlp_headroom_addon, "ctx", SimpleNamespace(master=None)):
+            dlp_headroom_addon._disable_script_reload()
+
+    def test_ready_rejects_proxy_after_addon_script_error(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            cfg = runtime_config.RuntimeConfig(state_dir=Path(folder))
+            log = cfg.state_dir / "mitmdump.log"
+            with patch.object(stack, "listening", return_value=True):
+                self.assertFalse(stack.ready(cfg.proxy_port, cfg, scanner_started=False))
+                self.assertTrue(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                log.write_text("DLP scanners ready\n", encoding="utf-8")
+                self.assertTrue(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                log.write_text("DLP scanners ready\nerror in script addon.py\n", encoding="utf-8")
+                self.assertFalse(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                log.write_text("DLP scanners ready\nAddon error: duplicate\n", encoding="utf-8")
+                self.assertFalse(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                log.write_text("error in script addon.py\nDLP scanners ready\n", encoding="utf-8")
+                self.assertTrue(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+
     def test_stack_ensure_starts_only_when_not_ready(self):
         with (patch.object(stack, "status", side_effect=[{"state": Phase.STOPPED}, {"state": Phase.READY}]),
               patch.object(stack, "start") as start_mock):

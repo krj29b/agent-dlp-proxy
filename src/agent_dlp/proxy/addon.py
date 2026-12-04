@@ -829,6 +829,18 @@ def _write_restoration_error(response: http.Response, reason: str) -> None:
     response.content = dump({"error": {"code": reason}})
 
 
+def _disable_script_reload() -> None:
+    """Stop mitmproxy from hot-reloading addon.py against stale sys.modules."""
+    addons = getattr(getattr(ctx, "master", None), "addons", None)
+    if addons is None:
+        return
+    loader = addons.get("scriptloader")
+    for script in getattr(loader, "addons", ()):
+        task = getattr(script, "reloadtask", None)
+        if task is not None and not task.done():
+            task.cancel()
+
+
 class DLP:
     # mitmproxy dispatches these hooks by name.
     def configure(self, updated: set[str]) -> None:
@@ -860,6 +872,7 @@ class DLP:
             self.stats.reset(policy=policy, scanner=scanner, resources=self.resource_metrics)
             self.scanner = scanner
         self.config = config
+        _disable_script_reload()
         print(config.mode.proxy_ready_message, flush=True)
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:

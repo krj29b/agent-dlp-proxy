@@ -78,15 +78,28 @@ def listening(port: int, timeout: float = 0.25) -> bool:
         return False
 
 
+def _proxy_log_healthy(log: Path, ready_message: str, *, scanner_started: bool) -> bool:
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return scanner_started
+    last_ready = text.rfind(ready_message)
+    if last_ready < 0 and not scanner_started:
+        return False
+    tail = text[last_ready:] if last_ready >= 0 else text
+    return "error in script " not in tail and "Addon error:" not in tail
+
+
 def ready(
     port: int, config: RuntimeConfig = DEFAULT_CONFIG, *, timeout: float = 1.0, scanner_started: bool = False,
 ) -> bool:
     try:
         if port == config.proxy_port:
-            log = config.state_dir / "mitmdump.log"
             if not listening(port, min(0.25, timeout)):
                 return False
-            return scanner_started or config.mode.proxy_ready_message in log.read_text(encoding="utf-8", errors="replace")
+            return _proxy_log_healthy(
+                config.state_dir / "mitmdump.log", config.mode.proxy_ready_message, scanner_started=scanner_started,
+            )
         with build_opener(ProxyHandler({})).open(f"http://{LOOPBACK}:{port}/health", timeout=timeout) as response:
             return response.status == 200
     except OSError:
@@ -557,7 +570,13 @@ def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
         raise RuntimeError(f"Stack is {report['state']} ({report['reason'] or 'operation in progress'}). Check agent-dlp status.")
 
 
-def headroom_live_stats(port):
+def _codex_ws_saved(summary: Mapping[str, Any]) -> int:
+    codex_ws = summary.get("codex_ws")
+    saved = codex_ws.get("tokens_saved", 0) if isinstance(codex_ws, Mapping) else 0
+    return saved if type(saved) is int and saved > 0 else 0
+
+
+def headroom_live_stats(port: int) -> dict[str, Any] | None:
     try:
         with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/stats", timeout=1.5) as response:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
@@ -566,8 +585,9 @@ def headroom_live_stats(port):
     summary = payload.get("summary", {})
     compression = summary.get("compression", {})
     tokens = payload.get("tokens", {})
-    before = compression.get("total_tokens_before") or tokens.get("total_before_compression") or 0
-    saved = compression.get("total_tokens_saved_all_layers") or compression.get("total_tokens_removed") or 0
+    ws_saved = _codex_ws_saved(summary)
+    before = (compression.get("total_tokens_before") or tokens.get("total_before_compression") or 0) + ws_saved
+    saved = (compression.get("total_tokens_saved_all_layers") or compression.get("total_tokens_removed") or 0) + ws_saved
     pct = (saved * 100.0 / before) if before else compression.get("avg_compression_pct", 0.0)
     return {
         "source": "live",
@@ -700,9 +720,18 @@ def format_recent_redactions(events: list[dict[str, Any]], *, limit: int = 8) ->
 DLP_COUNTS = ("requests", "requests_with_redactions", "rejected", "blocked", "secrets_total", "redactions_total")
 
 
+def _read_text_retry(path: Path) -> str:
+    for attempt in range(4):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            time.sleep(0.02 * (attempt + 1))
+    return path.read_text(encoding="utf-8")
+
+
 def _read_dlp_report(path: Path, recent_limit: int) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_retry(path))
         return _dlp_report(data, recent_limit)
     except FileNotFoundError:
         return {"available": False}
