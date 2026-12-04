@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from http.client import HTTPException
 from importlib.util import find_spec
 import json
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from agent_dlp.dlp.policy import PolicyError, load_policy
-from agent_dlp.config import ConfigError, Mode, RuntimeConfig, load_runtime_config
+from agent_dlp.config import ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
 from agent_dlp.stack import manager as stack
 
 if TYPE_CHECKING:
@@ -40,6 +40,16 @@ class RouteResult:
     route: str
     transport: Transport
     stages: tuple[Diagnostic, ...]
+
+
+@dataclass(frozen=True)
+class FunctionalHealth:
+    status: Literal["pass", "fail", "not_run", "not_applicable"]
+    mode: Mode
+    route_policy: RoutePolicy
+    diagnostics: tuple[Diagnostic, ...] = ()
+    routes: tuple[RouteResult, ...] = ()
+    scope: Literal["isolated_synthetic"] = "isolated_synthetic"
 
 
 def _check(id: str, passed: bool, count: int, remedy: str) -> Diagnostic:
@@ -119,11 +129,13 @@ def _forwarded(services: RunningStack, path: str, before: int, mode: Mode) -> tu
     requests = services.provider.requests()[before:]
     if len(requests) != 1 or requests[0][0] != path:
         return False, len(requests)
-    value = requests[0][1].get("input")
+    body = requests[0][1]
+    value = body.get("input")
     if not isinstance(value, str):
         return False, 1
-    expected = PLACEHOLDER.fullmatch(value) is not None if mode.dlp_enabled else value == CANARY
-    return expected, 1
+    if mode.dlp_enabled:
+        return PLACEHOLDER.fullmatch(value) is not None and CANARY not in json.dumps(body), 1
+    return value == CANARY, 1
 
 
 def _restoration(mode: Mode, forwarded: bool, echo: tuple[str, ...] | None) -> Diagnostic:
@@ -148,7 +160,7 @@ def probe_route(services: RunningStack, case: ProviderCase, transport: Transport
     stages = (
         _check("PROBE_ROUTE_RECOGNITION", recognized == 1, recognized, "Check that the proxy recognizes the fixture route."),
         _stage("PROBE_REQUEST_ACCEPTANCE", recognized > 0, accepted == 1, accepted,
-               "Check supported HTTPS JSON request handling."),
+               "Check HTTPS JSON request handling and the scanner in protected modes."),
         _stage("PROBE_FORWARDING", accepted > 0 or count > 0, forwarded and accepted == 1, count,
                "Check the selected mode's upstream routing and request handling."),
         _stage("PROBE_RESPONSE_COMPLETION", count > 0, echo is not None, int(echo is not None),
@@ -166,18 +178,57 @@ def _probe_sample(transport: Transport) -> ProviderCase:
     return ProviderCase(source.host, f"{source.path}?probe={PROBE_QUERY}", body)
 
 
-def _protocol_probe(mode: Mode) -> tuple[Diagnostic, list[RouteResult]]:
+def _strict_route_probe(services: RunningStack) -> Diagnostic:
+    unknown = replace(_probe_sample("json"), path="/v1/synthetic-unregistered")
+    before = len(services.provider.requests())
+    try:
+        with services.response(unknown) as response:
+            blocked = response.status == 403
+    except (HTTPException, OSError):
+        blocked = False
+    forwarded = len(services.provider.requests()) - before
+    return _check("PROBE_STRICT_ROUTE_POLICY", blocked and forwarded == 0, forwarded,
+                  "Check that strict route policy blocks unregistered requests before forwarding.")
+
+
+def _protocol_probe(config: RuntimeConfig) -> tuple[list[Diagnostic], list[RouteResult]]:
+    checks: list[Diagnostic] = []
     results: list[RouteResult] = []
     try:
         from tests.test_integration import running_stack
 
-        with running_stack(mode=mode, protocol_probe=True) as services:
+        with running_stack(mode=config.mode, route_policy=config.route_policy, protocol_probe=True) as services:
             for transport in ("json", "sse"):
-                results.append(probe_route(services, _probe_sample(transport), transport, mode))
+                results.append(probe_route(services, _probe_sample(transport), transport, config.mode))
+            if config.mode.dlp_enabled and config.route_policy == RoutePolicy.STRICT:
+                checks.append(_strict_route_probe(services))
     except Exception:
         # A subprocess or protocol exception can contain fixture data or local paths.
-        return _check("PROBE_FIXTURE", False, 0, "Check the local runtimes and retry the isolated probe."), results
-    return _check("PROBE_FIXTURE", True, 1, ""), results
+        fixture = _check("PROBE_FIXTURE", False, 0, "Check the local runtimes and retry the isolated probe.")
+    else:
+        fixture = _check("PROBE_FIXTURE", True, 1, "")
+    return [fixture, *checks], results
+
+
+def _probe_failed(checks: list[Diagnostic], routes: list[RouteResult]) -> bool:
+    return any(check.status == "fail" for check in checks) or any(
+        stage.status == "fail" for result in routes for stage in result.stages
+    )
+
+
+def status_health(config: RuntimeConfig, *, protocol_probe: bool) -> FunctionalHealth:
+    mode, policy = config.mode, config.route_policy
+    if not mode.dlp_enabled:
+        return FunctionalHealth("not_applicable", mode, policy)
+    if not protocol_probe:
+        return FunctionalHealth("not_run", mode, policy)
+    checks = [_runtime(config), _policy(config)]
+    routes: list[RouteResult] = []
+    if not _probe_failed(checks, routes):
+        probe_checks, routes = _protocol_probe(config)
+        checks.extend(probe_checks)
+    status = "fail" if _probe_failed(checks, routes) else "pass"
+    return FunctionalHealth(status, mode, policy, tuple(checks), tuple(routes))
 
 
 def _emit(
@@ -204,6 +255,21 @@ def _emit_text(mode: Mode | None, checks: list[Diagnostic], routes: list[RouteRe
     else:
         print(f"Mode {mode.value}")
         print("DLP enabled on mapped routes in the selected mode." if mode.dlp_enabled else "DLP disabled (unprotected).")
+    _print_probe_results(checks, routes)
+
+
+def print_status_health(health: FunctionalHealth) -> None:
+    label = health.status.replace("_", " ")
+    if health.status == "not_run":
+        print(f"Functional DLP health {label}. Use status --protocol-probe for the isolated check.")
+    elif health.status == "not_applicable":
+        print(f"Functional DLP health {label} ({health.mode}).")
+    else:
+        print(f"Functional DLP health {label} (isolated synthetic probe, {health.mode}, {health.route_policy}).")
+        _print_probe_results(health.diagnostics, health.routes)
+
+
+def _print_probe_results(checks: Sequence[Diagnostic], routes: Sequence[RouteResult]) -> None:
     for check in checks:
         _print_check(check)
     for result in routes:
@@ -234,8 +300,8 @@ def doctor(
     if policy.status == "fail":
         status = 2
     if protocol_probe and status == 0:
-        fixture, routes = _protocol_probe(config.mode)
-        checks.append(fixture)
-        status = int(fixture.status == "fail" or any(stage.status == "fail" for result in routes for stage in result.stages))
+        probe_checks, routes = _protocol_probe(config)
+        checks.extend(probe_checks)
+        status = int(_probe_failed(probe_checks, routes))
     _emit(config.mode, protocol_probe, json_output, status, checks, routes)
     return status

@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -68,6 +69,7 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("restart", help="Stop owned services and start with the selected configuration")
     status = commands.add_parser("status", help="Report the lifecycle state and protection")
     status.add_argument("--json", action="store_true", help="Print versioned JSON")
+    status.add_argument("--protocol-probe", action="store_true", help="Check DLP with isolated loopback fixtures")
     stats = commands.add_parser("stats", help="Show aggregate proxy statistics")
     stats.add_argument("--json", action="store_true", help="Print versioned JSON")
     stats.add_argument("--watch", nargs="?", const=2.0, type=float, metavar="SECONDS", help="Refresh stats (default: 2s)")
@@ -184,13 +186,16 @@ def _child_exit_status(returncode: int) -> int:
     return returncode
 
 
-def _show_status(config: RuntimeConfig, json_output: bool) -> None:
+def _show_status(config: RuntimeConfig, json_output: bool, *, protocol_probe: bool) -> int:
+    from agent_dlp.diagnostics import print_status_health, status_health
     from agent_dlp.stack import manager as stack
 
     report = stack.status(config)
+    health = status_health(config, protocol_probe=protocol_probe)
+    exit_code = int(health.status == "fail")
     if json_output:
-        print(json.dumps(report))
-        return
+        print(json.dumps({**report, "functional_health": asdict(health)}))
+        return exit_code
     print(f"State {report['state']}")
     print(f"Mode {report['mode'] or 'unknown'} (configured {report['configured_mode']})")
     print("Protection " + str(report["protection"]).replace("_", " "))
@@ -202,6 +207,8 @@ def _show_status(config: RuntimeConfig, json_output: bool) -> None:
         print(f"{report['reason']}. {report['remediation']}")
     for component in report["components"]:
         print(f"  {component['name']} on port {component['port']} {component['state']}")
+    print_status_health(health)
+    return exit_code
 
 
 def _show_config(config: RuntimeConfig, json_output: bool) -> None:
@@ -247,7 +254,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "config":
         return _inspect_config(args, config)
     elif args.command == "status":
-        _show_status(config, args.json)
+        return _show_status(config, args.json, protocol_probe=args.protocol_probe)
     else:
         with stack.stack_lock():
             if args.command == "stop":

@@ -89,6 +89,7 @@ class IntegrationDLP(DLP):
         super().__init__(unavailable / "dlp-stats.json" if unavailable.is_file() else None)
         self.events_path = folder / "addon-events.jsonl"
         self.probe = os.environ.get("DLP_TEST_PROTOCOL_PROBE") == "1"
+        self.fail_scan = os.environ.get("DLP_TEST_FAIL_SCAN") == "1"
         self.measure_tokens = os.environ.get("DLP_TEST_MEASURE_TOKENS") == "1"
         self.previous_prompts: dict[str, tuple[str, ...]] = {}
 
@@ -122,7 +123,11 @@ class IntegrationDLP(DLP):
         if self.probe:
             request = flow.request
             recognized = route(request.host, request.path, self.config) is not None
-            await super().request(flow)
+            if self.fail_scan and self.scanner is not None:
+                with patch.object(self.scanner, "sanitize", side_effect=RuntimeError("synthetic scan failure")):
+                    await super().request(flow)
+            else:
+                await super().request(flow)
             with self.events_path.open("a", encoding="utf-8") as events:
                 events.write(json.dumps({"recognized": recognized, "accepted": recognized and flow.response is None}) + "\n")
             return
@@ -481,6 +486,7 @@ def running_stack(
     route_policy: RoutePolicy = RoutePolicy.COMPATIBLE,
     responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
     extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
+    scanner_failure: bool = False,
 ) -> Iterator[RunningStack]:
     quiet = protocol_probe or token_fixture or responder is not None
     with (
@@ -505,6 +511,7 @@ def running_stack(
                 )
                 configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
+                env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
                 processes = stack.launch_services(
                     commands, env, config, quiet=quiet, cwd=folder if quiet else stack.ROOT,
                     bounded_logs=False,
@@ -685,17 +692,41 @@ class FullStackTests(unittest.TestCase):
     def test_doctor_observes_json_and_sse_in_the_selected_mode(self) -> None:
         from agent_dlp import cli as agent_dlp
 
-        for mode in (Mode.COMBINED, Mode.COMPRESSION_ONLY):
-            with (self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder,
+        profiles = ((Mode.DLP_ONLY, RoutePolicy.STRICT), (Mode.COMPRESSION_ONLY, RoutePolicy.COMPATIBLE))
+        for mode, policy in profiles:
+            with (self.subTest(mode=mode, policy=policy), tempfile.TemporaryDirectory() as folder,
                   redirect_stdout(output := StringIO()), redirect_stderr(errors := StringIO())):
                 user_state = Path(folder) / "processes.json"
                 user_state.write_text("user stack fixture", encoding="utf-8")
                 with patch.object(stack, "STATE", user_state):
-                    status = agent_dlp.main(["--mode", mode, "doctor", "--protocol-probe", "--json"])
+                    status = agent_dlp.main(["--mode", mode, "--route-policy", policy, "doctor", "--protocol-probe", "--json"])
                 self.assertEqual(user_state.read_text(encoding="utf-8"), "user stack fixture")
                 self.assertEqual(status, 0, output.getvalue())
                 self.assertEqual(errors.getvalue(), "")
                 self._assert_probe_report(output.getvalue(), mode)
+                self._assert_strict_probe(json.loads(output.getvalue())["diagnostics"], policy)
+
+    def test_status_reports_combined_strict_probe_separately_from_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(output := StringIO()):
+            with patch.object(stack, "STATE", Path(folder) / "processes.json"):
+                code = agent_dlp.main([
+                    "--state-dir", folder, "--mode", Mode.COMBINED, "--route-policy", RoutePolicy.STRICT,
+                    "status", "--protocol-probe", "--json",
+                ])
+            self.assertEqual(list(Path(folder).iterdir()), [])
+        self.assertEqual(code, 0, output.getvalue())
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["state"], "STOPPED")
+        health = report["functional_health"]
+        self.assertEqual((health["status"], health["scope"]), ("pass", "isolated_synthetic"))
+        self.assertEqual((health["mode"], health["route_policy"]), (Mode.COMBINED, RoutePolicy.STRICT))
+        self.assertEqual([result["transport"] for result in health["routes"]], ["json", "sse"])
+        self._assert_strict_probe(health["diagnostics"], RoutePolicy.STRICT)
+        self._assert_private_probe_output(output.getvalue())
+
+    def _assert_strict_probe(self, checks: list[dict[str, Any]], policy: RoutePolicy) -> None:
+        strict = [(item["status"], item["count"]) for item in checks if item["id"] == "PROBE_STRICT_ROUTE_POLICY"]
+        self.assertEqual(strict, [("pass", 0)] if policy == RoutePolicy.STRICT else [])
 
     def _assert_probe_report(self, payload: str, mode: Mode) -> None:
         report = json.loads(payload)
@@ -726,13 +757,39 @@ class FullStackTests(unittest.TestCase):
                              ["mitmdump.log", "processes.json"])
             self._assert_private_probe_output((services.folder / "addon-events.jsonl").read_text(encoding="utf-8"))
         fixture = diagnostics.Diagnostic("PROBE_FIXTURE", "pass", 1)
-        with patch.object(diagnostics, "_protocol_probe", return_value=(fixture, [result])):
+        with patch.object(diagnostics, "_protocol_probe", return_value=([fixture], [result])):
             for options in ([], ["--json"]):
                 with redirect_stdout(output := StringIO()), redirect_stderr(errors := StringIO()):
                     self.assertEqual(agent_dlp.main(["--mode", Mode.DLP_ONLY, "doctor", "--protocol-probe", *options]), 1)
                 self.assertEqual(errors.getvalue(), "")
                 self.assertIn("PROBE_RESPONSE_COMPLETION", output.getvalue())
                 self._assert_private_probe_output(output.getvalue())
+
+    def test_doctor_distinguishes_unavailable_route_and_scanner_failure(self) -> None:
+        from agent_dlp import diagnostics
+
+        case = diagnostics._probe_sample("json")
+        with running_stack(mode=Mode.DLP_ONLY, route_policy=RoutePolicy.STRICT,
+                           protocol_probe=True, scanner_failure=True) as services:
+            unknown = replace(case, path="/v1/synthetic-unregistered")
+            unmapped = diagnostics.probe_route(services, unknown, "json", Mode.DLP_ONLY)
+            scan_failed = diagnostics.probe_route(services, case, "json", Mode.DLP_ONLY)
+            self.assertEqual(services.provider.requests(), [])
+        self.assertEqual([stage.id for stage in unmapped.stages if stage.status == "fail"], ["PROBE_ROUTE_RECOGNITION"])
+        self.assertEqual([stage.id for stage in scan_failed.stages if stage.status == "fail"], ["PROBE_REQUEST_ACCEPTANCE"])
+
+    def test_doctor_distinguishes_restoration_failure_from_response_completion(self) -> None:
+        from agent_dlp import diagnostics
+
+        def responder(path: str, _body: dict[str, Any]) -> tuple[str, bytes]:
+            return "application/json", json.dumps(fixture_response(path, "unexpected synthetic echo")).encode()
+
+        with running_stack(mode=Mode.DLP_ONLY, protocol_probe=True, responder=responder) as services:
+            result = diagnostics.probe_route(services, diagnostics._probe_sample("json"), "json", Mode.DLP_ONLY)
+            strict = diagnostics._strict_route_probe(services)
+        self.assertEqual([stage.status for stage in result.stages[:-1]], ["pass"] * 4)
+        self.assertEqual((result.stages[-1].id, result.stages[-1].status), ("PROBE_PLACEHOLDER_RESTORATION", "fail"))
+        self.assertEqual((strict.id, strict.status, strict.count), ("PROBE_STRICT_ROUTE_POLICY", "fail", 1))
 
     def _assert_private_probe_output(self, payload: str) -> None:
         from agent_dlp.diagnostics import PROBE_KEY, PROBE_QUERY

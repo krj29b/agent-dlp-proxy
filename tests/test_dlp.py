@@ -1252,12 +1252,14 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual((report["mode"], report["protection"]), ("compression-only", "disabled"))
         self.assertEqual(report["configured_route_policy"], "compatible")
         self.assertIsNone(report["active_route_policy"])
+        self.assertEqual(report["functional_health"]["status"], "not_applicable")
 
     def test_ready_status_reports_active_route_policy_and_scope(self) -> None:
         with (
             patch.object(stack, "_owned_process", return_value=Mock()),
             patch.object(stack, "_has_listener", return_value=True),
             patch.object(stack, "ready", return_value=True),
+            patch.object(diagnostics, "_protocol_probe") as probe,
         ):
             for policy in RoutePolicy:
                 overrides = {
@@ -1276,6 +1278,37 @@ class LifecycleTests(unittest.TestCase):
                 action = "blocked" if policy == RoutePolicy.STRICT else "passed through without scanning"
                 self.assertIn(f"requests on intercepted API hosts are {action}", output.getvalue())
                 self.assertIn("Coverage is limited to traffic intercepted by this proxy.", output.getvalue())
+                self.assertIn("Functional DLP health not run", output.getvalue())
+        probe.assert_not_called()
+
+    def test_ready_status_reports_sanitized_functional_failure(self) -> None:
+        config = load_runtime_config(overrides={
+            "mode": Mode.DLP_ONLY, "state_dir": str(self.path.parent), "ca_dir": str(self.path.parent / "ca"),
+        })
+        config.ca_bundle.touch()
+        write_state(self.path, replace(self._state(Phase.READY), config=config.fingerprint()))
+        fixture = diagnostics.Diagnostic("PROBE_FIXTURE", "pass", 1)
+        failed = diagnostics.Diagnostic("PROBE_REQUEST_ACCEPTANCE", "fail", 0, "Check the scanner.")
+        route = diagnostics.RouteResult("openai.responses", "json", (failed,))
+        with (
+            patch.object(agent_dlp, "load_runtime_config", return_value=config),
+            patch.object(stack, "_owned_process", return_value=Mock()),
+            patch.object(stack, "_has_listener", return_value=True),
+            patch.object(stack, "ready", return_value=True),
+            patch.object(diagnostics, "_runtime", return_value=diagnostics.Diagnostic("RUNTIME_MISSING", "pass", 0)),
+            patch.object(diagnostics, "_protocol_probe", return_value=([fixture], [route])),
+        ):
+            with redirect_stdout(output := StringIO()):
+                self.assertEqual(agent_dlp.main(["status", "--protocol-probe", "--json"]), 1)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["state"], "READY")
+            health = report["functional_health"]
+            self.assertEqual(health["status"], "fail")
+            self.assertEqual(health["routes"][0]["stages"][0]["id"], failed.id)
+            with redirect_stdout(output := StringIO()):
+                self.assertEqual(agent_dlp.main(["status", "--protocol-probe"]), 1)
+            self.assertIn("Functional DLP health fail (isolated synthetic probe", output.getvalue())
+            self.assertIn(failed.id, output.getvalue())
 
     def test_service_logs_retain_only_two_bounded_segments(self) -> None:
         log = self.path.with_name("service.log")
