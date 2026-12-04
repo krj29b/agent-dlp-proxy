@@ -47,7 +47,9 @@ from agent_dlp.dlp import engine as engine_module
 from agent_dlp.dlp import local as local_dlp
 from agent_dlp.dlp import policy as policy_module
 from agent_dlp.dlp import sse as sse_module
-from agent_dlp.dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SessionVault, walk
+from agent_dlp.dlp.engine import (
+    BudgetExceeded, DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SensitiveJsonField, SessionVault, walk,
+)
 from agent_dlp.dlp.local import (
     MAX_INPUT_BYTES, MAX_REPORTED_FINDINGS, UnsupportedInputError, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
@@ -1845,6 +1847,51 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(seen, [("description", "Run command on Windows"), ("", "command"), ("content", "Hello")])
         self.assertEqual(Scanner(Policy()).sanitize(payload), (payload, {}))
 
+    def test_strict_json_rejects_sensitive_preserved_fields_before_creating_a_vault(self) -> None:
+        scanner = Scanner(Policy())
+        canary = "sk-ant-" + "strict-fixture" * 4
+        card = int("41" + "1" * 14)
+        cases = (
+            ("key", {"metadata": {canary: "fixture"}}),
+            ("key", {"tools": [{"parameters": {"properties": {canary: {"type": "string"}}}}]}),
+            ("number", {"messages": [{"content": [{"input": {"numbers": [card]}}]}]}),
+            ("number", {"metadata": {"aPi_KeY": 123.5}}),
+            ("metadata field", {"tools": [{"type": "function", "name": canary}]}),
+            ("metadata field", {"prompt_cache_key": canary}),
+            ("metadata field", {"input": [{"type": "compaction", "encrypted_content": canary}]}),
+        )
+        for field, payload in cases:
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(SensitiveJsonField, f"^DLP detected sensitive data in a JSON {field}$"):
+                    scanner.sanitize({"password": "earlier fixture", **payload}, scope="strict-test", strict=True)
+                self.assertEqual(scanner.active_scopes(), ())
+                self.assertEqual(scanner.sanitize(payload, commit=False), (payload, {}))
+
+    def test_schema_metadata_skips_do_not_apply_to_nested_examples_or_tool_payloads(self) -> None:
+        scanner = Scanner(Policy())
+        canary = "sk-ant-" + "schema-fixture" * 4
+        schema = {
+            "type": "object",
+            "properties": {"type": {"type": "string"}, "children": {"items": {"type": "string"}}},
+            "default": {"type": canary},
+            "examples": [{"type": canary}],
+        }
+        cases = (
+            {"tools": [{"name": "lookup", "input_schema": schema}]},
+            {"tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema}}]},
+            {"text": {"format": {"type": "json_schema", "name": "fixture", "schema": schema}}},
+            {"tools": [{"functionDeclarations": [{"name": "lookup", "parametersJsonSchema": schema}]}]},
+            {"generationConfig": {"responseJsonSchema": schema}},
+            {"contents": [{"parts": [{"functionCall": {"name": "lookup", "args": {"type": canary}}}]}]},
+        )
+        for strict in (False, True):
+            for index, payload in enumerate(cases):
+                with self.subTest(strict=strict, case=index):
+                    clean, mapping = scanner.sanitize(payload, commit=False, strict=strict)
+                    self.assertNotIn(canary, json.dumps(clean))
+                    self.assertEqual(set(mapping.values()), {canary})
+                    self.assertEqual(restore_json(clean, mapping), payload)
+
     def test_walk_scopes_skips_to_scalar_protocol_leaves_and_scans_nested_payloads(self) -> None:
         scanner = Scanner(Policy())
         ant_canary = "sk-ant-" + "fixture" * 5
@@ -2477,6 +2524,41 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(restore_json(forwarded, addon.mappings[flow.id]), payload)
             addon.error(flow)
 
+    def test_http_layer_rejects_strict_json_fields_before_forwarding(self) -> None:
+        canary = "sk-ant-" + "strict-fixture" * 4
+        body = json.dumps({"input": [{"type": "function_call", "name": canary}]}).encode()
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            addon.config = replace(addon.config, route_policy=RoutePolicy.STRICT)
+            flow, destinations, downstream = self._run_http_request(addon, body)
+            self.assertEqual((destinations, downstream), ([], []))
+            self.assertEqual(flow.response and flow.response.status_code, 422)
+            self.assertEqual(flow.response and flow.response.raw_content, b"DLP detected sensitive data in a JSON metadata field")
+            self.assertFalse(addon.mappings)
+            self.assertNotIn(canary, addon.stats.path.read_text(encoding="utf-8"))
+
+    def test_http_strict_json_preserves_clean_protocol_fields_and_authorization(self) -> None:
+        canary = "sk-ant-" + "strict-fixture" * 4
+        payload = {
+            "model": "claude-sonnet-4-6", "max_tokens": 1024, "temperature": 0.5, "stream": False,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": canary}]}],
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            addon.config = replace(addon.config, mode=Mode.DLP_ONLY, route_policy=RoutePolicy.STRICT)
+            addon.forward = dlp_headroom_addon.prepare_origin
+            authorization = "Bearer " + canary
+            request = Request.make("POST", "https://api.anthropic.com/v1/messages", json.dumps(payload).encode(), {
+                "content-type": "application/json", "authorization": authorization,
+            })
+            flow = FakeFlow(request=request)
+            asyncio.run(addon.request(cast(HTTPFlow, flow)))
+            self.assertIsNone(flow.response)
+            self.assertEqual(request.headers["authorization"], authorization)
+            self.assertNotIn(canary.encode(), request.content or b"")
+            self.assertEqual(restore_json(json.loads(request.content or b""), addon.mappings[flow.id]), payload)
+
     def test_http_layer_sends_only_sanitized_request_data(self) -> None:
         secret = "sk-test1234567890abcdefghij"
         body = json.dumps({"input": secret}).encode()
@@ -2534,9 +2616,9 @@ class DlpHookTests(unittest.TestCase):
             started: asyncio.Future[asyncio.Task[Any]] = asyncio.get_running_loop().create_future()
             release = asyncio.Event()
 
-            async def finish_scan(function: Callable[..., Any], *args: Any) -> Any:
+            async def finish_scan(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
                 if function is not _scan_uncommitted:
-                    return await real_to_thread(function, *args)
+                    return await real_to_thread(function, *args, **kwargs)
                 worker = asyncio.current_task()
                 assert worker is not None
                 started.set_result(worker)
@@ -3016,14 +3098,14 @@ class DlpHookTests(unittest.TestCase):
 
         real_to_thread = asyncio.to_thread
 
-        async def slow_scan(fn: Callable[..., Any], *args: Any) -> Any:
+        async def slow_scan(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
             if fn is not _scan_uncommitted:
-                return await real_to_thread(fn, *args)
+                return await real_to_thread(fn, *args, **kwargs)
             worker = asyncio.current_task()
             assert worker is not None
             started.set_result(worker)
             await release.wait()
-            return fn(*args)
+            return fn(*args, **kwargs)
 
         with patch("agent_dlp.proxy.addon.asyncio.to_thread", new=slow_scan):
             req_task = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
