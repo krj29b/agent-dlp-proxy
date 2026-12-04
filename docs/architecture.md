@@ -105,7 +105,7 @@ Default scanning runs strictly on the Python 3.12+ standard library for instant 
 
 ### Standalone text scanning
 
-`agent_dlp.py` dispatches `scan` and `sanitize` directly to [the local scanner service](../src/agent_dlp/dlp/local.py). The command resolves the DLP policy independently of route packs and stack lifecycle settings. The input adapter reads up to 8 MiB, checks UTF-8 encoding, and validates file types before passing text to `Scanner.detect_text()`.
+The CLI dispatches `scan` and `sanitize` directly to [the local scanner service](../src/agent_dlp/dlp/local.py). The command resolves the DLP policy independently of route packs and stack lifecycle settings. The input adapter reads up to 8 MiB, checks UTF-8 encoding, and validates file types before passing text to `Scanner.detect_text()`.
 
 The local service uses the same detectors, allowlist rules, and overlap resolution as the proxy. Secret, policy, and structured PII detections receive full coverage. Each overlapping portion takes the highest-priority category. Ties favor higher confidence, longer matches, earlier starts, then alphabetical category order. The proxy's literal-placeholder guard has highest priority and keeps each input placeholder intact for single-pass restoration. Allowlisted prose is skipped. Other prose detections are masked whole when disjoint from accepted spans. Text covered only by a rejected prose detection can remain visible.
 
@@ -198,7 +198,7 @@ Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolve
 
 ### Lifecycle state machine (`stack.py` & `stack_state.py`)
 
-Managed services (`mitmdump`, plus `anthropic`, `openai`, `google` Headroom instances when `mode.uses_headroom` is true) are tracked in `<state_dir>/stack-state.json` with `(pid, created)` process identities so reused PIDs or unrelated listeners are never signaled.
+Managed services (`mitmdump`, plus `anthropic`, `openai`, `google` Headroom instances when `mode.uses_headroom` is true) are tracked in `<state_dir>/processes.json` with `(pid, created)` process identities so reused PIDs or unrelated listeners are never signaled.
 
 ```mermaid
 stateDiagram-v2

@@ -56,7 +56,7 @@ agent-dlp stats --json --recent 0
 agent-dlp stop
 ```
 
-Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex` and `claude` by default (plus any agents registered in an external route pack). It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, invoke `agent_dlp.py` directly with the runtime Python as shown below.
+Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex` and `claude` by default (plus any agents registered in an external route pack). It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, run `-m agent_dlp` with the runtime Python as shown below.
 
 ### Operating modes
 
@@ -88,7 +88,7 @@ safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --w
 safe-ai-stop
 ```
 
-After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed `safe-codex` and `safe-claude` launchers. For a direct PowerShell launch from the checkout, run `& .\.venvs\runtime\Scripts\python.exe .\agent_dlp.py run codex` or substitute `claude`.
+After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed `safe-codex` and `safe-claude` launchers. For a direct PowerShell launch from the checkout, run `& .\.venvs\runtime\Scripts\python.exe -m agent_dlp run codex` or substitute `claude`.
 
 You can also use the unified CLI directly from the checkout:
 
@@ -106,9 +106,9 @@ From PowerShell without Cygwin:
 
 ```powershell
 Set-Location "$HOME\agent-dlp-proxy"
-.\.venvs\runtime\Scripts\python.exe .\agent_dlp.py run codex -- --help
-.\.venvs\runtime\Scripts\python.exe .\agent_dlp.py stats
-.\.venvs\runtime\Scripts\python.exe .\agent_dlp.py stop
+.\.venvs\runtime\Scripts\python.exe -m agent_dlp run codex -- --help
+.\.venvs\runtime\Scripts\python.exe -m agent_dlp stats
+.\.venvs\runtime\Scripts\python.exe -m agent_dlp stop
 ```
 
 ### Lifecycle and status
@@ -371,7 +371,7 @@ The [performance regression qualification guide](docs/qualification/performance-
 
 ## Scope of protection
 
-- The filter covers HTTPS POST requests with JSON payloads only for the hosts and paths listed in [dlp_headroom_addon.py](src/agent_dlp/proxy/addon.py). Unrecognized routes may pass through unfiltered. WebSocket traffic, traffic outside the proxy, and technical keys skipped during scanning fall outside the scope of protection.
+- The filter covers HTTPS POST requests with JSON payloads only for the hosts and paths listed in [the route registry](src/agent_dlp/proxy/routes.py). Unrecognized routes may pass through unfiltered. WebSocket traffic, traffic outside the proxy, and technical keys skipped during scanning fall outside the scope of protection.
 - The SSE processor in `dlp/sse.py` reassembles chunked TCP frames **and** buffers partial `[REDACTED_...]` prefixes across consecutive SSE delta events for Anthropic (`text_delta`, `input_json_delta`, `thinking_delta`), OpenAI Chat Completions (`content`, `tool_calls`), OpenAI/Codex Responses (`output_text.delta`, `function_call_arguments.delta`), and Gemini / Cloud Code Assist (`candidates[].content.parts[].text`), including JSON-string escaping for streamed tool arguments.
 - The [provider protocol compatibility matrix](docs/qualification/protocol-compatibility.md) lists tested routes, stream contracts, modes, and verification limits.
 - Default mode relies on deterministic secret patterns, validated structured PII, and local policy rules. Share only the data the agent may need for the task.

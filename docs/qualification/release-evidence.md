@@ -50,7 +50,7 @@
 ### Explicitly excluded / limitations
 - **Prose NER (`prose` extra):** Excluded due to upstream Transformers/Optimum ONNX advisories ([dependency-audit.md](../dependency-audit.md)).
 - **Consumer OAuth / Antigravity routes:** Excluded from built-in core (`ADR-003`; operator-owned external TOML route packs supported).
-- **Active exception (`LEDGER-03`, expires `2026-12-31`):** Time-bounded exception for unreachable `tornado==6.5.10` CVEs in `.venv` (`mitmdump` only).
+- **Baseline exception (`LEDGER-03`, recorded expiry `2026-12-31`):** Time-bounded exception for unreachable `tornado==6.5.10` CVEs in the v0.2.0 `.venv` (`mitmdump` only). See the [dependency audit](../dependency-audit.md) for the current exception and expiry.
 - **Test scope:** Automated qualification uses synthetic offline fixtures; live provider APIs, real commercial agent binaries, signed provenance/SBOM (P3), and cross-version upgrade/rollback automation remain deferred to P3.
 
 ---
