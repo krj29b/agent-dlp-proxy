@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import StrEnum
 import json
 import logging
 import re
@@ -620,6 +621,31 @@ def _extract_event_header(lines: list[bytes]) -> bytes:
     return b"".join(header_parts)
 
 
+class StreamProtocol(StrEnum):
+    GENERIC = "generic"
+    ANTHROPIC = "anthropic"
+    CHAT = "chat"
+    RESPONSES = "responses"
+    GEMINI = "gemini"
+
+
+class MalformedStream(ValueError):
+    """Invalid or incomplete upstream SSE data."""
+
+
+def _failure_frame(protocol: StreamProtocol, code: str, sequence: int) -> bytes:
+    message = "DLP restoration failed"
+    detail = {"type": "api_error", "code": code, "message": message}
+    if protocol == StreamProtocol.GEMINI:
+        return b"data: " + dump({"error": {"code": 502, "status": "INTERNAL", "message": code}}) + b"\n\n"
+    if protocol == StreamProtocol.CHAT:
+        return b"data: " + dump({"error": detail}) + b"\n\n"
+    payload: dict[str, Any] = {"type": "error", "error": detail}
+    if protocol == StreamProtocol.RESPONSES:
+        payload.update(code=code, message=message, param=None, sequence_number=sequence)
+    return b"event: error\ndata: " + dump(payload) + b"\n\n"
+
+
 class SSE:
     """Reassemble chunked SSE events and restore placeholders across delta events."""
 
@@ -632,9 +658,13 @@ class SSE:
         sorted_keys: tuple[str, ...] | None = None,
         max_key_len: int | None = None,
         require_terminal: bool = False,
+        protocol: StreamProtocol = StreamProtocol.GENERIC,
         max_pending_channels: int = MAX_PENDING_CHANNELS,
         max_pending_bytes: int = MAX_PENDING_BYTES,
     ) -> None:
+        self.next_sequence = 0
+        self.protocol = protocol
+        self.failure_code = ""
         self.require_terminal = require_terminal
         self.terminal = False
         self.open_candidates: set[int] = set()
@@ -678,7 +708,7 @@ class SSE:
         except (ValueError, TypeError, AttributeError, RecursionError) as exc:
             self.limit_exceeded = isinstance(exc, OutputLimit)
             self.decode_fallbacks += int(not self.limit_exceeded)
-            output.extend(self.abort("DLP restoration limit" if isinstance(exc, OutputLimit) else "DLP malformed stream"))
+            output.extend(self.abort(exc))
         return bytes(output)
 
     def _emit(self, output: bytearray, data: bytes) -> None:
@@ -711,20 +741,25 @@ class SSE:
 
     def _finish(self, output: bytearray) -> None:
         if self.require_terminal and not self.terminal:
-            raise ValueError("missing terminal SSE event")
+            raise MalformedStream("missing terminal SSE event")
         if self.buffer.strip():
-            raise ValueError("incomplete SSE frame")
+            raise MalformedStream("incomplete SSE frame")
         with output_budget(min(MAX_BODY, self.remaining_output)):
             for frame in self._flush_channels(list(self.pending), self.last_sep):
                 self._emit(output, frame)
         self.clear()
 
-    def abort(self, reason: str) -> bytes:
-        self.failed = True
-        self.aborted = True
+    def abort(self, exc: Exception) -> bytes:
+        self.failed = self.aborted = True
+        if isinstance(exc, OutputLimit):
+            self.failure_code = "restoration_limit"
+        elif isinstance(exc, (MalformedStream, json.JSONDecodeError, UnicodeDecodeError)):
+            self.failure_code = "malformed_stream"
+        else:
+            self.failure_code = "restoration_failed"
         self.clear()
-        LOG.warning(reason)
-        return b'event: error\ndata: {"type":"error","error":{"type":"restoration_error","message":"DLP restoration failed"}}\n\n'
+        LOG.warning("DLP stream failure: %s", self.failure_code)
+        return _failure_frame(self.protocol, self.failure_code, self.next_sequence)
 
     def clear(self) -> None:
         self.open_candidates.clear()
@@ -805,6 +840,8 @@ class SSE:
             return event
         raw = b"\n".join(value for _, value in data)
         if raw.strip() == b"[DONE]":
+            if self.protocol in (StreamProtocol.ANTHROPIC, StreamProtocol.GEMINI):
+                raise MalformedStream("unexpected completion sentinel")
             self.terminal = True
             return b"".join(self._flush_channels(list(self.pending), sep)) + event
         return self._transform_json_event(event, lines, data, raw, sep)
@@ -836,12 +873,35 @@ class SSE:
         return transformed
 
     def _observe_completion(self, payload: dict[str, Any]) -> None:
-        if payload.get("type") in ("response.completed", "response.failed", "response.incomplete", "message_stop", "error"):
+        sequence = payload.get("sequence_number")
+        if self.protocol == StreamProtocol.RESPONSES and isinstance(sequence, int):
+            self.next_sequence = sequence + 1
+        kind = payload.get("type")
+        if isinstance(payload.get("error"), dict) or kind == "error":
             self.terminal = True
-        if "error" in payload or (payload.get("promptFeedback") or {}).get("blockReason"):
+        elif kind in ("response.completed", "response.failed", "response.incomplete"):
+            self._provider_terminal(StreamProtocol.RESPONSES)
+        elif kind == "message_stop":
+            self._provider_terminal(StreamProtocol.ANTHROPIC)
+        elif self.protocol in (StreamProtocol.GENERIC, StreamProtocol.GEMINI):
+            self._observe_candidates(payload)
+
+    def _provider_terminal(self, expected: StreamProtocol) -> None:
+        if self.protocol not in (expected, StreamProtocol.GENERIC):
+            raise MalformedStream("unexpected provider terminal")
+        self.terminal = True
+
+    def _observe_candidates(self, payload: dict[str, Any]) -> None:
+        candidates, wrapped = _gemini_candidates(payload)
+        envelope = payload["response"] if wrapped else payload
+        if (envelope.get("promptFeedback") or {}).get("blockReason"):
             self.terminal = True
-        for candidate in payload.get("candidates", []):
-            index = candidate.get("index", 0)
+        for position, candidate in enumerate(candidates or []):
+            if not isinstance(candidate, dict):
+                raise MalformedStream("invalid stream candidate")
+            index = candidate.get("index", position)
+            if not isinstance(index, int):
+                raise MalformedStream("invalid candidate index")
             if candidate.get("finishReason"):
                 self.open_candidates.discard(index)
             else:
@@ -859,7 +919,9 @@ class SSE:
         sep: bytes,
     ) -> bytes:
         payload = json.loads(raw)
-        if self.require_terminal and isinstance(payload, dict):
+        if self.require_terminal:
+            if not isinstance(payload, dict):
+                raise MalformedStream("expected an SSE object")
             self._observe_completion(payload)
         if not self.mapping or self._can_bypass(event):
             return event

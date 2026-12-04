@@ -13,6 +13,12 @@ Offline qualification on 2026-12-01 checks status, content type, event order and
 
 Route matching also recognizes Anthropic `/v1/messages/count_tokens`, OpenAI `/v1/responses/compact`, and Gemini `:countTokens`. Those endpoints, Gemini `/v1` streaming, vendor-specific gateway behavior, HTTP/2, and WebSockets are outside this end-to-end transcript matrix. See the route registry and threat model for supported deployment boundaries.
 
+## Protected SSE failures
+
+The proxy validates completion even when a request has no new placeholders. The Messages API uses `message_stop`, Chat Completions uses `[DONE]`, Responses accepts a terminal response event or the compatibility `[DONE]` sentinel, and Gemini tracks finish reasons across observed candidates. A provider error also ends a stream. OpenAI-compatible custom paths with no identifiable API use the generic completion rules.
+
+On malformed JSON, incomplete framing, a missing terminal event, overflow, or a restoration failure, previously emitted complete events may already be visible. The client must discard the partial result. The stream emits one error and suppresses subsequent output. Messages and Responses receive an SSE `error` event. Chat Completions receives a data frame with an `error` object, and Gemini receives a data frame with a Google-style `error` object. Buffered SSE failures replace the entire body with HTTP 502. Fixed reason codes distinguish `malformed_stream`, `restoration_limit`, and `restoration_failed`.
+
 ## Compressed bodies
 
 Mapped requests and protected buffered JSON and SSE responses accept one gzip member, one zlib-wrapped deflate stream, or one zstd frame per body. Both the encoded body and its decoded content must fit the 8 MiB limit. A second member or frame, padding, or any other trailing bytes cause the whole body to be rejected.

@@ -607,9 +607,19 @@ class FullStackTests(unittest.TestCase):
                     status, raw = services.request(case)
                     self.assertEqual(status, 200)
                     frames = decode_stream(raw)
-                    self.assertEqual(frames[-1], ("error", {
-                        "type": "error", "error": {"type": "restoration_error", "message": "DLP restoration failed"},
-                    }))
+                    event, payload = frames[-1]
+                    if not isinstance(payload, dict):
+                        self.fail("expected a provider error object")
+                    if case.path.endswith("/messages"):
+                        self.assertEqual((event, payload["type"]), ("error", "error"))
+                        self.assertEqual(payload["error"]["code"], "malformed_stream")
+                    elif case.path.endswith("/responses"):
+                        self.assertEqual((event, payload["code"]), ("error", "malformed_stream"))
+                    elif case.path.endswith("/completions"):
+                        self.assertEqual((event, payload["error"]["code"]), (None, "malformed_stream"))
+                    else:
+                        self.assertEqual((event, payload["error"]["status"]), (None, "INTERNAL"))
+                        self.assertEqual(payload["error"]["code"], 502)
 
     def _provider_stream_cases(self) -> list[ProviderCase]:
         cases = []

@@ -24,7 +24,7 @@ from mitmproxy import connection, ctx, exceptions, http
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RoutePolicy, RuntimeConfig, VaultScope, child_runtime_config
 from agent_dlp.dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES, CacheMetrics, Scanner, VaultMetrics, mapping_bytes
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
-from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, OutputLimit, ReplacementCount, dump, output_budget, restoration_slot, restore_json
+from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, MalformedStream, OutputLimit, ReplacementCount, StreamProtocol, dump, output_budget, restoration_slot, restore_json
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec
 from agent_dlp.proxy.session import session_exists, verify_proxy_authorization
 
@@ -47,6 +47,7 @@ MAX_QUEUED_SCANS = 16
 MAX_PENDING_SCAN_BYTES = 32 * 1024 * 1024
 MAX_INFLIGHT_MAPPING_BYTES = 32 * 1024 * 1024
 MAX_RESTORATION_SNAPSHOT_BYTES = 32 * 1024 * 1024
+STREAM_PROTOCOL = "dlp_stream_protocol"
 SNAPSHOT_LIMIT_FLOW = "agent_dlp_snapshot_limit"
 
 
@@ -763,6 +764,19 @@ def _should_offload_response(raw: bytes | None, encoding: str) -> bool:
     return raw is not None and (encoding != "identity" or len(raw) >= RESPONSE_OFFLOAD_BYTES)
 
 
+def _stream_protocol(spec: RouteSpec | None, path: str) -> StreamProtocol:
+    if spec is None:
+        return StreamProtocol.GENERIC
+    if spec.backend == "openai":
+        endpoint = spec.headroom_path or path.partition("?")[0]
+        if endpoint.endswith("/chat/completions"):
+            return StreamProtocol.CHAT
+        if "responses" in endpoint.split("/"):
+            return StreamProtocol.RESPONSES
+        return StreamProtocol.GENERIC
+    return StreamProtocol.GEMINI if spec.backend == "google" else StreamProtocol.ANTHROPIC
+
+
 def _restore_response_body(
     raw: bytes | None,
     encoding: str,
@@ -770,15 +784,16 @@ def _restore_response_body(
     mapping: dict[str, str],
     sorted_keys: tuple[str, ...] | None = None,
     max_key_len: int | None = None,
+    protocol: StreamProtocol = StreamProtocol.GENERIC,
 ) -> tuple[bytes, Restoration]:
     body = _checked_body(raw, encoding)
     if mime == "text/event-stream":
-        stream = SSE(mapping, require_terminal=True, sorted_keys=sorted_keys, max_key_len=max_key_len)
+        stream = SSE(mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys, max_key_len=max_key_len)
         restored = stream.transform(body, final=True)
         if stream.limit_exceeded:
             raise OutputLimit("buffered SSE limit")
         if stream.failed:
-            raise ValueError("buffered SSE restoration failed")
+            raise MalformedStream(stream.failure_code)
         return restored, Restoration.from_stream(stream)
     count = ReplacementCount()
     with restoration_slot(), output_budget(MAX_RESTORED_BYTES):
@@ -924,6 +939,7 @@ class DLP:
     async def _protect(self, flow: http.HTTPFlow, port: int, scanner: Scanner, spec: RouteSpec | None) -> None:
         # mitmproxy forwards when the request hook returns without a response.
         flow.response = http.Response.make(422, b"DLP could not sanitize the request")
+        flow.metadata[STREAM_PROTOCOL] = _stream_protocol(spec, flow.request.path)
         flow.metadata[PROTECTED_FLOW] = True
         self.stats.begin_flow(scanner)
         try:
@@ -1141,7 +1157,8 @@ class DLP:
                 return
             self._stream_snapshot_bytes[flow.id] = snap_bytes
             flow.response.headers.pop("content-length", None)
-            flow.response.stream = SSE(mapping, require_terminal=True, sorted_keys=sorted_keys, max_key_len=max_key_len)
+            protocol = flow.metadata.get(STREAM_PROTOCOL, StreamProtocol.GENERIC)
+            flow.response.stream = SSE(mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys, max_key_len=max_key_len)
 
     async def _restore_buffered(
         self,
@@ -1150,21 +1167,22 @@ class DLP:
         mapping: dict[str, str],
         sorted_keys: tuple[str, ...],
         max_key_len: int,
+        protocol: StreamProtocol,
     ) -> Restoration:
         encoding = message_encoding(response)
         raw = response.raw_content
         if _should_offload_response(raw, encoding):
             restored, result = await asyncio.to_thread(
-                _restore_response_body, raw, encoding, mime, mapping, sorted_keys, max_key_len,
+                _restore_response_body, raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol,
             )
         else:
-            restored, result = _restore_response_body(raw, encoding, mime, mapping, sorted_keys, max_key_len)
+            restored, result = _restore_response_body(raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol)
         response.headers.pop("content-encoding", None)
         response.content = restored
         return result
 
     async def _restore_flow_response(
-        self, response: http.Response, mime: str, flow_mapping: dict[str, str], *, scope: str | None,
+        self, response: http.Response, mime: str, flow_mapping: dict[str, str], *, scope: str | None, protocol: StreamProtocol,
     ) -> Restoration:
         mapping: dict[str, str] = {}
         snap_bytes = 0
@@ -1179,12 +1197,12 @@ class DLP:
             if not self._snapshot_budget.reserve(reserved):
                 raise OutputLimit("restoration snapshot budget")
             snap_bytes = reserved
-            return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len)
+            return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len, protocol)
         except (ValueError, TypeError, RecursionError) as exc:
             LOG.warning("DLP response restoration failed")
             limited = isinstance(exc, (OutputLimit, RequestTooLarge))
             reason = "restoration_limit" if limited else "restoration_failed"
-            if isinstance(exc, BodyEncodingError):
+            if isinstance(exc, (BodyEncodingError, MalformedStream)):
                 reason = str(exc)
             _write_restoration_error(response, reason)
             return Restoration(
@@ -1206,7 +1224,8 @@ class DLP:
         result = Restoration(sse_abort=True, output_limit=True) if snapshot_limited else Restoration()
         try:
             if response is not None and not snapshot_limited:
-                result = await self._response_result(response, mime, flow_mapping, scope=flow_scope)
+                protocol = flow.metadata.get(STREAM_PROTOCOL, StreamProtocol.GENERIC)
+                result = await self._response_result(response, mime, flow_mapping, scope=flow_scope, protocol=protocol)
         finally:
             self._release_flow_budgets(flow.id)
             if flow_mapping is not None:
@@ -1216,12 +1235,12 @@ class DLP:
             await self.stats.record_terminal_async(mime, result)
 
     async def _response_result(
-        self, response: http.Response, mime: str, mapping: dict[str, str] | None, *, scope: str | None,
+        self, response: http.Response, mime: str, mapping: dict[str, str] | None, *, scope: str | None, protocol: StreamProtocol,
     ) -> Restoration:
         if response.stream:
             return _finish_stream(response)
         if mapping is not None and _is_restorable_mime(mime):
-            return await self._restore_flow_response(response, mime, mapping, scope=scope)
+            return await self._restore_flow_response(response, mime, mapping, scope=scope, protocol=protocol)
         return Restoration()
 
     def error(self, flow: http.HTTPFlow) -> None:
