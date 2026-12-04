@@ -232,7 +232,7 @@ Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effecti
 
 ### Route coverage policy
 
-Set `DLP_ROUTE_POLICY=strict` or use `agent-dlp --route-policy strict start` with a stopped stack. In combined and DLP-only modes, all hosts declared in the built-in routes and configured route packs are API hosts. Strict policy rejects unregistered paths on those hosts before forwarding. Registered routes still require supported HTTPS POST JSON requests. Separate sign-in hosts remain outside the inspection scope unless a route pack registers them. Compression-only mode leaves the route coverage policy inactive.
+Set `DLP_ROUTE_POLICY=strict` or use `agent-dlp --route-policy strict start` with a stopped stack. In combined and DLP-only modes, all hosts declared in the built-in routes and configured route packs are API hosts. Strict policy rejects unregistered paths on those hosts before forwarding. Registered routes still require supported HTTPS POST JSON requests. Strict policy also returns HTTP 422 when it detects sensitive data in a JSON key, a number, or a preserved protocol string. Separate sign-in hosts remain outside the inspection scope unless a route pack registers them. Compression-only mode leaves the policy inactive. [Request JSON field coverage](docs/request-field-coverage.md)
 
 `agent-dlp status` reports the active policy when the stack is ready. `agent-dlp stats` reports allowed and blocked unmapped requests observed on API hosts, using counts only. Requests that bypass the proxy or pass through an unintercepted tunnel are outside those counters and the policy's enforcement scope. Network-wide enforcement requires separate egress controls.
 

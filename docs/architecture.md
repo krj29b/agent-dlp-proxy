@@ -172,7 +172,7 @@ sequenceDiagram
 | --- | --- |
 | `413` | Declared `Content-Length` (`requestheaders`), original/decompressed/sanitized JSON body exceeds `MAX_BODY` (8 MiB), single masked value exceeds `MAX_ORIGINAL_BYTES` (256 KiB), or per-request unique mappings exceed `MAX_REQUEST_MAPPING_BYTES` (4 MiB). |
 | `415` | Mapped route uses non-POST, non-HTTPS, non-JSON, unsupported encoding, or HTTP trailers. |
-| `422` | Invalid JSON, non-object root, > 8,192 mappings, or unexpected sanitization/forwarding error. |
+| `422` | Invalid JSON, non-object root, a detection in a preserved JSON field under strict policy, > 8,192 mappings, or unexpected sanitization/forwarding error. [Request JSON field coverage](request-field-coverage.md) |
 | `503` | Mapped protected request arrives before `Scanner` finishes startup warmup, or scan admission / in-flight mapping capacity is exhausted. |
 
 ### Resource budgets and admission control

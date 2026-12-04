@@ -15,7 +15,9 @@ from agent_dlp.dlp.secrets import scan_secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, apply_spans, resolve_spans
 
 
-type WalkContext = Literal["root", "envelope", "tool_def", "schema", "config", "payload"]
+type WalkContext = Literal["root", "envelope", "tool_def", "schema", "schema_map", "config", "payload"]
+type PreservedField = Literal["key", "number", "metadata field"]
+type CheckPreserved = Callable[[str, str, PreservedField], None]
 
 ROOT_SKIP = frozenset({
     "model", "id", "object", "service_tier", "truncation", "prompt_cache_key",
@@ -35,6 +37,7 @@ _CONTEXT_SKIP: dict[WalkContext, frozenset[str]] = {
     "envelope": ENVELOPE_SKIP,
     "tool_def": TOOL_DEF_SKIP,
     "schema": SCHEMA_SKIP,
+    "schema_map": frozenset(),
     "config": CONFIG_SKIP,
     "payload": frozenset(),
 }
@@ -43,7 +46,7 @@ _ROOT_DICT_ENVELOPES = frozenset({"systemInstruction", "system_instruction"})
 _ROOT_TOOL_DEFS = frozenset({"tools", "functions"})
 _ROOT_CONFIGS = frozenset({
     "tool_choice", "reasoning", "text", "response_format",
-    "cache_control", "generationConfig", "generation_config",
+    "cache_control", "generationConfig", "generation_config", "output_config",
 })
 _ENVELOPE_LIST_CONTAINERS = frozenset({"content", "parts", "summary", "tool_calls"})
 _ENVELOPE_DICT_CONTAINERS = frozenset({
@@ -51,7 +54,17 @@ _ENVELOPE_DICT_CONTAINERS = frozenset({
     "message", "delta", "inlineData", "fileData", "source", "cache_control",
 })
 _TOOL_DEF_CONTAINERS = frozenset({"function", "functionDeclarations", "function_declarations"})
-_SCHEMA_KEYS = frozenset({"parameters", "input_schema", "schema", "responseSchema", "response_schema"})
+_SCHEMA_KEYS = frozenset({
+    "parameters", "input_schema", "schema",
+    "parametersJsonSchema", "parameters_json_schema",
+    "responseSchema", "response_schema", "responseJsonSchema", "response_json_schema",
+})
+_SCHEMA_MAP_KEYS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+_SCHEMA_CHILD_KEYS = frozenset({
+    "items", "prefixItems", "additionalItems", "additionalProperties", "unevaluatedItems",
+    "unevaluatedProperties", "propertyNames", "contains", "not", "if", "then", "else",
+    "allOf", "anyOf", "oneOf", "contentSchema",
+})
 _CONFIG_CONTAINERS = frozenset({"function", "format", "json_schema"})
 
 SECRET_KEYS = frozenset({
@@ -73,6 +86,10 @@ _HMAC_BYTES = 12
 
 class BudgetExceeded(ValueError):
     """A DLP logical byte or entry budget was exceeded."""
+
+
+class SensitiveJsonField(ValueError):
+    """A strict request contains a detection in a field that must stay intact."""
 
 
 def _utf8_len(text: str) -> int:
@@ -355,6 +372,16 @@ def _config_child_context(key: str, value: Any) -> WalkContext:
     return "schema" if key in _SCHEMA_KEYS else "payload"
 
 
+def _schema_child_context(context: WalkContext, key: str, value: Any) -> WalkContext:
+    if context == "schema_map":
+        return "schema" if isinstance(value, dict) else "payload"
+    if key in _SCHEMA_MAP_KEYS and isinstance(value, dict):
+        return "schema_map"
+    if key in _SCHEMA_CHILD_KEYS and isinstance(value, (dict, list)):
+        return "schema"
+    return "payload"
+
+
 def _child_context(context: WalkContext, key: str, value: Any) -> WalkContext:
     if context == "root":
         return _root_child_context(key, value)
@@ -364,8 +391,8 @@ def _child_context(context: WalkContext, key: str, value: Any) -> WalkContext:
         return _tool_def_child_context(key, value)
     if context == "config":
         return _config_child_context(key, value)
-    if context == "schema" and isinstance(value, (dict, list)):
-        return "schema"
+    if context in ("schema", "schema_map"):
+        return _schema_child_context(context, key, value)
     return "payload"
 
 
@@ -374,27 +401,43 @@ def _walk_entry(
     item: Any,
     transform: Callable[[str, str], str],
     context: WalkContext,
-    skip: frozenset[str],
+    check_preserved: CheckPreserved | None,
 ) -> Any:
+    if check_preserved is not None:
+        check_preserved(key, "", "key")
     if isinstance(item, str):
-        return item if key in skip else transform(item, key)
-    return _walk(item, transform, _child_context(context, key, item))
+        if key not in _CONTEXT_SKIP[context]:
+            return transform(item, key)
+        if check_preserved is not None:
+            check_preserved(item, key, "metadata field")
+        return item
+    return _walk(item, transform, _child_context(context, key, item), check_preserved, key=key)
 
 
-def _walk(value: Any, transform: Callable[[str, str], str], context: WalkContext) -> Any:
+def _walk(
+    value: Any,
+    transform: Callable[[str, str], str],
+    context: WalkContext,
+    check_preserved: CheckPreserved | None,
+    *,
+    key: str = "",
+) -> Any:
     if isinstance(value, str):
         return transform(value, "")
     if isinstance(value, list):
-        return [_walk(item, transform, context) for item in value]
+        return [_walk(item, transform, context, check_preserved) for item in value]
     if isinstance(value, dict):
-        skip = _CONTEXT_SKIP[context]
-        return {key: _walk_entry(key, item, transform, context, skip) for key, item in value.items()}
+        return {name: _walk_entry(name, item, transform, context, check_preserved) for name, item in value.items()}
+    if check_preserved is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
+        check_preserved(str(value), key, "number")
     return value
 
 
-def walk(value: Any, transform: Callable[[str, str], str]) -> Any:
-    """Recursively transform JSON string values while skipping only known scalar protocol metadata."""
-    return _walk(value, transform, "root")
+def walk(
+    value: Any, transform: Callable[[str, str], str], *, check_preserved: CheckPreserved | None = None,
+) -> Any:
+    """Transform eligible JSON strings and optionally check fields whose values are preserved."""
+    return _walk(value, transform, "root", check_preserved)
 
 
 class Scanner:
@@ -634,10 +677,16 @@ class Scanner:
             self._remember(digest, resolved)
         return resolved
 
+    def _check_preserved(self, text: str, key: str, field: PreservedField) -> None:
+        if (field == "number" and key.lower() in SECRET_KEYS) or self.detect_text(text):
+            raise SensitiveJsonField(f"DLP detected sensitive data in a JSON {field}")
+
     def sanitize(
-        self, payload: Any, *, commit: bool = True, scope: str | None = DEFAULT_SCOPE,
+        self, payload: Any, *, commit: bool = True, scope: str | None = DEFAULT_SCOPE, strict: bool = False,
     ) -> tuple[Any, dict[str, str]]:
         """Sanitize a JSON payload, returning (sanitized_payload, mapping)."""
+        if strict:
+            walk(payload, lambda text, _key: text, check_preserved=self._check_preserved)
         vault = self._resolve_vault(scope)
         mapping: dict[str, str] = {}
         by_value: dict[tuple[str, str], str] = {}

@@ -547,6 +547,7 @@ class FullStackTests(unittest.TestCase):
     def test_strict_route_policy_blocks_unmapped_requests_before_forwarding(self) -> None:
         mapped = provider_cases(CANARY)[0]
         unknown = replace(mapped, path="/v1/synthetic-unregistered?marker=private-query")
+        sensitive_key = replace(mapped, body={**mapped.body, "metadata": {CANARY: "fixture"}})
         for policy in RoutePolicy:
             with self.subTest(policy=policy), running_stack(mode=Mode.DLP_ONLY, route_policy=policy) as services:
                 status, restored = services.request(mapped)
@@ -559,9 +560,13 @@ class FullStackTests(unittest.TestCase):
                 self.assertEqual(status, 403 if strict else 200)
                 if strict:
                     self.assertNotIn(b"private-query", body)
+                status, body = services.request(sensitive_key)
+                self.assertEqual(status, 422 if strict else 200)
+                if strict:
+                    self.assertEqual(body, b"DLP detected sensitive data in a JSON key")
                 upstream = services.provider.requests()
                 self.assertEqual([path for path, _ in upstream], [mapped.path] if strict else [
-                    mapped.path, unknown.path.partition("?")[0],
+                    mapped.path, unknown.path.partition("?")[0], mapped.path,
                 ])
                 self.assertNotIn(CANARY, json.dumps(upstream[0]))
                 self._assert_unmapped_stats(services, strict=strict)
@@ -572,12 +577,12 @@ class FullStackTests(unittest.TestCase):
         stats_path = services.folder / "logs" / "dlp-stats.json"
         expected = {"allowed": int(not strict), "blocked": int(strict)}
         deadline = time.monotonic() + 8
-        raw = stats_path.read_text(encoding="utf-8")
+        raw = stack._read_text_retry(stats_path)
         while time.monotonic() < deadline:
             if json.loads(raw)["unmapped_routes"] == expected:
                 break
             time.sleep(0.05)
-            raw = stats_path.read_text(encoding="utf-8")
+            raw = stack._read_text_retry(stats_path)
         self.assertEqual(json.loads(raw)["unmapped_routes"], expected)
         report = stack._read_dlp_report(stats_path, 0)
         self.assertEqual(report["unmapped_routes"], expected)

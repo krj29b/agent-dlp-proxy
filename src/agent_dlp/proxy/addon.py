@@ -22,7 +22,10 @@ from backports import zstd as zstd_codec
 from mitmproxy import connection, ctx, exceptions, http
 
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RoutePolicy, RuntimeConfig, VaultScope, child_runtime_config
-from agent_dlp.dlp.engine import BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES, CacheMetrics, Scanner, VaultMetrics, mapping_bytes
+from agent_dlp.dlp.engine import (
+    BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES,
+    CacheMetrics, Scanner, SensitiveJsonField, VaultMetrics, mapping_bytes,
+)
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, MalformedStream, OutputLimit, ReplacementCount, StreamProtocol, dump, output_budget, restoration_slot, restore_json
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec
@@ -656,9 +659,9 @@ def sanitize_request(
 
 
 def _sanitize_body(
-    scanner: Scanner, body: bytes, *, commit: bool, scope: str | None = DEFAULT_SCOPE,
+    scanner: Scanner, body: bytes, *, commit: bool, scope: str | None = DEFAULT_SCOPE, strict: bool = False,
 ) -> tuple[bytes, dict[str, str]]:
-    clean, mapping = scanner.sanitize(_json_body(body), commit=commit, scope=scope)
+    clean, mapping = scanner.sanitize(_json_body(body), commit=commit, scope=scope, strict=strict)
     try:
         content = dump(clean)
         if len(content) > MAX_BODY:
@@ -672,9 +675,11 @@ def _sanitize_body(
 type ScanResult = tuple[bytes, dict[str, str], int]
 
 
-def _scan_uncommitted(scanner: Scanner, body: bytes | None, encoding: str, scope: str | None) -> ScanResult:
+def _scan_uncommitted(
+    scanner: Scanner, body: bytes | None, encoding: str, scope: str | None, *, strict: bool = False,
+) -> ScanResult:
     decoded = _checked_body(body, encoding)
-    content, mapping = _sanitize_body(scanner, decoded, commit=False, scope=scope)
+    content, mapping = _sanitize_body(scanner, decoded, commit=False, scope=scope, strict=strict)
     return content, mapping, len(decoded)
 
 
@@ -691,6 +696,7 @@ async def _scan_request(
     *,
     scope: str | None = DEFAULT_SCOPE,
     admission: ScanAdmission | None = None,
+    strict: bool = False,
 ) -> ScanResult:
     raw_size = len(body) if body is not None else 0
     if admission is not None:
@@ -710,7 +716,7 @@ async def _scan_request(
             release_once()
 
     try:
-        task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding, scope))
+        task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding, scope, strict=strict))
     except BaseException:
         release_once()
         raise
@@ -1049,6 +1055,7 @@ class DLP:
             started = time.perf_counter()
             content, mapping, size = await _scan_request(
                 scanner, request.raw_content, message_encoding(request), scope=scope, admission=self._admission,
+                strict=self.config.route_policy == RoutePolicy.STRICT,
             )
             self.stats.record_scan(size, (time.perf_counter() - started) * 1000)
             if not flow.metadata.get(PROTECTED_FLOW):
@@ -1068,7 +1075,7 @@ class DLP:
         except RequestTooLarge:
             mapping.clear()
             await self._fail_protected(flow, 413, b"DLP request body exceeds the size limit")
-        except BodyEncodingError as exc:
+        except (BodyEncodingError, SensitiveJsonField) as exc:
             mapping.clear()
             await self._fail_protected(flow, 422, str(exc).encode("ascii"))
         except BudgetExceeded:
