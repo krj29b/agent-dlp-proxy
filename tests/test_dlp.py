@@ -1717,6 +1717,33 @@ class TransportTests(unittest.TestCase):
             wire = encode_stream(frames)
             self.assertEqual(complete(wire) + complete(b""), wire)
 
+    def test_provider_failure_with_fragmented_and_buffered_sse(self) -> None:
+        token = "[REDACTED_SECRET_123]"
+        for path, transcript in TRANSCRIPTS.items():
+            spec = next(route for route in dlp_headroom_addon.DEFAULT_ROUTES.routes if route.compiled().fullmatch(path))
+            protocol = dlp_headroom_addon._stream_protocol(spec, path)
+            delta = encode_stream(transcript(token)[:1])
+            wrong = b'data: {"type":"message_stop"}\n\n'
+            if protocol == sse_module.StreamProtocol.ANTHROPIC:
+                wrong = b"data: [DONE]\n\n"
+            if protocol == sse_module.StreamProtocol.RESPONSES:
+                delta = encode_stream([("response.output_text.delta", {
+                    "type": "response.output_text.delta", "item_id": "m", "delta": token[:8], "sequence_number": 41,
+                })])
+            for tail in (wrong, b"data: {broken}\n\n"):
+                stream = SSE({token: "fixture"}, require_terminal=True, protocol=protocol)
+                wire = delta + tail
+                output = b"".join(stream(bytes([c])) for c in wire) + stream(b"")
+                self.assertIn(b"malformed_stream", output)
+                if protocol == sse_module.StreamProtocol.RESPONSES:
+                    self.assertIn(b'"sequence_number":42', output)
+                self.assertNotIn(wrong, output)
+                self.assertFalse(stream.pending)
+                with self.assertRaisesRegex(sse_module.MalformedStream, "malformed_stream"):
+                    dlp_headroom_addon._restore_response_body(
+                        wire, "identity", "text/event-stream", {token: "fixture"}, protocol=protocol,
+                    )
+
     def test_sse_all_network_boundaries(self):
         person = "[REDACTED_PERSON_1]"
         secret = "[REDACTED_SECRET_2]"
