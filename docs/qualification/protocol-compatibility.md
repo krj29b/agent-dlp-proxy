@@ -13,6 +13,12 @@ Offline qualification on 2026-12-01 checks status, content type, event order and
 
 Route matching also recognizes Anthropic `/v1/messages/count_tokens`, OpenAI `/v1/responses/compact`, and Gemini `:countTokens`. Those endpoints, Gemini `/v1` streaming, vendor-specific gateway behavior, HTTP/2, and WebSockets are outside this end-to-end transcript matrix. See the route registry and threat model for supported deployment boundaries.
 
+## Compressed bodies
+
+Mapped requests and protected buffered JSON and SSE responses accept one gzip member, one zlib-wrapped deflate stream, or one zstd frame per body. Both the encoded body and its decoded content must fit the 8 MiB limit. A second member or frame, padding, or any other trailing bytes cause the whole body to be rejected.
+
+Malformed, truncated, or trailing compressed request data returns HTTP 422 with a fixed reason. Unsupported request encodings return 415 and oversized requests return 413. A protected buffered response that fails decoding returns a local HTTP 502 with a fixed error code.
+
 ## Updating the matrix
 
 Record the provider documentation, endpoint, client and dependency versions where available, and the observed behavior in the change record. Reproduce the smallest case with synthetic data in `benchmarks/protocol_fixtures.py` or the existing transport tests. Include the ordering, metadata, termination, and channel assertions affected by the change. Update the fixture revision and matrix with the mode, date, and verification method when the fixture contract changes.
