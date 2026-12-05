@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 from shutil import which
+import stat
 import subprocess
 import sys
 import tomllib
@@ -63,6 +64,8 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     run = commands.add_parser("run", help="Start the selected mode and run a coding agent")
     run.add_argument("--legacy-wrapper", action="store_true", help=argparse.SUPPRESS)
+    run.add_argument("--with-skill", action="store_true", help="Pass the agent-dlp skill using the configured agent arguments")
+    run.add_argument("--skill-dir", type=Path, metavar="PATH", help="Override the directory containing SKILL.md for --with-skill")
     run.add_argument(
         "--save-report", type=Path, metavar="PATH",
         help="Save a JSON session report (proxy deltas, upstream usage, and local agent logs) on exit",
@@ -211,6 +214,36 @@ def _prepare_run_stack(agent: str, config: RuntimeConfig, *, legacy_wrapper: boo
     return command
 
 
+def _skill_manifest(skill_dir: Path | None) -> Path:
+    error = "Skill directory must contain a regular, non-symlink SKILL.md file."
+    try:
+        directory = (skill_dir or ROOT / "skills" / "agent-dlp").expanduser().resolve(strict=True)
+        skill_file = directory / "SKILL.md"
+        info = skill_file.lstat()
+    except (OSError, RuntimeError, ValueError):
+        raise ConfigError(error) from None
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ConfigError(error)
+    return skill_file
+
+
+def _resolve_skill_args(
+    agent: str, config: RuntimeConfig, *, with_skill: bool, skill_dir: Path | None,
+) -> list[str]:
+    if not with_skill:
+        return []
+    spec = next((item for item in config.routes.agents if item.name == agent), None)
+    if spec is None or not spec.skill_args:
+        raise ConfigError(
+            f"Agent '{agent}' has no skill_args configured. "
+            f'Add [[agents]] name = "{agent}" with skill_args in a route pack.'
+        )
+    skill_file = _skill_manifest(skill_dir)
+    directory = skill_file.parent
+    paths = {"skill_dir": str(directory), "skill_file": str(skill_file), "skill_root": str(directory.parent)}
+    return [argument.format_map(paths) for argument in spec.skill_args]
+
+
 def _run_agent(
     agent: str,
     arguments: list[str],
@@ -218,9 +251,12 @@ def _run_agent(
     *,
     legacy_wrapper: bool,
     save_report: Path | None = None,
+    with_skill: bool = False,
+    skill_dir: Path | None = None,
 ) -> int:
     from agent_dlp.stack import manager as stack
 
+    skill_args = _resolve_skill_args(agent, config, with_skill=with_skill, skill_dir=skill_dir)
     command = _prepare_run_stack(agent, config, legacy_wrapper=legacy_wrapper)
     forwarded = arguments[1:] if not legacy_wrapper and arguments[:1] == ["--"] else arguments
     started_at = datetime.now(UTC)
@@ -228,7 +264,7 @@ def _run_agent(
     with _launcher_session(config) as session:
         scope_id = session.scope_id if session is not None else None
         try:
-            child = subprocess.run([*command, *forwarded], env=_agent_environment(config, session), check=False)  # noqa: S603
+            child = subprocess.run([*command, *skill_args, *forwarded], env=_agent_environment(config, session), check=False)  # noqa: S603
         except OSError as exc:
             raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
     exit_code = _child_exit_status(child.returncode)
@@ -286,7 +322,8 @@ def _show_status(config: RuntimeConfig, json_output: bool, *, protocol_probe: bo
 def _show_config(config: RuntimeConfig, json_output: bool) -> None:
     data = {**config.settings(), "dlp_enabled": config.mode.dlp_enabled}
     if json_output:
-        print(json.dumps({"schema_version": 1, **data}, sort_keys=True))
+        agents = [agent.to_dict() for agent in config.routes.agents]
+        print(json.dumps({"schema_version": 1, **data, "agents": agents}, sort_keys=True))
     else:
         for key, value in sorted(data.items()):
             print(f"{key} = {value}")
@@ -324,6 +361,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error(f"argument agent: invalid choice: {args.agent!r} (choose from {choices})")
         return _run_agent(
             args.agent, args.agent_args, config, legacy_wrapper=args.legacy_wrapper, save_report=args.save_report,
+            with_skill=args.with_skill, skill_dir=args.skill_dir,
         )
     if args.command == "config":
         return _inspect_config(args, config)
