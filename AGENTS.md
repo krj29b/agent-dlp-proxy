@@ -84,6 +84,7 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | --- | --- | --- | --- |
 | ruff | `S603` | `scripts/quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
 | ruff | `S603` | `src/agent_dlp/stack/manager.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
+| ruff | `S603` | `src/agent_dlp/stack/ca.py`, `protect_ca_directory` | Runs the fixed Windows PowerShell executable with a static ACL script and passes the CA directory as data. |
 | ruff | `S603` | `src/agent_dlp/cli.py`, `_run_agent` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |
 | ruff | `S101,S105,S106` | `tests/test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
 | ruff | `S603` | `tests/test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |

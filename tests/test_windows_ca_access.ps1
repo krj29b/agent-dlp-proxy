@@ -6,6 +6,9 @@ try {
     $key = (Resolve-Path '.build/p1-install/ca/mitmproxy-ca.pem').Path
     $ownerHandle = [IO.File]::OpenRead($key)
     $ownerHandle.Dispose()
+    $pkcs12 = [IO.Path]::ChangeExtension($key, '.p12')
+    $ownerHandle = [IO.File]::OpenRead($pkcs12)
+    $ownerHandle.Dispose()
 
     $name = 'dlptest' + [guid]::NewGuid().ToString('N').Substring(0, 10)
     $password = ConvertTo-SecureString ('aA1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
@@ -29,7 +32,7 @@ public static class CaAccessCheck {
     private static extern bool LogonUser(string user, string domain, IntPtr password,
         int type, int provider, out SafeAccessTokenHandle token);
 
-    public static string Verify(string user, SecureString password, string expectedSid, string key) {
+    public static string Verify(string user, SecureString password, string expectedSid, string[] keys) {
         IntPtr secret = Marshal.SecureStringToGlobalAllocUnicode(password);
         try {
             SafeAccessTokenHandle token;
@@ -43,12 +46,15 @@ public static class CaAccessCheck {
                             return "unverified";
                     }
                     using (File.OpenRead(Path.Combine(Environment.SystemDirectory, "cmd.exe"))) {}
-                    try {
-                        using (File.OpenRead(key)) {}
-                        return "fail";
-                    } catch (UnauthorizedAccessException) {
-                        return "pass";
+                    foreach (string key in keys) {
+                        try {
+                            using (File.OpenRead(key)) {}
+                            return "fail";
+                        } catch (UnauthorizedAccessException) {
+                            continue;
+                        }
                     }
+                    return "pass";
                 });
             }
         } finally {
@@ -57,7 +63,7 @@ public static class CaAccessCheck {
     }
 }
 '@
-    $outcome = [CaAccessCheck]::Verify($name, $password, $account.SID.Value, $key)
+    $outcome = [CaAccessCheck]::Verify($name, $password, $account.SID.Value, @($key, $pkcs12))
 } finally {
     $report = [ordered]@{
         finding = 'DLP-15'
