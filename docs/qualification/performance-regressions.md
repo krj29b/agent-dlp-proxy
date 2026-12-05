@@ -2,7 +2,7 @@
 
 PR CI runs the deterministic smoke check through `test_dlp.py`. It compares every phase in the fixed P2 corpus with [baseline revision 1](../../benchmarks/regression-baseline.toml) and requires all samples to succeed with the expected redaction count. A short stability run checks concurrent isolation, stream cleanup, addon fault handling, bounded logs, and lifecycle locking. Existing accuracy, protocol, and coding-task suites provide independent correctness checks. Review corpus or budget changes with the evidence for the new baseline.
 
-The [December 5, 2026 Windows measurement archive](evidence/2026-12-05/README.md) contains DLP-02 loopback latency, throughput, and working-set results and DLP-11 detector accuracy and scanner timings.
+The [December 5, 2026 Windows measurement archive](evidence/2026-12-05/README.md) contains DLP-02 loopback latency, throughput, and working-set results and DLP-11 detector accuracy and scanner timings. The [Audit 004 evidence index](audit-004-evidence.md) links those measurements to the other findings and records the remaining checks.
 
 ## Controlled timing comparison
 
