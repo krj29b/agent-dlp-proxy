@@ -278,6 +278,34 @@ jobs:
       - name: Verify the loopback pipeline
         run: .venvs/runtime/bin/python -m tests.test_integration
 
+  windows-diagnostic-privacy:
+    name: DLP-16 diagnostic privacy (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v0.13.5
+        with:
+          version: '0.13.5'
+          enable-cache: false
+
+      - name: Install deployed runtimes
+        run: |
+          uv venv --python 3.12 .venvs/runtime
+          uv venv --python 3.11 .venvs/headroom
+          uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/runtime/Scripts/python.exe constraints/dlp.txt
+          uv pip install --offline --no-deps --python .venvs/runtime/Scripts/python.exe -e .
+          uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/headroom/Scripts/python.exe constraints/headroom.txt
+
+      - name: Verify diagnostic artifacts in DLP-only and combined mode
+        run: >-
+          .venvs/runtime/Scripts/python.exe -m unittest -v
+          tests.test_integration.FullStackTests.test_transient_artifact_detector_flags_discarded_canaries
+          tests.test_integration.FullStackTests.test_diagnostic_artifacts_exclude_original_after_shutdown
+
   dependency-audit:
     name: Dependency audit (${{ matrix.profile }})
     runs-on: ubuntu-latest
