@@ -2,7 +2,7 @@
 
 `agent-dlp-proxy` is a local, loopback-only DLP and token-compression proxy for CLI coding agents (`codex`, `claude`). Its core invariant is **DLP-before-compression**: sensitive values in supported HTTPS JSON requests are replaced with ephemeral-keyed, session-scoped deterministic placeholders inside `mitmdump` (within the running `Scanner` process) before the request ever reaches Headroom or an upstream model provider, and restored locally on the way back.
 
-For security assumptions and verified invariant evidence, see [threat-model.md](threat-model.md) and [p0-requirements.md](qualification/p0-requirements.md).
+For security assumptions and verified invariant evidence, see [threat-model.md](../security/threat-model.md) and [p0-requirements.md](../qualification/p0-requirements.md).
 
 ---
 
@@ -57,15 +57,15 @@ flowchart LR
 
 | Environment | Python | Purpose |
 | --- | --- | --- |
-| `.venvs/runtime` | 3.12+ | `agent-dlp` CLI, `stack.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
+| `.venvs/runtime` | 3.12+ | `agent-dlp` CLI, `src/agent_dlp/stack/manager.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
 | `.venvs/headroom` | 3.11 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
-| `.venvs/quality` | 3.12+ | Development and pre-commit checks (`quality_gate.py`, Ruff, Pyright, Radon, unref, coverage, import/link checks; see [ADR-004](adr/ADR-004-quality-gate-tier1.md)). |
+| `.venvs/quality` | 3.12+ | Development and pre-commit checks (`scripts/quality_gate.py`, Ruff, Pyright, Radon, unref, coverage, import/link checks; see [ADR-004](adr/ADR-004-quality-gate-tier1.md)). |
 
 ---
 
 ## 2. Operating Modes and Route Scope
 
-Runtime modes are defined in [runtime_config.py](../src/agent_dlp/config.py) (`Mode`; see [ADR-001](adr/ADR-001-independent-operating-modes.md)):
+Runtime modes are defined in [runtime_config.py](../../src/agent_dlp/config.py) (`Mode`; see [ADR-001](adr/ADR-001-independent-operating-modes.md)):
 
 | Mode | DLP Scanning & Restoration | Headroom Compression | Upstream Transport |
 | --- | --- | --- | --- |
@@ -75,7 +75,7 @@ Runtime modes are defined in [runtime_config.py](../src/agent_dlp/config.py) (`M
 
 ### Built-in routes and external route packs
 
-[route_registry.py](../src/agent_dlp/proxy/routes.py) (`DEFAULT_ROUTES`) is the single source of truth for default intercepted hosts, path patterns, and allowlisted agents (`codex`, `claude`):
+[route_registry.py](../../src/agent_dlp/proxy/routes.py) (`DEFAULT_ROUTES`) is the single source of truth for default intercepted hosts, path patterns, and allowlisted agents (`codex`, `claude`):
 
 | Host | Path Pattern | Backend | Label Mode |
 | --- | --- | --- | --- |
@@ -105,11 +105,11 @@ Default scanning runs strictly on the Python 3.12+ standard library for instant 
 
 ### Standalone text scanning
 
-The CLI dispatches `scan` and `sanitize` directly to [the local scanner service](../src/agent_dlp/dlp/local.py). The command resolves the DLP policy independently of route packs and stack lifecycle settings. The input adapter reads up to 8 MiB, checks UTF-8 encoding, and validates file types before passing text to `Scanner.detect_text()`.
+The CLI dispatches `scan` and `sanitize` directly to [the local scanner service](../../src/agent_dlp/dlp/local.py). The command resolves the DLP policy independently of route packs and stack lifecycle settings. The input adapter reads up to 8 MiB, checks UTF-8 encoding, and validates file types before passing text to `Scanner.detect_text()`.
 
 The local service uses the same detectors, allowlist rules, and overlap resolution as the proxy. Secret, policy, and structured PII detections receive full coverage. Each overlapping portion takes the highest-priority category. Ties favor higher confidence, longer matches, earlier starts, then alphabetical category order. The proxy's literal-placeholder guard has highest priority and keeps each input placeholder intact for single-pass restoration. Allowlisted prose is skipped. Other prose detections are masked whole when disjoint from accepted spans. Text covered only by a rejected prose detection can remain visible.
 
-The proxy's JSON field rules run on the proxy path. The local service reports categories and one-based line numbers or applies category markers directly to the text. Local calls leave the scanner cache and vault empty and produce no restoration mapping. The metadata report caps displayed findings at 10,000. Sanitization applies all resolved spans. See [the standalone CLI contract](../README.md#scanning-local-files-and-stdin).
+The proxy's JSON field rules run on the proxy path. The local service reports categories and one-based line numbers or applies category markers directly to the text. Local calls leave the scanner cache and vault empty and produce no restoration mapping. The metadata report caps displayed findings at 10,000. Sanitization applies all resolved spans. See [the standalone CLI contract](../reference/cli.md#scanning-local-files-and-stdin).
 
 ## 4. Request, Forwarding, and Restoration Flow
 
@@ -172,7 +172,7 @@ sequenceDiagram
 | --- | --- |
 | `413` | Declared `Content-Length` (`requestheaders`), original/decompressed/sanitized JSON body exceeds `MAX_BODY` (8 MiB), single masked value exceeds `MAX_ORIGINAL_BYTES` (256 KiB), or per-request unique mappings exceed `MAX_REQUEST_MAPPING_BYTES` (4 MiB). |
 | `415` | Mapped route uses non-POST, non-HTTPS, non-JSON, unsupported encoding, or HTTP trailers. |
-| `422` | Invalid JSON, non-object root, a detection in a preserved JSON field under strict policy, > 8,192 mappings, or unexpected sanitization/forwarding error. [Request JSON field coverage](request-field-coverage.md) |
+| `422` | Invalid JSON, non-object root, a detection in a preserved JSON field under strict policy, > 8,192 mappings, or unexpected sanitization/forwarding error. [Request JSON field coverage](../reference/request-field-coverage.md) |
 | `503` | Mapped protected request arrives before `Scanner` finishes startup warmup, or scan admission / in-flight mapping capacity is exhausted. |
 
 ### Resource budgets and admission control
@@ -194,7 +194,7 @@ Protected restoration limits each buffered JSON response, SSE event, and cumulat
 
 ## 5. Configuration Propagation and Stack Lifecycle
 
-Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [runtime_config.py](../src/agent_dlp/config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records both its SHA-256 fingerprint and the normalized DLP policy SHA-256 fingerprint (`_AGENT_DLP_POLICY_FINGERPRINT`) in the stack state file (`processes.json`) so operational or policy drift is detected before agent launches and verified at scanner startup.
+Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [runtime_config.py](../../src/agent_dlp/config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records both its SHA-256 fingerprint and the normalized DLP policy SHA-256 fingerprint (`_AGENT_DLP_POLICY_FINGERPRINT`) in the stack state file (`processes.json`) so operational or policy drift is detected before agent launches and verified at scanner startup.
 
 ### Lifecycle state machine (`stack.py` & `stack_state.py`)
 

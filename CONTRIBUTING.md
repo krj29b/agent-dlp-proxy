@@ -6,7 +6,7 @@ Thank you for helping improve `agent-dlp-proxy`. This guide covers everything ne
 
 - Use synthetic data in code, tests, issues, and pull requests. Never include real credentials, personal data, CA private keys, raw provider payloads, or restoration mappings.
 - Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in public issues or pull requests.
-- Keep changes within the documented compatibility policy (`docs/compatibility-policy.md`). Changes to supported platforms, documented commands, configuration keys, or JSON output follow its deprecation lifecycle.
+- Keep changes within the documented compatibility policy (`docs/reference/compatibility-policy.md`). Changes to supported platforms, documented commands, configuration keys, or JSON output follow its deprecation lifecycle.
 
 ## Set up a checkout
 
@@ -35,7 +35,7 @@ uv venv --python 3.12 .venvs/quality
 uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/quality/bin/python constraints/quality.txt
 ```
 
-On Windows, replace `bin/python` with `Scripts/python.exe` in every command in this guide. The manual runtime setup is described in the [README](README.md#installation-from-scratch).
+On Windows, replace `bin/python` with `Scripts/python.exe` in every command in this guide. The manual runtime setup is described in the [installation guide](docs/guides/getting-started.md#installation-from-scratch).
 
 ### Optional pre-commit hook
 
@@ -92,11 +92,11 @@ Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) with 
 
 ## Architecture decisions and proposals
 
-Record durable architecture decisions as numbered ADRs in `docs/adr/ADR-00X-<slug>.md`. Follow the structure of the existing records: status, date, related links, context, decision, alternatives considered, and consequences. Open a proposal in an issue or a draft pull request before starting a change that adds a dependency, a new route family, a new operating mode, or a change to the protection boundary.
+Record durable architecture decisions as numbered ADRs in `docs/development/adr/ADR-00X-<slug>.md`. Follow the structure of the existing records: status, date, related links, context, decision, alternatives considered, and consequences. Open a proposal in an issue or a draft pull request before starting a change that adds a dependency, a new route family, a new operating mode, or a change to the protection boundary.
 
 ## Dependencies and licenses
 
-Runtime dependencies are pinned exactly in `pyproject.toml` and hash-locked in `constraints/`. Regenerate the locks with `bash scripts/compile-locks.sh update` after changing a pin, and follow the [dependency audit](docs/dependency-audit.md) process. A new runtime dependency must use a license accepted by `scripts/check-licenses.py`. Adding a license label to that list needs maintainer review in the pull request. See [third-party licenses](docs/dependency-audit.md#third-party-licenses-and-attribution) for distribution obligations.
+Runtime dependencies are pinned exactly in `pyproject.toml` and hash-locked in `constraints/`. Regenerate the locks with `bash scripts/compile-locks.sh update` after changing a pin, and follow the [dependency audit](docs/security/dependency-audit.md) process. A new runtime dependency must use a license accepted by `scripts/check-licenses.py`. Adding a license label to that list needs maintainer review in the pull request. See [third-party licenses](docs/security/dependency-audit.md#third-party-licenses-and-attribution) for distribution obligations.
 
 By contributing, you agree that your contributions are licensed under the project's [MIT License](LICENSE).
 

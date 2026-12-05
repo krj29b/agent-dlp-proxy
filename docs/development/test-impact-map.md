@@ -12,7 +12,7 @@ Planning is the default. The selector checks staged, unstaged, and non-ignored
 untracked paths. With `--base`, it also includes commits on the current branch
 since the merge base with the specified ref. A rename contributes both paths.
 
-[The TOML mapping](../scripts/tests-impact.toml) is the source of truth. Each
+[The TOML mapping](../../scripts/tests-impact.toml) is the source of truth. Each
 `[impact]` key is an exact repository-relative path or a directory prefix
 ending in `/`. Values are nonempty lists of `Class` or `Class.test_method`
 selectors. Matching entries are combined in sorted order. An unmapped path,

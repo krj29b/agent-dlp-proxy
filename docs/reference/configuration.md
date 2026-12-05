@@ -1,0 +1,64 @@
+# Configuration reference
+
+[Documentation index](../README.md) · [Project overview](../../README.md)
+
+## Customizing local policy
+
+Copy `dlp-policy.example.toml` to `dlp-policy.toml` (gitignored) or set `DLP_POLICY_FILE` to a custom path. Relative environment paths resolve from the repository root. The Python API can select a file explicitly with `load_policy(path)`, which takes precedence over the environment.
+
+When `DLP_POLICY_FILE` is unset or blank, the proxy reads the repository's optional `dlp-policy.toml` and uses built-in defaults if that file is absent. A missing explicit file, unreadable file, or invalid policy prevents startup. Policies must be UTF-8 TOML of at most 256 KiB and use the keys in the example. Deny terms are literal strings, internal domains are literal ASCII DNS suffixes, and the prose NER threshold must be between 0 and 1.
+
+The prose NER environment variables override their corresponding TOML settings after validation. Boolean overrides accept `1`, `true`, `yes`, `on`, `0`, `false`, `no`, and `off` (case-insensitive). Blank boolean overrides use the TOML setting. **Unsupported profile:** Prose NER remains in source but is excluded from the qualified release. The setting `DLP_PROSE_NER=1` is retained for source-level development only; it is not a supported installation option. See the [dependency audit](../security/dependency-audit.md).
+
+You can override the default prose NER models with any HuggingFace token-classification model (including commercial-friendly Apache-2.0/MIT models) via `DLP_PROSE_EN_MODEL` / `DLP_PROSE_PL_MODEL` or `[prose_ner]` in `dlp-policy.toml`.
+
+## Configuring ports and local paths
+
+Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.
+
+1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start` or `agent-dlp --routes-files PATH start`.
+2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ROUTE_POLICY`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
+3. The selected TOML file. `--config-file` takes precedence over `DLP_CONFIG_FILE`.
+4. Built-in defaults shown below. You can specify only the settings you want to change.
+
+```toml
+schema_version = 1
+mode = "combined"
+
+[proxy]
+port = 8080
+vault_scope = "session"
+route_policy = "compatible"
+
+[headroom]
+anthropic_port = 8781
+openai_port = 8782
+google_port = 8783
+
+[lifecycle]
+startup_timeout_seconds = 120
+shutdown_timeout_seconds = 11
+
+[paths]
+state_dir = "logs"
+ca_dir = "~/.mitmproxy"
+```
+
+Ports in use for the selected mode must be distinct, and listeners bind to `127.0.0.1`. Timeout values are in seconds and must be positive and finite. Relative paths resolve from the checkout root. Keep custom state directories outside tracked files. The state directory holds service logs and DLP statistics and, when customized, the generated client CA bundle. The process registry and lock stay under the checkout's `logs/` directory so changing the state directory still leaves the running stack discoverable.
+
+Use `agent-dlp config show` or `agent-dlp config show --json` to inspect effective settings. This output contains operational settings only. Use the same settings when starting the stack and launching an agent. For settings you share with the `safe-*` wrappers, use a TOML file or environment variables. Use `agent-dlp restart` to apply new settings to a running stack after finishing active agent sessions.
+
+## Route coverage policy
+
+Set `DLP_ROUTE_POLICY=strict` or use `agent-dlp --route-policy strict start` with a stopped stack. In combined and DLP-only modes, all hosts declared in the built-in routes and configured route packs are API hosts. Strict policy rejects unregistered paths on those hosts before forwarding. Registered routes still require supported HTTPS POST JSON requests. Strict policy also returns HTTP 422 when it detects sensitive data in a JSON key, a number, or a preserved protocol string. Separate sign-in hosts remain outside the inspection scope unless a route pack registers them. Compression-only mode leaves the policy inactive. [Request JSON field coverage](request-field-coverage.md)
+
+`agent-dlp status` reports the active policy when the stack is ready. `agent-dlp stats` reports allowed and blocked unmapped requests observed on API hosts, using counts only. Requests that bypass the proxy or pass through an unintercepted tunnel are outside those counters and the policy's enforcement scope. Network-wide enforcement requires separate egress controls.
+
+## Route precedence
+
+Routes match a normalized DNS host and the full request path before the query string. Built-in routes and route pack entries default to `priority = 0`. Set an integer `priority` on a route pack entry to override lower-priority matches or to provide a fallback below the built-ins. Pack and declaration order have no effect. Exact duplicate host and pattern pairs are rejected at configuration load even when their priorities differ.
+
+If several rules share the highest priority, they must agree on backend, upstream override, original-path forwarding, Headroom path, and label settings. Equivalent rules are resolved by sorting their configured patterns lexicographically. Conflicting rules return HTTP 503 before forwarding in combined, compression-only, and DLP-only modes. Overlaps between distinct regular expressions are evaluated against the actual request path. Review any custom forwarding origins when approving a route pack.
+
+Run `agent-dlp --routes-files routes.toml config explain-route api.openai.com /v1/responses` to check a route locally. The JSON result lists matching configured definitions in precedence order and shows the selection, if any. An ambiguous result exits with status 2. The diagnostic outputs configured patterns and settings. It omits the supplied request host, path, and query as input fields. Use a representative path without credentials when running the command.
+

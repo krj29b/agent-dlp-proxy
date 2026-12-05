@@ -10,7 +10,7 @@
 - `src/agent_dlp/cli.py`, `src/agent_dlp/config.py`, `src/agent_dlp/diagnostics.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI (`python -m agent_dlp`), runtime configuration, diagnostics, Bash entry point, and PATH wrapper installer.
 - `tests/` — test suites (`tests/test_dlp.py`, `tests/test_integration.py`, `tests/test_install.sh`).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venvs/runtime/bin/python -m benchmarks.runner`).
-- `docs/` — tracked public documentation in `kebab-case.md` (`architecture.md`, `threat-model.md`, `dependency-audit.md`, `qualification/`), plus numbered Architecture Decision Records in `docs/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/plans/` and `.specs/proposals/{pending,accepted}/`.
+- `docs/` — tracked public documentation in `kebab-case.md` (`development/`, `security/`, `reference/`, `guides/`, `qualification/`), plus numbered Architecture Decision Records in `docs/development/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/plans/` and `.specs/proposals/{pending,accepted}/`.
 - `scripts/quality_gate.py` — pre-commit quality gate runner.
 
 Environments:
@@ -26,21 +26,21 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - **Modern stdlib idioms**: Prefer `@dataclass(frozen=True)` for immutable value objects, `pathlib.Path` over `os.path`, `tomllib` for TOML, and `match`/structural patterns only when clearer than simple dispatch.
 - **Zero-ML default path**: Keep default scanning layers (`src/agent_dlp/dlp/` excluding `src/agent_dlp/dlp/prose.py`) strictly on the Python 3.12+ standard library so startup stays instant and dependency-free.
 - **Simplicity & structure**: Keep every function/method at cyclomatic complexity `CC <= 10` (decompose into small, cohesive helpers) and leave zero dead code (`unref`).
-- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/adr/ADR-005-deterministic-session-placeholders.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `tests/test_dlp.py`.
+- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/development/adr/ADR-005-deterministic-session-placeholders.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `tests/test_dlp.py`.
 
 ## Workflow & testing
 
 - **Branching & PRs**: `main` is protected by an active GitHub ruleset (`Protect main` — requires a PR and all 19 CI checks on an up-to-date branch). Always cut a short-lived branch from `main` (`feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `chore/<topic>`) and open a pull request instead of committing or pushing directly to `main`.
 - **Commit messages**: Use Conventional Commits (`<type>(<scope>): <imperative summary>`, e.g., `feat(dlp): ...`, `fix(ci): ...`, `docs: ...`, `test(install): ...`, `chore(release): ...`; lowercase type/scope, `<= 72` chars, no trailing period, optional milestone ID in parentheses such as `(P2-03)`).
 - Check `DEAD_ENDS.md` (if present locally) before attempting non-obvious workarounds, and log any abandoned approach there so subsequent agents do not repeat it.
-- Check `.specs/plans/` and `.specs/status.md` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`) and status, and keep durable architecture decisions in `docs/adr/ADR-00X-<slug>.md`.
+- Check `.specs/plans/` and `.specs/status.md` (if present locally) for active milestone roadmaps (`p0-plan.md`–`p3-plan.md`) and status, and keep durable architecture decisions in `docs/development/adr/ADR-00X-<slug>.md`.
 - **Protect local untracked workspaces**: Never run destructive untracked cleanups (`git clean -f`, `git clean -fd`, `git clean -fdx`) and never delete `.specs/` or `.build/` (they are gitignored local state with no Git history).
 - Run tests via `.venvs/runtime`:
   - `.venvs/runtime/bin/python -m tests.test_dlp` (Windows: `.venvs/runtime/Scripts/python.exe -m tests.test_dlp`)
   - Add `--transport-only` for fast transport/hook checks.
   - Use repeatable `--case Class` or `--case Class.test_method` for isolated test runs.
-- Start repository discovery with [the architecture map](docs/architecture-map.md) and the `architecture-navigation` skill.
-- Use the `targeted-testing` skill and [test selection guide](docs/test-impact-map.md) to plan local checks. Run the full required validation before commit.
+- Start repository discovery with [the architecture map](docs/development/architecture-map.md) and the `architecture-navigation` skill.
+- Use the `targeted-testing` skill and [test selection guide](docs/development/test-impact-map.md) to plan local checks. Run the full required validation before commit.
 
 ## Optimization priorities
 

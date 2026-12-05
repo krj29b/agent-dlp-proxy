@@ -66,4 +66,4 @@ bash scripts/build-release.sh ../rebuilt "$TAG"
 (cd ../rebuilt && sha256sum --check /path/to/verified/assets/SHA256SUMS --ignore-missing)
 ```
 
-The script archives the commit twice, builds the wheel offline from each extraction with the pinned uv backend, and compares the SHA-256 digests. The release-build CI job runs the combined-mode installation and lifecycle test from the tarball and loads the installed wheel in isolated Python. On a matching tag, CI waits for qualification and dependency audits, signs the assets and stages them in a draft GitHub Release for maintainer publication. [Release workflow](../.github/workflows/ci.yml)
+The script archives the commit twice, builds the wheel offline from each extraction with the pinned uv backend, and compares the SHA-256 digests. The release-build CI job runs the combined-mode installation and lifecycle test from the tarball and loads the installed wheel in isolated Python. On a matching tag, CI waits for qualification and dependency audits, signs the assets and stages them in a draft GitHub Release for maintainer publication. [Release workflow](../../.github/workflows/ci.yml)

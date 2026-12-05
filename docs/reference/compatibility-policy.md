@@ -2,6 +2,8 @@
 
 This policy applies to `agent-dlp-proxy` 0.4.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
+> **Version review required:** This policy names 0.4.x, while the supplied source snapshot declares 0.5.0 in [pyproject.toml](../../pyproject.toml). The support scope has not been requalified as part of this documentation migration.
+
 ## Support levels
 
 | Level | Meaning |
@@ -11,7 +13,7 @@ This policy applies to `agent-dlp-proxy` 0.4.x and is versioned with the reposit
 | **Operator-owned** | Configured and maintained by the operator. The project validates the input and enforces its safety limits, but does not verify behavior against third-party services. |
 | **Excluded** | Not part of the release. The project rejects it where possible or documents that it is unprotected. |
 
-Only the latest release receives fixes. Security fixes follow [SECURITY.md](../SECURITY.md).
+Only the latest release receives fixes. Security fixes follow [SECURITY.md](../../SECURITY.md).
 
 ## Support matrix
 
@@ -26,7 +28,7 @@ Only the latest release receives fixes. Security fixes follow [SECURITY.md](../S
 | macOS on Intel, Windows on ARM64, other Unix systems | Best effort | No CI coverage |
 | Windows without Git Bash | Best effort | `python -m agent_dlp` runs from PowerShell. `install.sh` and the shell wrappers require Bash. |
 
-The [CI workflow](../.github/workflows/ci.yml) lists these jobs. See the [installation qualification record](qualification/p1-qualification.md) for platform results.
+The [CI workflow](../../.github/workflows/ci.yml) lists these jobs. See the [installation qualification record](../qualification/p1-qualification.md) for platform results.
 
 ### Runtimes and pinned dependencies
 
@@ -40,7 +42,7 @@ The [CI workflow](../.github/workflows/ci.yml) lists these jobs. See the [instal
 | `psutil`, `certifi` | Exact pins in `pyproject.toml` | Updated through the locked constraints |
 | `uv` | Any version that can install the hash-locked constraints | The local qualification used `uv 0.13.5` |
 
-Each release supports only the exact dependency versions in its constraint files. Installing different versions in the managed environments is unsupported. Dependency updates follow the version rules, so a dependency security fix is a PATCH release. See the [dependency audit](dependency-audit.md) for open findings.
+Each release supports only the exact dependency versions in its constraint files. Installing different versions in the managed environments is unsupported. Dependency updates follow the version rules, so a dependency security fix is a PATCH release. See the [dependency audit](../security/dependency-audit.md) for open findings.
 
 ### Coding agents and provider routes
 
@@ -52,11 +54,11 @@ Each release supports only the exact dependency versions in its constraint files
 | Other agents and gateways | Registered in an operator route pack | Operator-owned |
 | ChatGPT subscription OAuth (`chatgpt.com/backend-api/`), Antigravity / Cloud Code Assist (`v1internal`) | None | Excluded |
 
-The project does not pin or test specific `codex` or `claude` CLI versions. Support means that the documented API wire formats pass the [protocol compatibility matrix](qualification/protocol-compatibility.md) with synthetic transcripts. Live providers and installed agent versions are unverified. If an agent release changes its transport, for example to WebSocket or a new endpoint, that agent is best effort until the matrix covers the new contract.
+The project does not pin or test specific `codex` or `claude` CLI versions. Support means that the documented API wire formats pass the [protocol compatibility matrix](../qualification/protocol-compatibility.md) with synthetic transcripts. Live providers and installed agent versions are unverified. If an agent release changes its transport, for example to WebSocket or a new endpoint, that agent is best effort until the matrix covers the new contract.
 
 ## Built-in routes and operator route packs
 
-[ADR-003](adr/ADR-003-route-registry-di.md) defines this boundary.
+[ADR-003](../development/adr/ADR-003-route-registry-di.md) defines this boundary.
 
 **The project owns:**
 
@@ -74,12 +76,12 @@ A route pack does not move an endpoint into the supported tier. Bugs in a core p
 
 ## Upstream protocol changes
 
-Mapped routes accept HTTPS `POST` requests with JSON bodies and `identity`, `gzip`, `deflate`, or `zstd` content encoding, within the bounded decompression limit. The proxy rejects any other request on a mapped route with HTTP 415 and a fixed reason category (`websocket_upgrade`, `method`, `transport`, `content_type`, `content_encoding`, `trailers`). It does not forward the request unscanned. Traffic to unmapped hosts and paths is outside DLP coverage, as the [threat model](threat-model.md) states.
+Mapped routes accept HTTPS `POST` requests with JSON bodies and `identity`, `gzip`, `deflate`, or `zstd` content encoding, within the bounded decompression limit. The proxy rejects any other request on a mapped route with HTTP 415 and a fixed reason category (`websocket_upgrade`, `method`, `transport`, `content_type`, `content_encoding`, `trailers`). It does not forward the request unscanned. Traffic to unmapped hosts and paths is outside DLP coverage, as the [threat model](../security/threat-model.md) states.
 
 When a provider or agent changes its protocol, for example by moving to WebSocket, HTTP/2-only transport, a new compression scheme, or a new SSE event shape:
 
 1. The affected route stays fail-closed (415) or keeps working with the existing contract. The proxy never downgrades to unscanned forwarding.
-2. The change is reproduced with synthetic data and recorded as described in [Updating the matrix](qualification/protocol-compatibility.md#updating-the-matrix).
+2. The change is reproduced with synthetic data and recorded as described in [Updating the matrix](../qualification/protocol-compatibility.md#updating-the-matrix).
 3. Supporting the new contract is a MINOR release that adds the fixture, tests, and matrix row. If the old contract is removed, the deprecation lifecycle below applies.
 4. Until then, the release notes and this page list the affected agent as best effort.
 
@@ -109,7 +111,7 @@ This lifecycle applies to documented CLI commands and flags, exit codes, `agent-
 | Profile | Status |
 | --- | --- |
 | Default code-first DLP (`dlp/` excluding `dlp/prose.py`) | Supported. Standard library only. |
-| `prose` NER (`dlp/prose.py`, `DLP_PROSE_NER=1` / `[prose_ner]`) | Excluded. The source is kept, but `--with-prose`, the `prose` extra, and its constraints are disabled because of unresolved Transformers/Optimum advisories. See the [dependency audit](dependency-audit.md). |
+| `prose` NER (`dlp/prose.py`, `DLP_PROSE_NER=1` / `[prose_ner]`) | Excluded. The source is kept, but `--with-prose`, the `prose` extra, and its constraints are disabled because of unresolved Transformers/Optimum advisories. See the [dependency audit](../security/dependency-audit.md). |
 
 **Re-enabling an excluded profile.** All of the following must hold in one MINOR release:
 

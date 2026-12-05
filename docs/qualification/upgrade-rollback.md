@@ -1,6 +1,6 @@
 # Upgrade and rollback qualification
 
-Use this procedure for an existing Git checkout of the proxy. The installer recreates managed environments from the selected revision. Keep the existing checkout and its operator files together. If using source archives, use a separate directory for each release and follow the [tag and artifact verification procedure](../release-verification.md).
+Use this procedure for an existing Git checkout of the proxy. The installer recreates managed environments from the selected revision. Keep the existing checkout and its operator files together. If using source archives, use a separate directory for each release and follow the [tag and artifact verification procedure](../reference/release-verification.md).
 
 ## Upgrade
 

@@ -1,0 +1,128 @@
+# CLI reference
+
+[Documentation index](../README.md) · [Project overview](../../README.md)
+
+## Command behavior and legacy wrappers
+
+Management commands return `0` on success, `1` for a stack or local I/O failure, `2` for invalid usage or policy, and `3` for a missing stack runtime. Before launching a child, `run` returns `127` for an unavailable agent. Once launched, the child supplies the exit status. An interrupted CLI returns `130`. Use `agent-dlp stats --help` for the refresh and recent-event options.
+
+The installer also provides the legacy `safe-*` wrappers. The agent wrappers auto-start the stack, print session statistics to stderr on exit, and leave the stack running:
+
+```bash
+safe-codex                # or safe-claude from any directory
+safe-ai-stats             # session tokens, compression, saved $, DLP counts, and recent redacted tokens
+safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --watch 1)
+safe-ai-stop
+```
+
+After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed `safe-codex` and `safe-claude` launchers. For a direct PowerShell launch from the checkout, run `& .\.venvs\runtime\Scripts\python.exe -m agent_dlp run codex` or substitute `claude`.
+
+You can also use the unified CLI directly from the checkout:
+
+```bash
+cd ~/agent-dlp-proxy
+bash ./agent-dlp.sh start
+bash ./agent-dlp.sh run codex   # or run claude
+bash ./agent-dlp.sh stats
+bash ./agent-dlp.sh stop
+```
+
+If your shell startup file sources `safe-ai.sh`, remove that line and use `agent-dlp run codex` or `agent-dlp run claude`.
+
+From PowerShell without Cygwin:
+
+```powershell
+Set-Location "$HOME\agent-dlp-proxy"
+.\.venvs\runtime\Scripts\python.exe -m agent_dlp run codex -- --help
+.\.venvs\runtime\Scripts\python.exe -m agent_dlp stats
+.\.venvs\runtime\Scripts\python.exe -m agent_dlp stop
+```
+
+## Lifecycle and status
+
+```bash
+agent-dlp status
+agent-dlp status --json
+agent-dlp restart
+```
+
+`start` leaves a ready stack running when it already matches the selected configuration. `stop` can be repeated. `restart` stops owned services and starts the selected configuration. Stopping or restarting rotates the in-memory placeholder HMAC key and clears active session mappings, so placeholders from earlier turns cannot be restored after a restart. Stop and restart warn before interrupting an owned stack. Finish active agent sessions before either command, including sessions launched through the legacy wrappers. Launches and health checks never stop a degraded stack automatically.
+
+Status reports the lifecycle state, running or last-recorded mode when known, configured mode, and protection separately. It lists each configured component and its readiness or port conflict. JSON output uses schema version 1 and includes a fixed reason code and remediation when available. A status report can be read successfully even when the stack is degraded or failed.
+
+| State | Meaning |
+| --- | --- |
+| `STOPPED` | No managed services are active. Status can still report a stale registry or occupied port. |
+| `STARTING` | A lifecycle command is bringing up the selected services. |
+| `READY` | Required listeners belong to the recorded services, readiness checks pass, and the client CA bundle exists. |
+| `DEGRADED` | A required component is unhealthy, a trust bundle is missing, or the running and requested configurations differ. |
+| `STOPPING` | A lifecycle command is shutting down owned services. |
+| `FAILED` | A lifecycle operation failed or was interrupted, or the process registry could not be verified. |
+
+Process ownership uses a PID and its creation time. Lifecycle commands use a checkout-level lock to keep concurrent invocations from starting duplicate stacks. Startup and shutdown use the configured timeouts. Each managed service keeps up to two 1 MiB segments of Python output. Native writes to the inherited descriptor, such as Headroom watchdog dumps, go to the discard stream. The watchdog remains enabled. Statistics use live counters when available and can fall back to the retained logs.
+
+## Scanning local files and stdin
+
+`agent-dlp scan` reports detections in a single UTF-8 file or on stdin. `agent-dlp sanitize` writes UTF-8 text with detected spans replaced by markers such as `[REDACTED:EMAIL_ADDRESS]`. Both commands work with the stack stopped and use the local DLP policy without requiring a CA or proxy.
+
+```bash
+agent-dlp scan --json config.py
+agent-dlp scan --stdin < input.txt
+agent-dlp --dlp-policy-file team-policy.toml sanitize input.txt > sanitized.txt
+agent-dlp sanitize -- --leading-dash.txt
+```
+
+Use one file path or `--stdin`. Input is limited to 8 MiB and must be strict UTF-8. An optional UTF-8 BOM is removed. File input must be a regular file. Final-component symlinks, Windows reparse points, and input containing NUL bytes are rejected. Sanitization preserves other text and line endings, and the command never rewrites the input file.
+
+Policy selection uses `--dlp-policy-file` (relative to the working directory), then `DLP_POLICY_FILE`, then the optional `dlp_policy_file` key under `[paths]` in the selected runtime TOML. That key is used by the local commands. Relative paths from the environment or TOML resolve from the checkout root. Select the runtime TOML with `--config-file` or `DLP_CONFIG_FILE`; the default is the checkout's optional `agent-dlp.toml`. When there is no policy override, the commands use the optional checkout policy and built-in defaults described above. The optional prose NER profile is excluded from the supported release; see the [dependency audit](../security/dependency-audit.md).
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Scan completed with decision `allow`, or sanitization succeeded. |
+| `1` | Scan found data to redact. Reserved for a future policy block in `sanitize`. |
+| `2` | Usage, configuration, policy, or execution error. |
+| `3` | Input cannot be read, is unsupported, or exceeds the size limit. |
+
+`scan --json` writes a single schema v1 report for a completed scan or a scan-time error. Usage and policy-loading errors write a diagnostic to stderr. Here is a report for one detection on line 2.
+
+```json
+{
+  "schema_version": 1,
+  "status": "completed",
+  "decision": "redact",
+  "summary": {
+    "inputs_scanned": 1,
+    "inputs_failed": 0,
+    "findings": 1,
+    "truncated": false
+  },
+  "findings": [
+    {"input_id": "input-1", "category": "EMAIL_ADDRESS", "action": "redact", "line": 2}
+  ],
+  "errors": []
+}
+```
+
+With zero detections, the decision is `allow`. A scan-time error sets `status` to `error` and `decision` to `indeterminate`. Its `errors` array contains a fixed `input_id`, a stable `code`, and a diagnostic `message`. Error codes are `input_too_large`, `invalid_utf8`, `unsupported_file_type`, `symlink_rejected`, `unreadable_input`, and `internal_error`. Reports omit source paths and matched values. The findings array shows up to 10,000 entries. The summary retains the full count and sets `truncated` when entries are omitted.
+
+`sanitize` applies every resolved detection and buffers the result before writing it to stdout. Usage, policy, input, and scanning errors produce a diagnostic on stderr and leave stdout empty. The commands process the supplied text as plain text, so sanitization can change the syntax of structured files. Their coverage depends on the configured detectors and is limited to the supplied input. See the [standalone scanner trust boundary](../security/threat-model.md#standalone-local-scanner).
+
+## Statistics output
+
+Use `agent-dlp stats` or `./stats.sh` to see Headroom compression totals and the current DLP session's request, rejection, restoration, and scan metrics. `--watch [SECONDS]` refreshes the report. `--recent COUNT` defaults to eight events and accepts zero to hide them.
+
+Use `agent-dlp stats --json` or `python -m agent_dlp.stack.manager stats --json` for a single JSON document with envelope `schema_version: 1`. The DLP section reports the saved file's `stats_schema_version` (2 for new snapshots and 1 for legacy files). Disabled sections are null. A missing DLP file produces `"dlp": {"available": false}` in a DLP-enabled mode. A corrupt or unreadable file exits with status 1. Combining `--json` and `--watch` exits with status 2.
+
+DLP uptime and in-flight counts reflect the latest saved snapshot. The proxy resets the snapshot at startup and updates it after request processing and response or transport completion. Headroom statistics use live service probes with local logs as a fallback.
+
+## Session reports
+
+Use `--save-report` before the agent name to write an optional JSON report when a launched agent exits:
+
+```bash
+agent-dlp run --save-report session-report.json codex
+```
+
+An existing directory or a path ending with a directory separator selects a timestamped report filename. Otherwise the supplied path is the report filename. The report uses schema version 1 and includes the session metadata, proxy counter deltas, upstream usage and numeric token usage collected from local Codex or Claude JSONL logs during the launch window. Report writing errors are printed to stderr without changing the child's exit status.
+
+Proxy deltas and time-window log totals may include overlapping activity. Treat the report as local diagnostic data, review it before sharing, and do not interpret it as exact provider billing. See the [implementation](../../src/agent_dlp/stack/report.py).
