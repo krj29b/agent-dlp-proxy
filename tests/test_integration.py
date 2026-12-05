@@ -65,6 +65,7 @@ def inspect_transient_artifact(
         return
     if dir_fd not in (-1, None):
         return
+    folder = folder.resolve()
     path = Path(os.fsdecode(candidate)).resolve()
     if not path.is_relative_to(folder) or not path.is_file():
         return
@@ -75,7 +76,7 @@ def inspect_transient_artifact(
 
 def install_privacy_check() -> None:
     if original := os.environ.get("DLP_TEST_PRIVACY_CANARY"):
-        folder = Path(os.environ["DLP_TEST_PRIVACY_DIR"]).resolve()
+        folder = Path(os.environ["DLP_TEST_PRIVACY_DIR"])
         markers = privacy_markers(original)
         sys.addaudithook(lambda event, args: inspect_transient_artifact(folder, markers, event, args))
 
@@ -609,14 +610,15 @@ class FullStackTests(unittest.TestCase):
         for event in ("os.remove", "os.rename"):
             with self.subTest(event=event), tempfile.TemporaryDirectory() as temp:
                 folder = Path(temp)
+                aliased_folder = folder / ".." / folder.name
                 path = folder / "temporary-file"
                 args = (str(path), -1) if event == "os.remove" else ("replacement", str(path), -1, -1)
                 failure = folder / "transient-privacy-failure"
                 path.write_bytes(b"public fixture")
-                inspect_transient_artifact(folder, privacy_markers(original), event, args)
+                inspect_transient_artifact(aliased_folder, privacy_markers(original), event, args)
                 self.assertFalse(failure.exists())
                 path.write_bytes(original.encode("utf-16-le"))
-                inspect_transient_artifact(folder, privacy_markers(original), event, args)
+                inspect_transient_artifact(aliased_folder, privacy_markers(original), event, args)
                 self.assertTrue(failure.is_file())
 
     def test_diagnostic_artifacts_exclude_original_after_shutdown(self) -> None:
