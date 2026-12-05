@@ -128,7 +128,10 @@ for (const name of ['SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS'
 const text = fs.readFileSync(bundle, 'utf8');
 const blocks = text.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
 assert.ok(blocks.length > 1);
-assert.equal(text.replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g, '').trim(), '');
+const remaining = text.replace(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g, '');
+assert.ok(remaining.split(/\r?\n/).every(line => /^\s*(?:#.*)?$/.test(line)),
+    'Unexpected content outside public certificates');
+assert.ok(!text.includes('PRIVATE KEY-----'), 'Private key label in client bundle');
 const local = new X509Certificate(fs.readFileSync(process.argv[2]));
 assert.equal(blocks.filter(pem => new X509Certificate(pem).fingerprint256 === local.fingerprint256).length, 1);
 '@ | Set-Content (Join-Path $modules.FullName 'trust-check.js')
