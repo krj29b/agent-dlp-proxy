@@ -16,6 +16,16 @@ Run the two regression checks from the repository root with the pinned runtime a
   tests.test_integration.FullStackTests.test_diagnostic_artifacts_exclude_original_after_shutdown
 ```
 
+### Hosted CI results
+
+On December 5, 2026, the three jobs for PR #72 checked out the same GitHub-generated merge commit, `6cd8169adaee0af9a3872271d09fdff095028652`, from PR head `c70399ebe3309bfbb90a22b026ef554529f96c66`. The job logs confirm that the transient-artifact detector and the end-to-end artifact regression both passed on each platform. The end-to-end regression exercises DLP-only and combined mode.
+
+| Runner | Result | Job |
+| --- | --- | --- |
+| `ubuntu-latest` | All 25 full-stack integration tests passed, including both DLP-16 regressions. | [Linux full-stack integration](https://github.com/krj29b/agent-dlp-proxy/actions/runs/47573386095/job/145841120965) |
+| `macos-latest` | Both DLP-16 regressions passed. | [macOS diagnostic privacy](https://github.com/krj29b/agent-dlp-proxy/actions/runs/47573386095/job/145841121079) |
+| `windows-2025` | Both DLP-16 regressions passed. | [Windows diagnostic privacy](https://github.com/krj29b/agent-dlp-proxy/actions/runs/47573386095/job/145841121262) |
+
 ## Agent transcript observation
 
 Codex CLI 0.172.0 on Windows completed a synthetic turn against a local Responses SSE fixture in each of two runs. Each run used an empty isolated `CODEX_HOME`, a read-only agent sandbox, disabled analytics and OpenTelemetry export, and a synthetic prompt passed on stdin. The prompt and reply used distinct synthetic markers. Both runs emitted the reply marker on stdout. This direct loopback check isolates the client's storage behavior from proxy restoration.
