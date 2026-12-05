@@ -6095,6 +6095,23 @@ class SessionReportTests(unittest.TestCase):
             self.assertEqual(codex_usage["by_model"]["gpt-6.2-sol"]["cache_read_tokens"], 800)
             self.assertEqual(codex_usage["total"]["uncached_input_tokens"], 200)
 
+            records = [json.loads(line) for line in codex_log.read_text(encoding="utf-8").splitlines()]
+            event = records[-1]
+            info = event["payload"]["info"]
+            info["total_token_usage"] = info["last_token_usage"]
+            direct = {
+                "type": "token_usage_record", "timestamp": event["timestamp"],
+                "payload": {"usage": info["last_token_usage"], "thread_token_usage": info["total_token_usage"]},
+            }
+            # Two mirrored pairs in opposite orders, followed by one standalone record.
+            records.extend([direct, direct, event, direct])
+            codex_log.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+            os.utime(codex_log, (ended.timestamp(), ended.timestamp()))
+            paired = collect_agent_log_usage("codex", started_at=started, ended_at=ended, home=home)
+            self.assertEqual(paired["total"]["calls"], 3)
+            self.assertEqual(paired["by_model"]["gpt-6.2-sol"]["calls"], 2)
+            self.assertEqual(paired["total"]["cache_read_tokens"], 2400)
+
             out_dir = home / "reports"
             out_dir.mkdir()
             written_dir = write_session_report(out_dir, report, agent="claude", ended_at=ended)

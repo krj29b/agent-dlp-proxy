@@ -352,22 +352,50 @@ def _codex_event_usage(record: Mapping[str, Any], active_model: str) -> tuple[st
     return active_model, extract_usage(wrapped)
 
 
+def _codex_pair_key(record: Mapping[str, Any]) -> tuple[str, bool] | None:
+    """Identify mirrored usage by per-call and cumulative thread totals."""
+    payload = record.get("payload")
+    if not isinstance(payload, Mapping):
+        return None
+    direct = record.get("type") == "token_usage_record"
+    if direct:
+        usage, cumulative = payload.get("usage"), payload.get("thread_token_usage")
+    elif payload.get("type") == "token_count" and isinstance(info := payload.get("info"), Mapping):
+        usage, cumulative = info.get("last_token_usage"), info.get("total_token_usage")
+    else:
+        return None
+    if not isinstance(usage, Mapping) or not isinstance(cumulative, Mapping) or not cumulative:
+        return None
+    return json.dumps([usage, cumulative], sort_keys=True), direct
+
+
+def _codex_file_snapshots(path: Path, started_at: datetime, ended_at: datetime) -> list[UsageSnapshot]:
+    snapshots: list[UsageSnapshot] = []
+    pending: dict[tuple[str, bool], list[int]] = {}
+    active_model = ""
+    for record in _iter_jsonl(path):
+        active_model, snap = _codex_event_usage(record, active_model)
+        if not snap.has_tokens or not _in_window(_parse_iso_timestamp(record.get("timestamp")), started_at, ended_at):
+            continue
+        if pair := _codex_pair_key(record):
+            key, direct = pair
+            if matches := pending.get((key, not direct)):
+                index = matches.pop()
+                if not snapshots[index].model:
+                    snapshots[index] = snap
+                continue
+            pending.setdefault(pair, []).append(len(snapshots))
+        snapshots.append(snap)
+    return snapshots
+
+
 def _collect_codex_log_usage(home: Path, *, started_at: datetime, ended_at: datetime) -> dict[str, Any]:
     files = _recent_jsonl_files(home / ".codex" / "sessions", started_ts=started_at.timestamp())
     snapshots: list[UsageSnapshot] = []
     matched_files: list[str] = []
     for path in files:
-        active_model = ""
-        file_hit = False
-        for record in _iter_jsonl(path):
-            active_model, snap = _codex_event_usage(record, active_model)
-            if not snap.has_tokens:
-                continue
-            if not _in_window(_parse_iso_timestamp(record.get("timestamp")), started_at, ended_at):
-                continue
-            file_hit = True
-            snapshots.append(snap)
-        if file_hit:
+        if file_snapshots := _codex_file_snapshots(path, started_at, ended_at):
+            snapshots.extend(file_snapshots)
             matched_files.append(path.name)
     total, by_model = _aggregate_snapshots(snapshots)
     return {
