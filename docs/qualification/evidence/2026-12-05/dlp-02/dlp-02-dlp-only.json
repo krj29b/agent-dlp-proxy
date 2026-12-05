@@ -1,0 +1,1241 @@
+{
+  "platform": "Windows-10-10.0.19045-SP0",
+  "python": "3.12.15",
+  "logical_cpus": 4,
+  "host_ram_mib": 32696,
+  "pilot": false,
+  "runs": [
+    {
+      "mode": "dlp-only",
+      "sample_interval_seconds": 0.1,
+      "working_set_ceiling_mib": 1536.0,
+      "steady_tolerance_mib": 128.0,
+      "run_stop_seconds": 150,
+      "stop_triggered": false,
+      "seconds": 37.062,
+      "phases": [
+        {
+          "phase": "warmup",
+          "target_kib": 16,
+          "workers": 2,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 4,
+          "samples": 4,
+          "status": {
+            "200": 4
+          },
+          "restored": 4,
+          "upstream_requests": 4,
+          "upstream_original_count": 0,
+          "seconds": 0.203,
+          "successful_requests_per_second": 19.704,
+          "wire_request_bytes_min": 17006,
+          "latency_ms": {
+            "p50": 86.652,
+            "p95": 104.526
+          },
+          "first_body_byte_ms": {
+            "p50": 86.42,
+            "p95": 104.385
+          }
+        },
+        {
+          "phase": "json-serial",
+          "target_kib": 16,
+          "workers": 1,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 0.984,
+          "successful_requests_per_second": 24.39,
+          "wire_request_bytes_min": 17006,
+          "latency_ms": {
+            "p50": 37.962,
+            "p95": 49.26
+          },
+          "first_body_byte_ms": {
+            "p50": 37.834,
+            "p95": 49.135
+          }
+        },
+        {
+          "phase": "json-declared-1",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.813,
+          "successful_requests_per_second": 4.986,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1106.968,
+            "p95": 1864.869
+          },
+          "first_body_byte_ms": {
+            "p50": 1106.828,
+            "p95": 1864.736
+          }
+        },
+        {
+          "phase": "json-chunked-1",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "chunked",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.844,
+          "successful_requests_per_second": 4.955,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1361.029,
+            "p95": 1989.842
+          },
+          "first_body_byte_ms": {
+            "p50": 1360.85,
+            "p95": 1989.706
+          }
+        },
+        {
+          "phase": "sse-serial",
+          "target_kib": 16,
+          "workers": 1,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 1.016,
+          "successful_requests_per_second": 23.622,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 39.458,
+            "p95": 53.043
+          },
+          "first_body_byte_ms": {
+            "p50": 36.262,
+            "p95": 45.668
+          }
+        },
+        {
+          "phase": "json-declared-2",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.515,
+          "successful_requests_per_second": 5.316,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1163.474,
+            "p95": 1594.791
+          },
+          "first_body_byte_ms": {
+            "p50": 1163.356,
+            "p95": 1594.65
+          }
+        },
+        {
+          "phase": "json-chunked-2",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "chunked",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 5.359,
+          "successful_requests_per_second": 4.478,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1240.054,
+            "p95": 1833.796
+          },
+          "first_body_byte_ms": {
+            "p50": 1239.932,
+            "p95": 1833.616
+          }
+        },
+        {
+          "phase": "sse-concurrent",
+          "target_kib": 16,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 2.188,
+          "successful_requests_per_second": 10.969,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 284.469,
+            "p95": 815.552
+          },
+          "first_body_byte_ms": {
+            "p50": 279.617,
+            "p95": 811.138
+          }
+        }
+      ],
+      "memory": {
+        "startup": {
+          "samples": 25,
+          "peak_mib": 86.92,
+          "min_mib": 3.66,
+          "services_peak_mib": {
+            "mitmdump": 86.92
+          }
+        },
+        "idle": {
+          "samples": 9,
+          "peak_mib": 86.93,
+          "min_mib": 86.93,
+          "services_peak_mib": {
+            "mitmdump": 86.93
+          }
+        },
+        "warmup": {
+          "samples": 1,
+          "peak_mib": 88.9,
+          "min_mib": 88.9,
+          "services_peak_mib": {
+            "mitmdump": 88.9
+          }
+        },
+        "json-serial": {
+          "samples": 9,
+          "peak_mib": 91.7,
+          "min_mib": 89.53,
+          "services_peak_mib": {
+            "mitmdump": 91.7
+          }
+        },
+        "json-declared-1": {
+          "samples": 35,
+          "peak_mib": 106.35,
+          "min_mib": 93.15,
+          "services_peak_mib": {
+            "mitmdump": 106.35
+          }
+        },
+        "json-chunked-1": {
+          "samples": 36,
+          "peak_mib": 112.25,
+          "min_mib": 94.49,
+          "services_peak_mib": {
+            "mitmdump": 112.25
+          }
+        },
+        "sse-serial": {
+          "samples": 9,
+          "peak_mib": 100.06,
+          "min_mib": 98.02,
+          "services_peak_mib": {
+            "mitmdump": 100.06
+          }
+        },
+        "json-declared-2": {
+          "samples": 35,
+          "peak_mib": 112.6,
+          "min_mib": 101.7,
+          "services_peak_mib": {
+            "mitmdump": 112.6
+          }
+        },
+        "json-chunked-2": {
+          "samples": 42,
+          "peak_mib": 120.31,
+          "min_mib": 112.2,
+          "services_peak_mib": {
+            "mitmdump": 120.31
+          }
+        },
+        "sse-concurrent": {
+          "samples": 16,
+          "peak_mib": 121.25,
+          "min_mib": 119.94,
+          "services_peak_mib": {
+            "mitmdump": 121.25
+          }
+        },
+        "recovery": {
+          "samples": 36,
+          "peak_mib": 121.46,
+          "min_mib": 121.4,
+          "services_peak_mib": {
+            "mitmdump": 121.46
+          }
+        },
+        "session-close": {
+          "samples": 36,
+          "peak_mib": 121.4,
+          "min_mib": 121.4,
+          "services_peak_mib": {
+            "mitmdump": 121.4
+          }
+        }
+      },
+      "before_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 80,
+          "capacity": 16384,
+          "entries": 1,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 1,
+          "occupancy_pct": 0.006103515625,
+          "peak_bytes": 80,
+          "reused_total": 171
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 1911042,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 74,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 7,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "after_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 0,
+          "capacity": 16384,
+          "entries": 0,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 2,
+          "occupancy_pct": 0.0,
+          "peak_bytes": 80,
+          "reused_total": 171
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 1911042,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 74,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 7,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "follow_up": {
+        "phase": "follow-up",
+        "target_kib": 16,
+        "workers": 1,
+        "transfer": "declared",
+        "stream": false,
+        "planned": 1,
+        "samples": 1,
+        "status": {
+          "200": 1
+        },
+        "restored": 1,
+        "upstream_requests": 1,
+        "upstream_original_count": 0,
+        "seconds": 0.109,
+        "successful_requests_per_second": 9.174,
+        "wire_request_bytes_min": 17006,
+        "latency_ms": {
+          "p50": 90.665,
+          "p95": 90.665
+        },
+        "first_body_byte_ms": {
+          "p50": 90.536,
+          "p95": 90.536
+        }
+      },
+      "clean_follow_up_status": 200
+    },
+    {
+      "mode": "dlp-only",
+      "sample_interval_seconds": 0.1,
+      "working_set_ceiling_mib": 1536.0,
+      "steady_tolerance_mib": 128.0,
+      "run_stop_seconds": 150,
+      "stop_triggered": false,
+      "seconds": 39.64,
+      "phases": [
+        {
+          "phase": "warmup",
+          "target_kib": 16,
+          "workers": 2,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 4,
+          "samples": 4,
+          "status": {
+            "200": 4
+          },
+          "restored": 4,
+          "upstream_requests": 4,
+          "upstream_original_count": 0,
+          "seconds": 0.187,
+          "successful_requests_per_second": 21.39,
+          "wire_request_bytes_min": 17006,
+          "latency_ms": {
+            "p50": 71.01,
+            "p95": 92.834
+          },
+          "first_body_byte_ms": {
+            "p50": 70.888,
+            "p95": 92.713
+          }
+        },
+        {
+          "phase": "json-serial",
+          "target_kib": 16,
+          "workers": 1,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 0.969,
+          "successful_requests_per_second": 24.768,
+          "wire_request_bytes_min": 17006,
+          "latency_ms": {
+            "p50": 37.606,
+            "p95": 45.035
+          },
+          "first_body_byte_ms": {
+            "p50": 37.484,
+            "p95": 44.881
+          }
+        },
+        {
+          "phase": "json-declared-1",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.844,
+          "successful_requests_per_second": 4.955,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1467.425,
+            "p95": 1666.883
+          },
+          "first_body_byte_ms": {
+            "p50": 1467.309,
+            "p95": 1666.764
+          }
+        },
+        {
+          "phase": "json-chunked-1",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "chunked",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.906,
+          "successful_requests_per_second": 4.892,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1183.332,
+            "p95": 1774.804
+          },
+          "first_body_byte_ms": {
+            "p50": 1183.204,
+            "p95": 1774.28
+          }
+        },
+        {
+          "phase": "sse-serial",
+          "target_kib": 16,
+          "workers": 1,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 2.407,
+          "successful_requests_per_second": 9.971,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 76.063,
+            "p95": 193.098
+          },
+          "first_body_byte_ms": {
+            "p50": 71.491,
+            "p95": 189.88
+          }
+        },
+        {
+          "phase": "json-declared-2",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.969,
+          "successful_requests_per_second": 4.83,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1434.155,
+            "p95": 1685.078
+          },
+          "first_body_byte_ms": {
+            "p50": 1434.051,
+            "p95": 1684.931
+          }
+        },
+        {
+          "phase": "json-chunked-2",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "chunked",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 6.11,
+          "successful_requests_per_second": 3.928,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1664.602,
+            "p95": 2149.119
+          },
+          "first_body_byte_ms": {
+            "p50": 1664.456,
+            "p95": 2149.005
+          }
+        },
+        {
+          "phase": "sse-concurrent",
+          "target_kib": 16,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 2.125,
+          "successful_requests_per_second": 11.294,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 244.566,
+            "p95": 815.414
+          },
+          "first_body_byte_ms": {
+            "p50": 241.002,
+            "p95": 813.011
+          }
+        }
+      ],
+      "memory": {
+        "startup": {
+          "samples": 26,
+          "peak_mib": 86.95,
+          "min_mib": 26.9,
+          "services_peak_mib": {
+            "mitmdump": 86.95
+          }
+        },
+        "idle": {
+          "samples": 9,
+          "peak_mib": 86.96,
+          "min_mib": 86.96,
+          "services_peak_mib": {
+            "mitmdump": 86.96
+          }
+        },
+        "warmup": {
+          "samples": 2,
+          "peak_mib": 89.3,
+          "min_mib": 87.04,
+          "services_peak_mib": {
+            "mitmdump": 89.3
+          }
+        },
+        "json-serial": {
+          "samples": 8,
+          "peak_mib": 91.95,
+          "min_mib": 90.16,
+          "services_peak_mib": {
+            "mitmdump": 91.95
+          }
+        },
+        "json-declared-1": {
+          "samples": 36,
+          "peak_mib": 106.75,
+          "min_mib": 92.31,
+          "services_peak_mib": {
+            "mitmdump": 106.75
+          }
+        },
+        "json-chunked-1": {
+          "samples": 40,
+          "peak_mib": 112.31,
+          "min_mib": 96.55,
+          "services_peak_mib": {
+            "mitmdump": 112.31
+          }
+        },
+        "sse-serial": {
+          "samples": 16,
+          "peak_mib": 106.8,
+          "min_mib": 98.16,
+          "services_peak_mib": {
+            "mitmdump": 106.8
+          }
+        },
+        "json-declared-2": {
+          "samples": 40,
+          "peak_mib": 114.0,
+          "min_mib": 101.73,
+          "services_peak_mib": {
+            "mitmdump": 114.0
+          }
+        },
+        "json-chunked-2": {
+          "samples": 44,
+          "peak_mib": 122.27,
+          "min_mib": 111.98,
+          "services_peak_mib": {
+            "mitmdump": 122.27
+          }
+        },
+        "sse-concurrent": {
+          "samples": 16,
+          "peak_mib": 122.33,
+          "min_mib": 121.02,
+          "services_peak_mib": {
+            "mitmdump": 122.33
+          }
+        },
+        "recovery": {
+          "samples": 35,
+          "peak_mib": 122.34,
+          "min_mib": 122.34,
+          "services_peak_mib": {
+            "mitmdump": 122.34
+          }
+        },
+        "session-close": {
+          "samples": 35,
+          "peak_mib": 122.34,
+          "min_mib": 122.34,
+          "services_peak_mib": {
+            "mitmdump": 122.34
+          }
+        }
+      },
+      "before_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 80,
+          "capacity": 16384,
+          "entries": 1,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 1,
+          "occupancy_pct": 0.006103515625,
+          "peak_bytes": 80,
+          "reused_total": 171
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 1911042,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 74,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 7,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "after_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 0,
+          "capacity": 16384,
+          "entries": 0,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 2,
+          "occupancy_pct": 0.0,
+          "peak_bytes": 80,
+          "reused_total": 171
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 1911042,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 74,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 7,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "follow_up": {
+        "phase": "follow-up",
+        "target_kib": 16,
+        "workers": 1,
+        "transfer": "declared",
+        "stream": false,
+        "planned": 1,
+        "samples": 1,
+        "status": {
+          "200": 1
+        },
+        "restored": 1,
+        "upstream_requests": 1,
+        "upstream_original_count": 0,
+        "seconds": 0.062,
+        "successful_requests_per_second": 16.129,
+        "wire_request_bytes_min": 17006,
+        "latency_ms": {
+          "p50": 62.34,
+          "p95": 62.34
+        },
+        "first_body_byte_ms": {
+          "p50": 62.139,
+          "p95": 62.139
+        }
+      },
+      "clean_follow_up_status": 200
+    },
+    {
+      "mode": "dlp-only",
+      "sample_interval_seconds": 0.1,
+      "working_set_ceiling_mib": 1536.0,
+      "steady_tolerance_mib": 128.0,
+      "run_stop_seconds": 150,
+      "stop_triggered": false,
+      "seconds": 35.657,
+      "phases": [
+        {
+          "phase": "warmup",
+          "target_kib": 16,
+          "workers": 2,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 4,
+          "samples": 4,
+          "status": {
+            "200": 4
+          },
+          "restored": 4,
+          "upstream_requests": 4,
+          "upstream_original_count": 0,
+          "seconds": 0.203,
+          "successful_requests_per_second": 19.704,
+          "wire_request_bytes_min": 17006,
+          "latency_ms": {
+            "p50": 61.864,
+            "p95": 93.646
+          },
+          "first_body_byte_ms": {
+            "p50": 61.729,
+            "p95": 93.518
+          }
+        },
+        {
+          "phase": "json-serial",
+          "target_kib": 16,
+          "workers": 1,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 1.156,
+          "successful_requests_per_second": 20.761,
+          "wire_request_bytes_min": 17006,
+          "latency_ms": {
+            "p50": 41.831,
+            "p95": 64.372
+          },
+          "first_body_byte_ms": {
+            "p50": 41.693,
+            "p95": 64.252
+          }
+        },
+        {
+          "phase": "json-declared-1",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.547,
+          "successful_requests_per_second": 5.278,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1179.079,
+            "p95": 1611.863
+          },
+          "first_body_byte_ms": {
+            "p50": 1178.857,
+            "p95": 1611.709
+          }
+        },
+        {
+          "phase": "json-chunked-1",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "chunked",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.546,
+          "successful_requests_per_second": 5.279,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1288.01,
+            "p95": 1354.291
+          },
+          "first_body_byte_ms": {
+            "p50": 1287.851,
+            "p95": 1353.783
+          }
+        },
+        {
+          "phase": "sse-serial",
+          "target_kib": 16,
+          "workers": 1,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 1.172,
+          "successful_requests_per_second": 20.478,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 40.587,
+            "p95": 82.821
+          },
+          "first_body_byte_ms": {
+            "p50": 37.385,
+            "p95": 78.884
+          }
+        },
+        {
+          "phase": "json-declared-2",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 3.64,
+          "successful_requests_per_second": 6.593,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1167.749,
+            "p95": 1199.58
+          },
+          "first_body_byte_ms": {
+            "p50": 1167.627,
+            "p95": 1199.441
+          }
+        },
+        {
+          "phase": "json-chunked-2",
+          "target_kib": 256,
+          "workers": 8,
+          "transfer": "chunked",
+          "stream": false,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 4.531,
+          "successful_requests_per_second": 5.297,
+          "wire_request_bytes_min": 273006,
+          "latency_ms": {
+            "p50": 1116.893,
+            "p95": 1639.284
+          },
+          "first_body_byte_ms": {
+            "p50": 1116.763,
+            "p95": 1639.153
+          }
+        },
+        {
+          "phase": "sse-concurrent",
+          "target_kib": 16,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 1.875,
+          "successful_requests_per_second": 12.8,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 209.196,
+            "p95": 852.317
+          },
+          "first_body_byte_ms": {
+            "p50": 203.902,
+            "p95": 849.479
+          }
+        }
+      ],
+      "memory": {
+        "startup": {
+          "samples": 29,
+          "peak_mib": 86.87,
+          "min_mib": 12.77,
+          "services_peak_mib": {
+            "mitmdump": 86.87
+          }
+        },
+        "idle": {
+          "samples": 9,
+          "peak_mib": 86.87,
+          "min_mib": 86.87,
+          "services_peak_mib": {
+            "mitmdump": 86.87
+          }
+        },
+        "warmup": {
+          "samples": 2,
+          "peak_mib": 89.36,
+          "min_mib": 86.91,
+          "services_peak_mib": {
+            "mitmdump": 89.36
+          }
+        },
+        "json-serial": {
+          "samples": 10,
+          "peak_mib": 91.62,
+          "min_mib": 89.69,
+          "services_peak_mib": {
+            "mitmdump": 91.62
+          }
+        },
+        "json-declared-1": {
+          "samples": 37,
+          "peak_mib": 106.68,
+          "min_mib": 93.81,
+          "services_peak_mib": {
+            "mitmdump": 106.68
+          }
+        },
+        "json-chunked-1": {
+          "samples": 38,
+          "peak_mib": 112.44,
+          "min_mib": 96.42,
+          "services_peak_mib": {
+            "mitmdump": 112.44
+          }
+        },
+        "sse-serial": {
+          "samples": 9,
+          "peak_mib": 99.89,
+          "min_mib": 98.04,
+          "services_peak_mib": {
+            "mitmdump": 99.89
+          }
+        },
+        "json-declared-2": {
+          "samples": 30,
+          "peak_mib": 111.59,
+          "min_mib": 101.66,
+          "services_peak_mib": {
+            "mitmdump": 111.59
+          }
+        },
+        "json-chunked-2": {
+          "samples": 40,
+          "peak_mib": 122.04,
+          "min_mib": 111.26,
+          "services_peak_mib": {
+            "mitmdump": 122.04
+          }
+        },
+        "sse-concurrent": {
+          "samples": 15,
+          "peak_mib": 122.13,
+          "min_mib": 121.05,
+          "services_peak_mib": {
+            "mitmdump": 122.13
+          }
+        },
+        "recovery": {
+          "samples": 33,
+          "peak_mib": 122.14,
+          "min_mib": 122.08,
+          "services_peak_mib": {
+            "mitmdump": 122.14
+          }
+        },
+        "session-close": {
+          "samples": 37,
+          "peak_mib": 122.09,
+          "min_mib": 122.08,
+          "services_peak_mib": {
+            "mitmdump": 122.09
+          }
+        },
+        "shutdown": {
+          "samples": 1,
+          "peak_mib": 0,
+          "min_mib": 0.0,
+          "services_peak_mib": {
+            "mitmdump": 0
+          }
+        }
+      },
+      "before_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 80,
+          "capacity": 16384,
+          "entries": 1,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 1,
+          "occupancy_pct": 0.006103515625,
+          "peak_bytes": 80,
+          "reused_total": 171
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 1638036,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 74,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 6,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "after_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 0,
+          "capacity": 16384,
+          "entries": 0,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 2,
+          "occupancy_pct": 0.0,
+          "peak_bytes": 80,
+          "reused_total": 171
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 1638036,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 74,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 6,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "follow_up": {
+        "phase": "follow-up",
+        "target_kib": 16,
+        "workers": 1,
+        "transfer": "declared",
+        "stream": false,
+        "planned": 1,
+        "samples": 1,
+        "status": {
+          "200": 1
+        },
+        "restored": 1,
+        "upstream_requests": 1,
+        "upstream_original_count": 0,
+        "seconds": 0.297,
+        "successful_requests_per_second": 3.367,
+        "wire_request_bytes_min": 17006,
+        "latency_ms": {
+          "p50": 130.985,
+          "p95": 130.985
+        },
+        "first_body_byte_ms": {
+          "p50": 130.859,
+          "p95": 130.859
+        }
+      },
+      "clean_follow_up_status": 200
+    }
+  ]
+}

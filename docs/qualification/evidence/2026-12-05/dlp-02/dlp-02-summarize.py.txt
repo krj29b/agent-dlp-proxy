@@ -1,0 +1,38 @@
+"""Summarize the sanitized loopback benchmark reports."""
+import json
+from pathlib import Path
+from statistics import median
+
+root = Path(__file__).parent
+reports = {
+    mode: json.loads((root / f"dlp-02-{mode}.json").read_text(encoding="utf-8"))
+    for mode in ("dlp-only", "combined")
+    if (root / f"dlp-02-{mode}.json").is_file()
+}
+for mode, report in reports.items():
+    print(mode, report["platform"], report["python"], report["logical_cpus"], report["host_ram_mib"])
+    trials = report["runs"]
+    for phase in trials[0]["phases"]:
+        rows = [row for trial in trials for row in trial["phases"] if row["phase"] == phase["phase"]]
+        valid = [row for row in rows if row["latency_ms"]]
+        print(
+            phase["phase"], phase["wire_request_bytes_min"], "restored", sum(row["restored"] for row in rows),
+            "attempted", sum(row["samples"] for row in rows),
+            "throughput", round(median(row["successful_requests_per_second"] for row in rows), 2),
+            "latency p50/p95", [round(median(row["latency_ms"][key] for row in valid), 2) for key in ("p50", "p95")] if valid else [],
+            "first body byte p50", round(median(row["first_body_byte_ms"]["p50"] for row in valid), 2) if valid else None,
+        )
+    for index, trial in enumerate(trials, 1):
+        memory = trial["memory"]
+        phases = trial["phases"]
+        print(
+            "trial", index, "elapsed", trial["seconds"], "max", max(row["peak_mib"] for row in memory.values()),
+            "idle max", memory["idle"]["peak_mib"], "recovery max", memory["recovery"]["peak_mib"],
+            "declared max", max(memory[phase]["peak_mib"] for phase in ("json-declared-1", "json-declared-2")),
+            "chunked max", max(memory[phase]["peak_mib"] for phase in ("json-chunked-1", "json-chunked-2")),
+            "post-warm range", min(row["min_mib"] for key, row in memory.items() if key not in {"startup", "idle", "warmup", "shutdown"}),
+            max(row["peak_mib"] for key, row in memory.items() if key not in {"startup", "idle", "warmup", "shutdown"}),
+            "stop", trial["stop_triggered"], "originals upstream", sum(row["upstream_original_count"] for row in phases),
+            "fresh request", trial["clean_follow_up_status"], "protected follow-up", trial["follow_up"]["restored"],
+        )
+        print("resources", trial["after_session_close"])

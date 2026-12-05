@@ -1,0 +1,1720 @@
+{
+  "schema_version": 1,
+  "prose_ner": "disabled",
+  "regression_passed": true,
+  "suites": {
+    "evaluation": {
+      "revision": 1,
+      "profiles": {
+        "default": {
+          "fixtures": 48,
+          "clean": {
+            "modified": 0,
+            "total": 10,
+            "rate": 0.0
+          },
+          "round_trip": {
+            "exact": 48,
+            "total": 48
+          },
+          "positive_masking_round_trip": {
+            "exact": 37,
+            "total": 38
+          },
+          "strict": {
+            "categories": {
+              "CREDIT_CARD": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "EMAIL_ADDRESS": {
+                "fixtures": 2,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 1,
+                "fn": 0,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "f1": 0.8
+              },
+              "IBAN_CODE": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "IP_ADDRESS": {
+                "fixtures": 2,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "LITERAL": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "NIP": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "ORGANIZATION": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PESEL": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PHONE_NUMBER": {
+                "fixtures": 2,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "SECRET": {
+                "fixtures": 22,
+                "expected_spans": 22,
+                "tp": 22,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "USERNAME": {
+                "fixtures": 4,
+                "expected_spans": 4,
+                "tp": 3,
+                "fp": 0,
+                "fn": 1,
+                "precision": 1.0,
+                "recall": 0.75,
+                "f1": 0.8571428571428571
+              }
+            },
+            "micro": {
+              "tp": 37,
+              "fp": 1,
+              "fn": 1,
+              "precision": 0.9736842105263158,
+              "recall": 0.9736842105263158,
+              "f1": 0.9736842105263158
+            },
+            "macro": {
+              "precision": 0.9696969696969696,
+              "recall": 0.9772727272727273,
+              "f1": 0.9688311688311688
+            }
+          },
+          "overlap": {
+            "categories": {
+              "CREDIT_CARD": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "EMAIL_ADDRESS": {
+                "fixtures": 2,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 1,
+                "fn": 0,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "f1": 0.8
+              },
+              "IBAN_CODE": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "IP_ADDRESS": {
+                "fixtures": 2,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "LITERAL": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "NIP": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "ORGANIZATION": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PESEL": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PHONE_NUMBER": {
+                "fixtures": 2,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "SECRET": {
+                "fixtures": 22,
+                "expected_spans": 22,
+                "tp": 22,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "USERNAME": {
+                "fixtures": 4,
+                "expected_spans": 4,
+                "tp": 3,
+                "fp": 0,
+                "fn": 1,
+                "precision": 1.0,
+                "recall": 0.75,
+                "f1": 0.8571428571428571
+              }
+            },
+            "micro": {
+              "tp": 37,
+              "fp": 1,
+              "fn": 1,
+              "precision": 0.9736842105263158,
+              "recall": 0.9736842105263158,
+              "f1": 0.9736842105263158
+            },
+            "macro": {
+              "precision": 0.9696969696969696,
+              "recall": 0.9772727272727273,
+              "f1": 0.9688311688311688
+            }
+          }
+        },
+        "custom": {
+          "fixtures": 3,
+          "clean": {
+            "modified": 0,
+            "total": 0,
+            "rate": null
+          },
+          "round_trip": {
+            "exact": 3,
+            "total": 3
+          },
+          "positive_masking_round_trip": {
+            "exact": 3,
+            "total": 3
+          },
+          "strict": {
+            "categories": {
+              "INTERNAL_DOMAIN": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "POLICY_CONTACT": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PROJECT": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              }
+            },
+            "micro": {
+              "tp": 3,
+              "fp": 0,
+              "fn": 0,
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            },
+            "macro": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            }
+          },
+          "overlap": {
+            "categories": {
+              "INTERNAL_DOMAIN": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "POLICY_CONTACT": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PROJECT": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              }
+            },
+            "micro": {
+              "tp": 3,
+              "fp": 0,
+              "fn": 0,
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            },
+            "macro": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            }
+          }
+        }
+      },
+      "fixtures": [
+        {
+          "name": "credential-anthropic",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-openai",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-aws",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-github-classic",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-github-fine-grained",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-gitlab",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-google",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-slack",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-stripe",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-huggingface",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-pypi",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-npm",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-sendgrid",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-age",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-vault",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "credential-jwt",
+          "format": "env",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "pem",
+          "format": "pem",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "auth-header",
+          "format": "log",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "connection-uri",
+          "format": "toml",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": false,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "EMAIL_ADDRESS",
+            "SECRET"
+          ]
+        },
+        {
+          "name": "moderate-assignment",
+          "format": "python",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "strong-assignment",
+          "format": "yaml",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "structured-secret",
+          "format": "json",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "literal-placeholder",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "LITERAL"
+          ],
+          "predicted_categories": [
+            "LITERAL"
+          ]
+        },
+        {
+          "name": "private-network",
+          "format": "toml",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "IP_ADDRESS"
+          ],
+          "predicted_categories": [
+            "IP_ADDRESS"
+          ]
+        },
+        {
+          "name": "ipv6",
+          "format": "log",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "IP_ADDRESS"
+          ],
+          "predicted_categories": [
+            "IP_ADDRESS"
+          ]
+        },
+        {
+          "name": "email",
+          "format": "prose",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "EMAIL_ADDRESS"
+          ],
+          "predicted_categories": [
+            "EMAIL_ADDRESS"
+          ]
+        },
+        {
+          "name": "email-delimited",
+          "format": "yaml",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "EMAIL_ADDRESS"
+          ],
+          "predicted_categories": [
+            "EMAIL_ADDRESS"
+          ]
+        },
+        {
+          "name": "iban",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "IBAN_CODE"
+          ],
+          "predicted_categories": [
+            "IBAN_CODE"
+          ]
+        },
+        {
+          "name": "card",
+          "format": "json",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "CREDIT_CARD"
+          ],
+          "predicted_categories": [
+            "CREDIT_CARD"
+          ]
+        },
+        {
+          "name": "pesel",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "PESEL"
+          ],
+          "predicted_categories": [
+            "PESEL"
+          ]
+        },
+        {
+          "name": "nip",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "NIP"
+          ],
+          "predicted_categories": [
+            "NIP"
+          ]
+        },
+        {
+          "name": "international-phone",
+          "format": "prose",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "PHONE_NUMBER"
+          ],
+          "predicted_categories": [
+            "PHONE_NUMBER"
+          ]
+        },
+        {
+          "name": "local-phone",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "PHONE_NUMBER"
+          ],
+          "predicted_categories": [
+            "PHONE_NUMBER"
+          ]
+        },
+        {
+          "name": "organization",
+          "format": "prose",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "ORGANIZATION"
+          ],
+          "predicted_categories": [
+            "ORGANIZATION"
+          ]
+        },
+        {
+          "name": "linux-user",
+          "format": "shell",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "USERNAME"
+          ],
+          "predicted_categories": [
+            "USERNAME"
+          ]
+        },
+        {
+          "name": "mac-user",
+          "format": "shell",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "USERNAME"
+          ],
+          "predicted_categories": [
+            "USERNAME"
+          ]
+        },
+        {
+          "name": "mixed-case-windows-user",
+          "format": "log",
+          "profile": "default",
+          "clean": false,
+          "changed": false,
+          "exact_spans": false,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "USERNAME"
+          ],
+          "predicted_categories": []
+        },
+        {
+          "name": "tool-arguments",
+          "format": "json",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "USERNAME"
+          ],
+          "predicted_categories": [
+            "USERNAME"
+          ]
+        },
+        {
+          "name": "clean-python",
+          "format": "python",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-typescript",
+          "format": "typescript",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-rust",
+          "format": "rust",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-shell",
+          "format": "shell",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-sql",
+          "format": "sql",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-json",
+          "format": "json",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-diff",
+          "format": "diff",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-prose",
+          "format": "prose",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-checksums",
+          "format": "text",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "clean-version",
+          "format": "toml",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "custom-label",
+          "format": "prose",
+          "profile": "custom",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "PROJECT"
+          ],
+          "predicted_categories": [
+            "PROJECT"
+          ]
+        },
+        {
+          "name": "custom-domain",
+          "format": "toml",
+          "profile": "custom",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "INTERNAL_DOMAIN"
+          ],
+          "predicted_categories": [
+            "INTERNAL_DOMAIN"
+          ]
+        },
+        {
+          "name": "custom-overlap",
+          "format": "prose",
+          "profile": "custom",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "POLICY_CONTACT"
+          ],
+          "predicted_categories": [
+            "POLICY_CONTACT"
+          ]
+        }
+      ]
+    },
+    "regression": {
+      "revision": 3,
+      "profiles": {
+        "default": {
+          "fixtures": 13,
+          "clean": {
+            "modified": 0,
+            "total": 6,
+            "rate": 0.0
+          },
+          "round_trip": {
+            "exact": 13,
+            "total": 13
+          },
+          "positive_masking_round_trip": {
+            "exact": 7,
+            "total": 7
+          },
+          "strict": {
+            "categories": {
+              "EMAIL_ADDRESS": {
+                "fixtures": 1,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "IBAN_CODE": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "LITERAL": {
+                "fixtures": 1,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "NIP": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PESEL": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "SECRET": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "USERNAME": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              }
+            },
+            "micro": {
+              "tp": 9,
+              "fp": 0,
+              "fn": 0,
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            },
+            "macro": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            }
+          },
+          "overlap": {
+            "categories": {
+              "EMAIL_ADDRESS": {
+                "fixtures": 1,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "IBAN_CODE": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "LITERAL": {
+                "fixtures": 1,
+                "expected_spans": 2,
+                "tp": 2,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "NIP": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PESEL": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "SECRET": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "USERNAME": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              }
+            },
+            "micro": {
+              "tp": 9,
+              "fp": 0,
+              "fn": 0,
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            },
+            "macro": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            }
+          }
+        },
+        "custom": {
+          "fixtures": 4,
+          "clean": {
+            "modified": 0,
+            "total": 1,
+            "rate": 0.0
+          },
+          "round_trip": {
+            "exact": 4,
+            "total": 4
+          },
+          "positive_masking_round_trip": {
+            "exact": 3,
+            "total": 3
+          },
+          "strict": {
+            "categories": {
+              "IP_ADDRESS": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PROJECT": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "SECRET": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              }
+            },
+            "micro": {
+              "tp": 3,
+              "fp": 0,
+              "fn": 0,
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            },
+            "macro": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            }
+          },
+          "overlap": {
+            "categories": {
+              "IP_ADDRESS": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "PROJECT": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              },
+              "SECRET": {
+                "fixtures": 1,
+                "expected_spans": 1,
+                "tp": 1,
+                "fp": 0,
+                "fn": 0,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0
+              }
+            },
+            "micro": {
+              "tp": 3,
+              "fp": 0,
+              "fn": 0,
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            },
+            "macro": {
+              "precision": 1.0,
+              "recall": 1.0,
+              "f1": 1.0
+            }
+          }
+        }
+      },
+      "fixtures": [
+        {
+          "name": "pl-iban-grouped",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "IBAN_CODE"
+          ],
+          "predicted_categories": [
+            "IBAN_CODE"
+          ]
+        },
+        {
+          "name": "pl-iban-wrong-checksum",
+          "format": "text",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "pl-iban-short",
+          "format": "text",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "pl-pesel-leap-day",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "PESEL"
+          ],
+          "predicted_categories": [
+            "PESEL"
+          ]
+        },
+        {
+          "name": "pl-pesel-impossible-date",
+          "format": "text",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "pl-nip-compact-with-context",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "NIP"
+          ],
+          "predicted_categories": [
+            "NIP"
+          ]
+        },
+        {
+          "name": "pl-nip-compact-without-context",
+          "format": "log",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "pl-postal-code-lookalike",
+          "format": "text",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "policy-deny-over-allow",
+          "format": "prose",
+          "profile": "custom",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "PROJECT"
+          ],
+          "predicted_categories": [
+            "PROJECT"
+          ]
+        },
+        {
+          "name": "policy-toggle",
+          "format": "text",
+          "profile": "custom",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "policy-secret-priority",
+          "format": "python",
+          "profile": "custom",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        },
+        {
+          "name": "policy-public-ip",
+          "format": "text",
+          "profile": "custom",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "IP_ADDRESS"
+          ],
+          "predicted_categories": [
+            "IP_ADDRESS"
+          ]
+        },
+        {
+          "name": "literal-repeat",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "LITERAL"
+          ],
+          "predicted_categories": [
+            "LITERAL"
+          ]
+        },
+        {
+          "name": "unicode-offset-repeat",
+          "format": "text",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "EMAIL_ADDRESS"
+          ],
+          "predicted_categories": [
+            "EMAIL_ADDRESS"
+          ]
+        },
+        {
+          "name": "windows-separators",
+          "format": "log",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "USERNAME"
+          ],
+          "predicted_categories": [
+            "USERNAME"
+          ]
+        },
+        {
+          "name": "clean-tool-input",
+          "format": "json",
+          "profile": "default",
+          "clean": true,
+          "changed": false,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [],
+          "predicted_categories": []
+        },
+        {
+          "name": "secret-pii-overlap",
+          "format": "python",
+          "profile": "default",
+          "clean": false,
+          "changed": true,
+          "exact_spans": true,
+          "round_trip": true,
+          "projection_ok": true,
+          "expected_categories": [
+            "SECRET"
+          ],
+          "predicted_categories": [
+            "SECRET"
+          ]
+        }
+      ]
+    }
+  }
+}

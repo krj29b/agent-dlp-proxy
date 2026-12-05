@@ -22,7 +22,7 @@ from agent_dlp.dlp.types import TOKEN
 
 
 SCHEMA_VERSION = 1
-CORPUS_REVISIONS = {"evaluation": 1, "regression": 2}
+CORPUS_REVISIONS = {"evaluation": 1, "regression": 4}
 ANNOTATION = re.compile(r"⟦([A-Z][A-Z0-9_]*):([^⟦⟧]+)⟧")
 DEFAULT_CATEGORIES = frozenset({
     "SECRET", "IP_ADDRESS", "EMAIL_ADDRESS", "IBAN_CODE", "CREDIT_CARD", "PESEL",
@@ -152,8 +152,46 @@ def _evaluation_controls() -> tuple[Fixture, ...]:
     )
 
 
+def _polish_pii_regressions() -> tuple[Fixture, ...]:
+    # Offline synthetic examples based on Gov.pl's PESEL guide and SWIFT's IBAN registry.
+    iban = "PL04 0000 0000 0000 0000 0000 0000"
+    return (
+        fixture("pl-iban-grouped", "text", f"IBAN: ⟦IBAN_CODE:{iban}⟧"),
+        fixture("pl-iban-wrong-checksum", "text", f"IBAN: PL05{iban[4:]}"),
+        fixture("pl-iban-short", "text", f"IBAN: {iban[:-1]}"),
+        fixture("pl-pesel-leap-day", "text", "PESEL: ⟦PESEL:00222900009⟧"),
+        fixture("pl-pesel-impossible-date", "text", "PESEL: 00223000005"),
+        fixture("pl-nip-compact-with-context", "text", "NIP: ⟦NIP:0123456789⟧"),
+        fixture("pl-nip-compact-without-context", "log", "Build number: 0123456789"),
+        fixture("pl-postal-code-lookalike", "text", "Kod pocztowy: 00-001"),
+    )
+
+
+def _international_pii_regressions() -> tuple[Fixture, ...]:
+    # Synthetic IBANs exercise the country lengths and checksum without using bank records.
+    gb_iban = "GB05-TEST-0000-0000-0000-00"
+    fr_iban = "FR64" + "0" * 10 + "TEST" + "0" * 9
+    ae_iban = "AE63" + "0" * 19
+    return (
+        fixture("gb-iban-hyphenated", "text", f"IBAN: ⟦IBAN_CODE:{gb_iban}⟧"),
+        fixture("gb-iban-wrong-checksum", "text", f"IBAN: GB06{gb_iban[4:]}"),
+        fixture("fr-iban-alphanumeric", "text", f"IBAN: ⟦IBAN_CODE:{fr_iban}⟧"),
+        fixture("fr-iban-wrong-checksum", "text", f"IBAN: FR65{fr_iban[4:]}"),
+        fixture("ae-iban-compact", "text", f"IBAN: ⟦IBAN_CODE:{ae_iban}⟧"),
+        fixture("ae-iban-short", "text", f"IBAN: {ae_iban[:-1]}"),
+        # Ofcom, ACMA, and NANPA publish numbers for fictional use.
+        fixture("gb-phone-mobile", "prose", "Fixture mobile: ⟦PHONE_NUMBER:+44 7700 900123⟧."),
+        fixture("au-phone-mobile", "prose", "Fixture mobile: ⟦PHONE_NUMBER:+61 491 570 006⟧."),
+        fixture("us-phone-parenthesized", "prose", "Fixture telephone: ⟦PHONE_NUMBER:+1 (202) 555-0100⟧."),
+        fixture("intl-phone-short", "log", "Dial prefix: +61 12 345."),
+        fixture("intl-phone-build-id", "log", "Build tag: release+447700900123"),
+    )
+
+
 def _regression_cases() -> tuple[Fixture, ...]:
     return (
+        *_polish_pii_regressions(),
+        *_international_pii_regressions(),
         fixture("policy-deny-over-allow", "prose", "Use ⟦PROJECT:Azure OpenAI⟧ carefully.", profile="custom"),
         fixture("policy-toggle", "text", r"IP 10.57.6.9; path C:\Users\policy_tester\repo", profile="custom"),
         fixture("policy-secret-priority", "python", 'password = "⟦SECRET:sandbox-pass-88⟧"', profile="custom"),
