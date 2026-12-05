@@ -2,8 +2,9 @@
 
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, replace
+import faulthandler
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from inspect import getsource
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import ssl
 from subprocess import Popen
@@ -56,10 +58,15 @@ def restrict_network(event: str, args: tuple[Any, ...]) -> None:
     if isinstance(host, bytes):
         host = host.decode("ascii")
     if host not in (None, "127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"):
-        raise OSError(f"Integration subprocess attempted non-loopback networking ({event}, {host})")
+        if folder := os.environ.get("DLP_TEST_PRIVACY_DIR"):
+            # Only synthetic traffic reaches this isolated fixture. Include blocked
+            # lookup targets in the post-shutdown privacy check.
+            with Path(folder, "blocked-targets.log").open("a", encoding="utf-8") as report:
+                report.write(str(host) + "\n")
+        raise OSError("Integration subprocess attempted non-loopback networking")
 
 
-HEADROOM_ENTRY = "from typing import Any\nimport json, os, sys\n" + getsource(restrict_network) + """
+HEADROOM_ENTRY = "from typing import Any\nfrom pathlib import Path\nimport json, os, sys\n" + getsource(restrict_network) + """
 sys.addaudithook(restrict_network)
 import httpx
 from headroom.cli.main import main
@@ -119,6 +126,11 @@ class IntegrationDLP(DLP):
         self.previous_prompts[path] = units
         self._observe("post_dlp", flow, path=path, tokens=len(units), prefix=prefix)
 
+    def _capture_failure_trace(self, flow: mitm_http.HTTPFlow) -> None:
+        if flow.response is not None and (folder := os.environ.get("DLP_TEST_PRIVACY_DIR")):
+            with Path(folder, "failure-trace.txt").open("wb") as output:
+                faulthandler.dump_traceback(file=output)
+
     async def request(self, flow: mitm_http.HTTPFlow) -> None:
         if self.probe:
             request = flow.request
@@ -132,6 +144,7 @@ class IntegrationDLP(DLP):
                 events.write(json.dumps({"recognized": recognized, "accepted": recognized and flow.response is None}) + "\n")
             return
         await super().request(flow)
+        self._capture_failure_trace(flow)
         if self.measure_tokens and flow.id in self.mappings:
             self._measure_prompt(flow)
         elif flow.id in self.mappings:
@@ -477,6 +490,12 @@ def _default_session(config: RuntimeConfig, *, protocol_probe: bool) -> SessionC
     return create_session(config.state_dir) if config.mode.dlp_enabled and not protocol_probe else None
 
 
+def fixture_directory(privacy_dir: Path | None) -> nullcontext[str] | tempfile.TemporaryDirectory[str]:
+    if privacy_dir is None:
+        return tempfile.TemporaryDirectory(prefix="dlp-integration-")
+    return nullcontext(str(privacy_dir))
+
+
 @contextmanager
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
@@ -487,10 +506,11 @@ def running_stack(
     responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
     extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
     scanner_failure: bool = False,
+    privacy_dir: Path | None = None,
 ) -> Iterator[RunningStack]:
-    quiet = protocol_probe or token_fixture or responder is not None
+    quiet = any((protocol_probe, token_fixture, responder is not None))
     with (
-        tempfile.TemporaryDirectory(prefix="dlp-integration-") as temp,
+        fixture_directory(privacy_dir) as temp,
         MockProvider(quiet=quiet, token_fixture=token_fixture, responder=responder) as provider,
     ):
         folder = Path(temp)
@@ -509,11 +529,11 @@ def running_stack(
                 env = child_environment(
                     folder, config, provider.server_port, upstream_timeout_seconds, policy_file=policy_file, host_map=host_map,
                 )
-                configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe)
+                configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe, privacy_dir=privacy_dir)
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
                 env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
                 processes = stack.launch_services(
-                    commands, env, config, quiet=quiet, cwd=folder if quiet else stack.ROOT,
+                    commands, env, config, quiet=quiet, cwd=folder if quiet else privacy_dir or stack.ROOT,
                     bounded_logs=False,
                 )
                 wait_for_fixture(processes, config)
@@ -536,7 +556,9 @@ def running_stack(
                     thread.join()
 
 
-def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_probe: bool) -> None:
+def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_probe: bool, privacy_dir: Path | None) -> None:
+    if privacy_dir is not None:
+        env.update(TEMP=str(privacy_dir), TMP=str(privacy_dir), TMPDIR=str(privacy_dir), DLP_TEST_PRIVACY_DIR=str(privacy_dir))
     if invalid_policy:
         Path(env["DLP_POLICY_FILE"]).write_text("unknown_key = true\n", encoding="utf-8")
     if protocol_probe:
@@ -544,6 +566,29 @@ def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_pro
 
 
 class FullStackTests(unittest.TestCase):
+    def test_diagnostic_artifacts_exclude_original_after_shutdown(self) -> None:
+        original = "AKIA" + secrets.token_hex(8).upper()
+        case = provider_cases(original)[0]
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            with running_stack(privacy_dir=folder) as services:
+                status, restored = services.request(case)
+                self.assertEqual(status, 200)
+                self.assertTrue(original.encode() in restored, "Expected local restoration")
+                status, error = services.request(case, b"{" + original.encode())
+                self.assertEqual((status, error), (422, b"DLP could not sanitize the request"))
+                self.assertEqual(len(services.provider.requests()), 1)
+                self.assertFalse(original in json.dumps(services.provider.requests()))
+            self.assertTrue((folder / "logs" / "dlp-stats.json").is_file())
+            self.assertGreater((folder / "failure-trace.txt").stat().st_size, 0)
+            for name in services.processes:
+                self.assertTrue((folder / "logs" / f"{name}.log").is_file())
+            markers = [original.encode(codec) for codec in ("utf-8", "utf-16-le", "utf-16-be")]
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    data = path.read_bytes()
+                    self.assertFalse(any(marker in data for marker in markers), "Private marker in fixture artifact")
+
     def test_strict_route_policy_blocks_unmapped_requests_before_forwarding(self) -> None:
         mapped = provider_cases(CANARY)[0]
         unknown = replace(mapped, path="/v1/synthetic-unregistered?marker=private-query")
