@@ -665,13 +665,20 @@ def _headroom_report(entries: Sequence[HeadroomEntry]) -> dict[str, Any]:
     return {"services": services, "totals": totals}
 
 
+def _format_saved_usd(item: Mapping[str, Any]) -> str:
+    amount = float(item.get("saved_usd") or 0.0)
+    if amount <= 0.0 and item.get("tokens_saved", 0) > 0:
+        return "n/a"
+    return f"${amount:.4f}"
+
+
 def _headroom_row(name: str, item: dict[str, Any]) -> tuple[str, ...]:
     if item.get("source") == "offline":
         return (name, str(item["port"]), "offline", "-", "-", "-", "-", "-", "-")
     return (
         name, str(item.get("port", "")), item.get("source", ""), str(item["requests"]),
         str(item["compressed"]), str(item["tokens_before"]), str(item["tokens_saved"]),
-        f"{item['compression_pct']:.2f}%", f"${item.get('saved_usd', 0.0):.4f}",
+        f"{item['compression_pct']:.2f}%", _format_saved_usd(item),
     )
 
 

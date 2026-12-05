@@ -2021,6 +2021,35 @@ class TransportTests(unittest.TestCase):
         self.assertIn("Saved $", headroom_text)
         self.assertIn("$0.1250", headroom_text)
 
+    def test_format_headroom_stats_renders_na_for_unpriced_savings(self) -> None:
+        lines = format_headroom_stats([
+            ("anthropic", 8781, {
+                "source": "live", "requests": 0, "compressed": 0,
+                "tokens_before": 0, "tokens_saved": 0, "compression_pct": 0.0,
+                "saved_usd": 0.0,
+            }),
+            ("openai", 8782, {
+                "source": "live", "requests": 62, "compressed": 62,
+                "tokens_before": 5045919, "tokens_saved": 786588, "compression_pct": 15.59,
+                "saved_usd": 0.0,
+            }),
+        ])
+        by_name = {line.split()[0]: line for line in lines[3:] if line.strip() and not line.startswith("-")}
+        self.assertTrue(by_name["anthropic"].endswith("$0.0000"))
+        self.assertTrue(by_name["openai"].endswith("n/a"))
+        self.assertTrue(by_name["total"].endswith("n/a"))
+
+        log_lines = format_headroom_stats([
+            ("openai", 8782, {
+                "source": "logs", "requests": 2, "compressed": 1,
+                "tokens_before": 100, "tokens_saved": 10, "compression_pct": 10.0,
+                "saved_usd": 0.0,
+            }),
+        ])
+        log_by_name = {line.split()[0]: line for line in log_lines[3:] if line.strip() and not line.startswith("-")}
+        self.assertTrue(log_by_name["openai"].endswith("n/a"))
+        self.assertTrue(log_by_name["total"].endswith("n/a"))
+
     def test_stack_stats_watch_validates_and_stops_on_interrupt(self):
         with self.assertRaises(RuntimeError):
             stack.stats(watch=0)
