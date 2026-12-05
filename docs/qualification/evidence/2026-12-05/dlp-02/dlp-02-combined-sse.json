@@ -1,0 +1,278 @@
+{
+  "platform": "Windows-10-10.0.19045-SP0",
+  "python": "3.12.15",
+  "logical_cpus": 4,
+  "host_ram_mib": 32696,
+  "pilot": false,
+  "sse_only": true,
+  "runs": [
+    {
+      "mode": "combined",
+      "sample_interval_seconds": 0.1,
+      "working_set_ceiling_mib": 1536.0,
+      "steady_tolerance_mib": 128.0,
+      "run_stop_seconds": 150,
+      "stop_triggered": false,
+      "seconds": 48.719,
+      "phases": [
+        {
+          "phase": "warmup",
+          "target_kib": 16,
+          "workers": 2,
+          "transfer": "declared",
+          "stream": false,
+          "planned": 4,
+          "samples": 4,
+          "status": {
+            "200": 4
+          },
+          "restored": 4,
+          "upstream_requests": 4,
+          "upstream_original_count": 0,
+          "seconds": 0.844,
+          "successful_requests_per_second": 4.739,
+          "wire_request_bytes_min": 17006,
+          "latency_ms": {
+            "p50": 86.172,
+            "p95": 708.533
+          },
+          "first_body_byte_ms": {
+            "p50": 86.147,
+            "p95": 708.508
+          }
+        },
+        {
+          "phase": "sse-serial",
+          "target_kib": 16,
+          "workers": 1,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 1.562,
+          "successful_requests_per_second": 15.365,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 49.971,
+            "p95": 76.944
+          },
+          "first_body_byte_ms": {
+            "p50": 46.38,
+            "p95": 69.581
+          }
+        },
+        {
+          "phase": "sse-concurrent",
+          "target_kib": 16,
+          "workers": 8,
+          "transfer": "declared",
+          "stream": true,
+          "planned": 24,
+          "samples": 24,
+          "status": {
+            "200": 24
+          },
+          "restored": 24,
+          "upstream_requests": 24,
+          "upstream_original_count": 0,
+          "seconds": 0.969,
+          "successful_requests_per_second": 24.768,
+          "wire_request_bytes_min": 17005,
+          "latency_ms": {
+            "p50": 267.753,
+            "p95": 352.789
+          },
+          "first_body_byte_ms": {
+            "p50": 264.268,
+            "p95": 335.095
+          }
+        }
+      ],
+      "memory": {
+        "startup": {
+          "samples": 222,
+          "peak_mib": 1130.46,
+          "min_mib": 54.71,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 346.25,
+            "google": 348.61,
+            "mitmdump": 86.56
+          }
+        },
+        "idle": {
+          "samples": 7,
+          "peak_mib": 1132.45,
+          "min_mib": 1132.45,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 348.24,
+            "google": 348.61,
+            "mitmdump": 86.5
+          }
+        },
+        "warmup": {
+          "samples": 6,
+          "peak_mib": 1202.79,
+          "min_mib": 1132.45,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 416.73,
+            "google": 348.61,
+            "mitmdump": 88.36
+          }
+        },
+        "sse-serial": {
+          "samples": 11,
+          "peak_mib": 1237.34,
+          "min_mib": 1203.61,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 449.4,
+            "google": 348.61,
+            "mitmdump": 90.23
+          }
+        },
+        "sse-concurrent": {
+          "samples": 7,
+          "peak_mib": 1242.19,
+          "min_mib": 1237.43,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 451.29,
+            "google": 348.61,
+            "mitmdump": 93.2
+          }
+        },
+        "recovery": {
+          "samples": 29,
+          "peak_mib": 1241.55,
+          "min_mib": 1241.55,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 451.92,
+            "google": 348.61,
+            "mitmdump": 91.93
+          }
+        },
+        "session-close": {
+          "samples": 28,
+          "peak_mib": 1242.01,
+          "min_mib": 1241.82,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 451.96,
+            "google": 348.61,
+            "mitmdump": 92.35
+          }
+        },
+        "shutdown": {
+          "samples": 1,
+          "peak_mib": 349.09,
+          "min_mib": 349.09,
+          "services_peak_mib": {
+            "anthropic": 349.09,
+            "openai": 0
+          }
+        }
+      },
+      "before_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 80,
+          "capacity": 16384,
+          "entries": 1,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 1,
+          "occupancy_pct": 0.006103515625,
+          "peak_bytes": 80,
+          "reused_total": 51
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 68020,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 370,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 4,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "after_session_close": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 0,
+          "capacity": 16384,
+          "entries": 0,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 2,
+          "occupancy_pct": 0.0,
+          "peak_bytes": 80,
+          "reused_total": 51
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 592,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 68020,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 370,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 4,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "follow_up": {
+        "phase": "follow-up",
+        "target_kib": 16,
+        "workers": 1,
+        "transfer": "declared",
+        "stream": false,
+        "planned": 1,
+        "samples": 1,
+        "status": {
+          "200": 1
+        },
+        "restored": 1,
+        "upstream_requests": 1,
+        "upstream_original_count": 0,
+        "seconds": 0.109,
+        "successful_requests_per_second": 9.174,
+        "wire_request_bytes_min": 17006,
+        "latency_ms": {
+          "p50": 105.367,
+          "p95": 105.367
+        },
+        "first_body_byte_ms": {
+          "p50": 105.341,
+          "p95": 105.341
+        }
+      },
+      "clean_follow_up_status": 200
+    }
+  ]
+}

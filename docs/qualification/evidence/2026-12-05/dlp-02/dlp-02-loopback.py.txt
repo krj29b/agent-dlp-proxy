@@ -1,0 +1,255 @@
+"""Local loopback timing and working-set pilot with synthetic inputs."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from functools import partial
+import http.client
+from io import BytesIO
+import json
+import math
+from pathlib import Path
+import platform
+import ssl
+from threading import Event, Thread
+import time
+from unittest.mock import patch
+
+import psutil
+from tests.test_integration import CANARY, Mode, ProviderHandler, provider_cases, running_stack, stack
+
+MIB = 1024 * 1024
+RSS_CEILING = 1536 * MIB
+STEADY_TOLERANCE = 128 * MIB
+SAMPLE_SECONDS = 0.1
+REQUEST_TIMEOUT = 15
+RUN_SECONDS = 150
+
+
+def request(services, size_kib, transfer, stream, index):
+    canary = CANARY if index != 99999 else "No sensitive fixture"
+    case = provider_cases(f"{canary}\nTrial {index:08d}\n" + "ordinary fixture lines.\n" * 11500)[0]
+    case.body["input"] = case.body["input"][:size_kib * 1024 - 100]
+    case.body["stream"] = stream
+    content = json.dumps(case.body, separators=(",", ":")).encode()
+    context = ssl.create_default_context(cafile=str(services.folder / "ca" / "mitmproxy-ca-cert.pem"))
+    conn = http.client.HTTPSConnection("127.0.0.1", services.port, timeout=REQUEST_TIMEOUT, context=context)
+    conn.set_tunnel(case.host, 443, headers={"Proxy-Authorization": services.session.proxy_auth_header()})
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer integration-fixture"}
+    body = (content[i:i + 8192] for i in range(0, len(content), 8192)) if transfer == "chunked" else content
+    started = time.perf_counter()
+    try:
+        conn.request("POST", case.path, body, headers, encode_chunked=transfer == "chunked")
+        with conn.getresponse() as response:
+            first = response.read(1)
+            ttfb = time.perf_counter() - started
+            data = first + response.read()
+            return (response.status, (CANARY.encode() in data) == (index != 99999), time.perf_counter() - started, ttfb, len(content))
+    except (OSError, http.client.HTTPException) as exc:
+        return (type(exc).__name__, False, time.perf_counter() - started, 0, len(content))
+    finally:
+        conn.close()
+
+
+def rss(processes):
+    totals = {}
+    seen = set()
+    for name, process in processes.items():
+        try:
+            root = psutil.Process(process.pid)
+            totals[name] = 0
+            for child in (root, *root.children(recursive=True)):
+                if child.pid not in seen:
+                    totals[name] += child.memory_info().rss
+                    seen.add(child.pid)
+        except psutil.NoSuchProcess:
+            continue
+    return totals
+
+
+def summarize(values):
+    ordered = sorted(values)
+    return {f"p{p}": round(ordered[math.ceil(p * len(ordered) / 100) - 1] * 1000, 3) for p in (50, 95)}
+
+
+def read_stats(services):
+    try:
+        report = json.loads((services.folder / "logs" / "dlp-stats.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {key: report.get(key) for key in ("in_flight", "vault", "resources")}
+
+
+ORIGINAL_POST = ProviderHandler.do_POST
+
+
+def receive_post(handler):
+    # The repository's fixture normally accepts only Content-Length.
+    if handler.headers.get("Transfer-Encoding", "").lower() != "chunked":
+        ORIGINAL_POST(handler)
+        return
+    data = bytearray()
+    while True:
+        line = handler.rfile.readline(64)
+        size = int(line.partition(b";")[0], 16)
+        if size == 0:
+            break
+        if len(data) + size > 1024 * 1024:
+            handler.send_error(413)
+            return
+        data.extend(handler.rfile.read(size))
+        if handler.rfile.read(2) != b"\r\n":
+            handler.send_error(400)
+            return
+    original = handler.rfile
+    try:
+        handler.rfile = BytesIO(data)
+        if "Content-Length" in handler.headers:
+            handler.headers.replace_header("Content-Length", str(len(data)))
+        else:
+            handler.headers["Content-Length"] = str(len(data))
+        ORIGINAL_POST(handler)
+    finally:
+        handler.rfile = original
+
+
+def phase_run(services, spec, offset, stop):
+    label, size, transfer, streams, workers, count = spec
+    started = time.monotonic()
+    task = partial(request, services, size, transfer, streams)
+    results = []
+    with ThreadPoolExecutor(workers) as pool:
+        for start in range(offset, offset + count, workers):
+            if stop.is_set():
+                break
+            results.extend(pool.map(task, range(start, min(start + workers, offset + count))))
+    elapsed = time.monotonic() - started
+    with services.provider.lock:
+        observed = services.provider.observed.copy()
+        services.provider.observed.clear()
+        services.provider.auth_at_origin.clear()
+    status = {}
+    for code, *_ in results:
+        status[str(code)] = status.get(str(code), 0) + 1
+    ok = [result for result in results if result[0] == 200 and result[1]]
+    return {
+        "phase": label, "target_kib": size, "workers": workers, "transfer": transfer,
+        "stream": streams, "planned": count, "samples": len(results), "status": status, "restored": len(ok),
+        "upstream_requests": len(observed), "upstream_original_count": sum(CANARY in json.dumps(b) for _, b in observed),
+        "seconds": round(elapsed, 3), "successful_requests_per_second": round(len(ok) / elapsed, 3),
+        "wire_request_bytes_min": min((item[4] for item in results), default=0),
+        "latency_ms": summarize([item[2] for item in ok]) if ok else {},
+        "first_body_byte_ms": summarize([item[3] for item in ok]) if ok else {},
+    }
+
+
+def trial(mode, pilot, sse_only):
+    phase = "startup"
+    started = time.monotonic()
+    shutdown = Event()
+    stop = Event()
+    samples = []
+    processes = {}
+    launch = stack.launch_services
+
+    def capture_launch(*args, **kwargs):
+        records = launch(*args, **kwargs)
+        processes.update({name: process for name, _, process in records})
+        return records
+
+    def sample():
+        while not shutdown.is_set():
+            usage = rss(processes.copy())
+            total = sum(usage.values())
+            if usage:
+                samples.append((phase, time.monotonic() - started, total, usage))
+            if total > RSS_CEILING or time.monotonic() - started > RUN_SECONDS:
+                stop.set()
+            shutdown.wait(SAMPLE_SECONDS)
+
+    monitor = Thread(target=sample, daemon=True)
+    monitor.start()
+    phases = [
+        ("warmup", 16, "declared", False, 2, 4),
+        ("json-serial", 16, "declared", False, 1, 24),
+        ("json-declared-1", 256, "declared", False, 8, 24),
+        ("json-chunked-1", 256, "chunked", False, 8, 24),
+        ("sse-serial", 16, "declared", True, 1, 24),
+        ("json-declared-2", 256, "declared", False, 8, 24),
+        ("json-chunked-2", 256, "chunked", False, 8, 24),
+        ("sse-concurrent", 16, "declared", True, 8, 24),
+    ]
+    if sse_only:
+        phases = [spec for spec in phases if spec[0] == "warmup" or spec[3]]
+    results = []
+    try:
+        with (
+            patch.object(stack, "launch_services", side_effect=capture_launch),
+            patch.object(ProviderHandler, "do_POST", receive_post),
+            running_stack(mode=mode) as services,
+        ):
+            phase = "idle"
+            time.sleep(1)
+            for offset, spec in enumerate(phases):
+                phase = spec[0]
+                if stop.is_set():
+                    break
+                if pilot:
+                    spec = (*spec[:-1], 2)
+                results.append(phase_run(services, spec, offset * 1000, stop))
+            phase = "recovery"
+            time.sleep(4 if not pilot else 1)
+            before_close = read_stats(services)
+            phase = "session-close"
+            services.close_session(services.session)
+            with_session = services.open_session()
+            check = phase_run(replace(services, session=with_session), ("follow-up", 16, "declared", False, 1, 1), 99000, stop)
+            services.close_session(with_session)
+            final_session = services.open_session()
+            clean_status = request(replace(services, session=final_session), 16, "declared", False, 99999)[0]
+            services.close_session(final_session)
+            time.sleep(4 if not pilot else 1)
+            after_close = read_stats(services)
+            phase = "shutdown"
+    finally:
+        shutdown.set()
+        monitor.join()
+    by_phase = {}
+    for label, _, total, usage in samples:
+        row = by_phase.setdefault(label, {"samples": 0, "peak_mib": 0, "min_mib": math.inf, "services_peak_mib": {}})
+        row["samples"] += 1
+        row["peak_mib"] = max(row["peak_mib"], round(total / MIB, 2))
+        row["min_mib"] = min(row["min_mib"], round(total / MIB, 2))
+        for name, count in usage.items():
+            row["services_peak_mib"][name] = max(row["services_peak_mib"].get(name, 0), round(count / MIB, 2))
+
+    return {
+        "mode": mode.value, "sample_interval_seconds": SAMPLE_SECONDS, "working_set_ceiling_mib": RSS_CEILING / MIB,
+        "steady_tolerance_mib": STEADY_TOLERANCE / MIB, "run_stop_seconds": RUN_SECONDS,
+        "stop_triggered": stop.is_set(), "seconds": round(time.monotonic() - started, 3),
+        "phases": results, "memory": by_phase, "before_session_close": before_close,
+        "after_session_close": after_close, "follow_up": check, "clean_follow_up_status": clean_status,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=("dlp-only", "combined"), required=True)
+    parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--sse-only", action="store_true")
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    runs = []
+    for index in range(args.runs):
+        result = trial(Mode(args.mode), args.pilot, args.sse_only)
+        runs.append(result)
+        args.output.write_text(json.dumps({
+            "platform": platform.platform(), "python": platform.python_version(),
+            "logical_cpus": psutil.cpu_count(), "host_ram_mib": round(psutil.virtual_memory().total / MIB),
+            "pilot": args.pilot, "sse_only": args.sse_only, "runs": runs,
+        }, indent=2) + "\n", encoding="utf-8")
+        print(args.mode, index + 1, [(row["phase"], row["status"], row["restored"]) for row in result["phases"]], flush=True)
+
+
+if __name__ == "__main__":
+    main()

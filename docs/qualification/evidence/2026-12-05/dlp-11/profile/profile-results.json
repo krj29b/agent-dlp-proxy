@@ -1,0 +1,305 @@
+{
+  "concurrency_sweep": [
+    {
+      "batch_bytes": 16736,
+      "concurrency": 1,
+      "stats": {
+        "cpu_p50_ms": 15.625,
+        "errors": 0,
+        "max_ms": 21.9622,
+        "min_ms": 9.8858,
+        "ok": 40,
+        "p50_ms": 10.4979,
+        "p95_ms": 17.4262,
+        "p99_ms": 21.9622,
+        "peak_alloc_kib": 0.0,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 1448994.29,
+        "timeouts": 0
+      }
+    },
+    {
+      "batch_bytes": 33472,
+      "concurrency": 2,
+      "stats": {
+        "cpu_p50_ms": 15.625,
+        "errors": 0,
+        "max_ms": 17.4411,
+        "min_ms": 10.1064,
+        "ok": 40,
+        "p50_ms": 10.677,
+        "p95_ms": 13.7553,
+        "p99_ms": 17.4411,
+        "peak_alloc_kib": 0.0,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 2976248.56,
+        "timeouts": 0
+      }
+    },
+    {
+      "batch_bytes": 66944,
+      "concurrency": 4,
+      "stats": {
+        "cpu_p50_ms": 15.625,
+        "errors": 0,
+        "max_ms": 28.5655,
+        "min_ms": 10.3226,
+        "ok": 40,
+        "p50_ms": 11.3521,
+        "p95_ms": 22.7304,
+        "p99_ms": 28.5655,
+        "peak_alloc_kib": 0.0,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 5140510.93,
+        "timeouts": 0
+      }
+    },
+    {
+      "batch_bytes": 133888,
+      "concurrency": 8,
+      "stats": {
+        "cpu_p50_ms": 15.625,
+        "errors": 0,
+        "max_ms": 23.9367,
+        "min_ms": 11.162,
+        "ok": 40,
+        "p50_ms": 11.9023,
+        "p95_ms": 20.5303,
+        "p99_ms": 23.9367,
+        "peak_alloc_kib": 0.0,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 10188841.5,
+        "timeouts": 0
+      }
+    }
+  ],
+  "config": {
+    "concurrency_levels": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "enable_cprofile": false,
+    "samples": 40,
+    "seed": 20261129,
+    "sizes_kib": [
+      1,
+      16,
+      64,
+      256
+    ],
+    "timeout_seconds": 5.0,
+    "warmup": 4
+  },
+  "cprofile_hotspots": [],
+  "environment": {
+    "machine": "AMD64",
+    "memory_metric": "psutil.Process.memory_info().rss (includes shared pages)",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "python": "3.12.15",
+    "rss_after_kib": 24460.0,
+    "rss_before_kib": 23768.0
+  },
+  "git_sha": "d5504871e64042ddd13b7e44a73a9789e9ef733f",
+  "readiness": {
+    "cold_cpu_ms": 0.0,
+    "cold_init_ms": 0.3546,
+    "cold_outcome": "ok",
+    "cold_peak_alloc_kib": 4.79,
+    "warm_outcome": "ok",
+    "warm_ready_ms": 0.0302
+  },
+  "schema_version": 1,
+  "size_sweep": [
+    {
+      "request_sanitize": {
+        "cpu_p50_ms": 0.0,
+        "errors": 0,
+        "max_ms": 1.595,
+        "min_ms": 0.5873,
+        "ok": 40,
+        "p50_ms": 0.7313,
+        "p95_ms": 1.3022,
+        "p99_ms": 1.595,
+        "peak_alloc_kib": 5.88,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 1093246.19,
+        "timeouts": 0
+      },
+      "response_restore": {
+        "cpu_p50_ms": 0.0,
+        "errors": 0,
+        "max_ms": 0.1166,
+        "min_ms": 0.0195,
+        "ok": 40,
+        "p50_ms": 0.0201,
+        "p95_ms": 0.0281,
+        "p99_ms": 0.1166,
+        "peak_alloc_kib": 3.77,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 37206349.21,
+        "timeouts": 0
+      },
+      "size_bytes": 879,
+      "size_kib": 1
+    },
+    {
+      "request_sanitize": {
+        "cpu_p50_ms": 15.625,
+        "errors": 0,
+        "max_ms": 13.5424,
+        "min_ms": 9.559,
+        "ok": 40,
+        "p50_ms": 10.4211,
+        "p95_ms": 12.2184,
+        "p99_ms": 13.5424,
+        "peak_alloc_kib": 59.12,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 1572938.24,
+        "timeouts": 0
+      },
+      "response_restore": {
+        "cpu_p50_ms": 0.0,
+        "errors": 0,
+        "max_ms": 0.2728,
+        "min_ms": 0.1119,
+        "ok": 40,
+        "p50_ms": 0.1141,
+        "p95_ms": 0.2136,
+        "p99_ms": 0.2728,
+        "peak_alloc_kib": 57.49,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 130553659.54,
+        "timeouts": 0
+      },
+      "size_bytes": 16736,
+      "size_kib": 16
+    },
+    {
+      "request_sanitize": {
+        "cpu_p50_ms": 46.875,
+        "errors": 0,
+        "max_ms": 70.7212,
+        "min_ms": 39.8582,
+        "ok": 40,
+        "p50_ms": 42.6854,
+        "p95_ms": 53.317,
+        "p99_ms": 70.7212,
+        "peak_alloc_kib": 230.54,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 1510539.87,
+        "timeouts": 0
+      },
+      "response_restore": {
+        "cpu_p50_ms": 0.0,
+        "errors": 0,
+        "max_ms": 0.983,
+        "min_ms": 0.4036,
+        "ok": 40,
+        "p50_ms": 0.4105,
+        "p95_ms": 0.5135,
+        "p99_ms": 0.983,
+        "peak_alloc_kib": 229.32,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 153285426.19,
+        "timeouts": 0
+      },
+      "size_bytes": 67459,
+      "size_kib": 64
+    },
+    {
+      "request_sanitize": {
+        "cpu_p50_ms": 156.25,
+        "errors": 0,
+        "max_ms": 282.1595,
+        "min_ms": 159.467,
+        "ok": 40,
+        "p50_ms": 165.5617,
+        "p95_ms": 240.4702,
+        "p99_ms": 282.1595,
+        "peak_alloc_kib": 917.92,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 1553552.55,
+        "timeouts": 0
+      },
+      "response_restore": {
+        "cpu_p50_ms": 0.0,
+        "errors": 0,
+        "max_ms": 8.4193,
+        "min_ms": 2.1118,
+        "ok": 40,
+        "p50_ms": 2.4232,
+        "p95_ms": 4.3696,
+        "p99_ms": 8.4193,
+        "peak_alloc_kib": 916.65,
+        "samples": 40,
+        "tail_note": "",
+        "tail_percentiles_reliable": true,
+        "throughput_bytes_per_sec": 96257863.06,
+        "timeouts": 0
+      },
+      "size_bytes": 270352,
+      "size_kib": 256
+    }
+  ],
+  "sse_stages": {
+    "chunks": 14,
+    "complete": {
+      "cpu_p50_ms": 0.0,
+      "errors": 0,
+      "max_ms": 0.4846,
+      "min_ms": 0.1691,
+      "ok": 40,
+      "p50_ms": 0.1736,
+      "p95_ms": 0.4262,
+      "p99_ms": 0.4846,
+      "peak_alloc_kib": 0.0,
+      "samples": 40,
+      "tail_note": "",
+      "tail_percentiles_reliable": true,
+      "throughput_bytes_per_sec": 2064456.93,
+      "timeouts": 0
+    },
+    "stream_bytes": 405,
+    "ttfb": {
+      "cpu_p50_ms": 0.0,
+      "errors": 0,
+      "max_ms": 0.1645,
+      "min_ms": 0.0364,
+      "ok": 40,
+      "p50_ms": 0.0377,
+      "p95_ms": 0.0664,
+      "p99_ms": 0.1645,
+      "peak_alloc_kib": 0.0,
+      "samples": 40,
+      "tail_note": "",
+      "tail_percentiles_reliable": true,
+      "throughput_bytes_per_sec": 9053313.96,
+      "timeouts": 0
+    }
+  },
+  "timestamp_utc": "2026-12-05T13:09:43.431700+00:00"
+}
