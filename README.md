@@ -22,6 +22,12 @@ Contact: [REDACTED:EMAIL_ADDRESS]
 
 The standalone sanitizer uses irreversible category markers. The proxy uses session-scoped, reversible placeholders instead. See the [CLI reference](docs/reference/cli.md#scanning-local-files-and-stdin).
 
+### Used in development
+
+We use Agent DLP Proxy to develop this project. In one 4-hour, 28-minute Codex session, Headroom processed **36.14 million cumulative input tokens** across 245 requests and saved **4.74 million tokens** through context compression (**13.12%**). The proxy recorded **7,863 redactions** and **zero streaming restoration fallbacks**.
+
+[Development session results](docs/qualification/development-session-results.md)
+
 ## Quick start
 
 Use Bash on Linux or macOS, or Git Bash on Windows. Install [uv](https://docs.astral.sh/uv/) first. For tagged releases, [verify the source archive](docs/reference/release-verification.md) before extracting it. Run the following in the checkout root:
