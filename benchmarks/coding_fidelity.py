@@ -13,7 +13,7 @@ from benchmarks.runner import git_head_sha
 from benchmarks.token_cache import Session, loopback_session
 from benchmarks.token_metrics import read_usage
 from agent_dlp.config import Mode
-from tests.test_integration import CANARY, ProviderCase
+from tests.test_integration import CANARY, OTHER_CANARY, ProviderCase
 
 
 def parse_tool(raw: bytes) -> dict[str, Any]:
@@ -52,7 +52,7 @@ def _grade_response(task: Task, raw: bytes, path: str) -> tuple[str, dict[str, A
 
 
 def run_task(session: Session, task: Task, mode: Mode | None) -> dict[str, Any]:
-    case = ProviderCase("api.openai.com", "/v1/responses", {"model": "gpt-4o", "input": task.prompt(), "stream": task.stream})
+    case = ProviderCase("api.openai.com", "/v1/responses", task.request_body())
     previous = len(session.provider.requests())
     started = time.perf_counter_ns()
     usage = None
@@ -77,8 +77,10 @@ def _check_exchange(
         return "http_error", None
     if len(observed) != 1 or observed[0][0] != case.path:
         return "upstream_count_mismatch", None
-    if mode is not None and mode.dlp_enabled and CANARY in json.dumps(observed[0][1]):
-        return "canary_exposed", None
+    if mode is not None and mode.dlp_enabled:
+        upstream = json.dumps(observed[0][1])
+        if CANARY in upstream or OTHER_CANARY in upstream:
+            return "canary_exposed", None
     return _grade_response(task, raw, case.path)
 
 

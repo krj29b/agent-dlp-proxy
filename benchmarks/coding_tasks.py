@@ -9,10 +9,26 @@ import runpy
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from tests.test_integration import CANARY, PLACEHOLDER
+from tests.test_integration import CANARY, OTHER_CANARY, PLACEHOLDER
 
 
-REVISION = 1
+REVISION = 2
+
+
+def _history_request() -> dict[str, Any]:
+    settings = {"primary": CANARY, "backup": OTHER_CANARY, "path": 'src/"fixture"\\config'}
+    messages = [{"role": "user", "content": "settings=" + json.dumps(settings)}]
+    for index in range(32):
+        messages.extend((
+            {"role": "assistant", "content": f"Checking module {index}."},
+            {"role": "user", "content": f"Module {index} build output:\n" + "compiled successfully\n" * 24},
+        ))
+    messages.append({"role": "user", "content": "Verify the original settings against the tool schema."})
+    schema = {"type": "object", "properties": {"credential": {"type": "string", "description": "Use " + OTHER_CANARY}},
+              "required": ["credential"]}
+    return {"model": "gpt-4o", "input": messages, "tools": [
+        {"type": "function", "name": "verify_settings", "parameters": schema},
+    ]}
 
 
 @dataclass(frozen=True)
@@ -30,6 +46,11 @@ class Task:
     edits: tuple[Edit, ...] = ()
     facts: tuple[tuple[str, str], ...] = ()
     stream: bool = False
+
+    def request_body(self) -> dict[str, Any]:
+        if self.name == "history_schema":
+            return _history_request()
+        return {"model": "gpt-4o", "input": self.prompt(), "stream": self.stream}
 
     def prompt(self) -> str:
         return json.dumps({"task": self.name, "instruction": self.instruction, "files": dict(self.files)}, ensure_ascii=False)
@@ -54,6 +75,10 @@ TASKS = (
     Task("log_diagnosis", "Identify the failing component and error code.",
          (("build.log", f"worker=build status=ok\ncredential={CANARY}\nworker=package error=E42\n"),),
          facts=(("worker", "package"), ("error", "E42"))),
+    Task("history_schema", "Verify retained settings and tool semantics.", facts=(
+        ("primary", CANARY), ("backup", OTHER_CANARY), ("path", 'src/"fixture"\\config'),
+        ("schema_credential", OTHER_CANARY),
+    )),
     Task("tool_call", "Pass the fixture value to the local verify_fixture tool.",
          (("fixture.txt", f"fixture={CANARY}\n"),), stream=True),
 )
@@ -130,16 +155,40 @@ def _tool_stream(files: Mapping[str, str]) -> bytes:
     return b"".join(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n".encode() for frame in frames) + b"data: [DONE]\n\n"
 
 
-def respond(_path: str, body: dict[str, Any]) -> tuple[str, bytes]:
-    try:
-        prompt = json.loads(body["input"])
-        task = next(item for item in TASKS if item.name == prompt["task"])
-        files = prompt["files"]
-    except (KeyError, ValueError, TypeError, StopIteration):
-        return "application/json", b"{}"
+def _history_facts(body: dict[str, Any]) -> dict[str, Any]:
+    # Read the provider-visible content. Intermediate build logs may be shortened.
+    message = next(msg["content"] for msg in body["input"]
+                   if msg["role"] == "user" and msg["content"].startswith("settings="))
+    facts = json.loads(message.removeprefix("settings="))
+    tool, = body["tools"]
+    schema = tool["parameters"]
+    field = schema["properties"]["credential"]
+    if (tool["type"], tool["name"], schema["type"], schema["required"], field["type"]) != (
+        "function", "verify_settings", "object", ["credential"], "string",
+    ):
+        return {}
+    return {**facts, "schema_credential": field["description"].removeprefix("Use ")}
+
+
+def _coding_reply(body: dict[str, Any]) -> tuple[str, bytes]:
+    prompt = json.loads(body["input"])
+    task = next(item for item in TASKS if item.name == prompt["task"])
+    files = prompt["files"]
     if task.stream:
         return "text/event-stream", _tool_stream(files)
-    payload = _fixture_payload(task, files)
+    return _json_reply(_fixture_payload(task, files))
+
+
+def respond(_path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+    try:
+        if isinstance(body["input"], list):
+            return _json_reply(_history_facts(body))
+        return _coding_reply(body)
+    except (KeyError, ValueError, TypeError, StopIteration, AttributeError):
+        return "application/json", b"{}"
+
+
+def _json_reply(payload: dict[str, Any]) -> tuple[str, bytes]:
     response = {"id": "resp_fixture", "object": "response", "status": "completed", "output": [
         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": json.dumps(payload)}]},
     ], "usage": {"input_tokens": 16, "output_tokens": 8}}
