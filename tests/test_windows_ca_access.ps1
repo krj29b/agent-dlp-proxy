@@ -2,7 +2,6 @@
 $ErrorActionPreference = 'Stop'
 $outcome = 'unverified'
 $account = $null
-$task = $null
 try {
     $key = (Resolve-Path '.build/p1-install/ca/mitmproxy-ca.pem').Path
     $ownerHandle = [IO.File]::OpenRead($key)
@@ -16,43 +15,49 @@ try {
         Add-LocalGroupMember -Group $users.Name -Member $account
     }
 
-    $probe = @'
-$ErrorActionPreference = 'Stop'
-try {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    if ($identity.User.Value -ne 'EXPECTED_SID' -or
-        $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 3 }
-    $control = [IO.File]::OpenRead("$env:SystemRoot\System32\cmd.exe")
-    $control.Dispose()
-    try {
-        $handle = [IO.File]::OpenRead('KEY_PATH')
-        $handle.Dispose()
-        exit 2
-    } catch [UnauthorizedAccessException] {
-        exit 41
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Security;
+using System.Security.Principal;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class CaAccessCheck {
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LogonUser(string user, string domain, IntPtr password,
+        int type, int provider, out SafeAccessTokenHandle token);
+
+    public static string Verify(string user, SecureString password, string expectedSid, string key) {
+        IntPtr secret = Marshal.SecureStringToGlobalAllocUnicode(password);
+        try {
+            SafeAccessTokenHandle token;
+            if (!LogonUser(user, ".", secret, 2, 0, out token))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            using (token) {
+                return WindowsIdentity.RunImpersonated(token, () => {
+                    using (var identity = WindowsIdentity.GetCurrent()) {
+                        if (identity.User.Value != expectedSid ||
+                            new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                            return "unverified";
+                    }
+                    using (File.OpenRead(Path.Combine(Environment.SystemDirectory, "cmd.exe"))) {}
+                    try {
+                        using (File.OpenRead(key)) {}
+                        return "fail";
+                    } catch (UnauthorizedAccessException) {
+                        return "pass";
+                    }
+                });
+            }
+        } finally {
+            Marshal.ZeroFreeGlobalAllocUnicode(secret);
+        }
     }
-} catch { exit 3 }
+}
 '@
-    $probe = $probe.Replace('EXPECTED_SID', $account.SID.Value).Replace('KEY_PATH', $key.Replace("'", "''"))
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
-    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded" -WorkingDirectory $env:SystemRoot
-    $principal = New-ScheduledTaskPrincipal -UserId $account.SID.Value -LogonType S4U -RunLevel Limited
-    $task = Register-ScheduledTask -TaskName $name -Action $action -Principal $principal
-    # A distinct success code also distinguishes completion from an unstarted task.
-    Start-ScheduledTask -InputObject $task
-    $deadline = [DateTime]::UtcNow.AddSeconds(45)
-    do {
-        Start-Sleep -Milliseconds 250
-        $result = Get-ScheduledTaskInfo -TaskName $name
-        $state = (Get-ScheduledTask -TaskName $name).State
-    } while (($state -ne 'Ready' -or $result.LastRunTime.Year -lt 2000) -and [DateTime]::UtcNow -lt $deadline)
-    if ($state -ne 'Ready') { throw 'Windows access probe timed out' }
-    switch ($result.LastTaskResult) {
-        41 { $outcome = 'pass' }
-        2 { $outcome = 'fail' }
-    }
+    $outcome = [CaAccessCheck]::Verify($name, $password, $account.SID.Value, $key)
 } finally {
     $report = [ordered]@{
         finding = 'DLP-15'
@@ -64,7 +69,6 @@ try {
     }
     $report | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP/dlp15-windows.json" -Encoding utf8
     "DLP-15 Windows second-user CA key access check - **$outcome**" >> $env:GITHUB_STEP_SUMMARY
-    if ($task) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
     if ($account) { Remove-LocalUser -SID $account.SID }
 }
 if ($outcome -ne 'pass') { throw "Windows second-user CA key access check: $outcome" }
