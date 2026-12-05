@@ -9,7 +9,7 @@ CI installs and audits the supported runtime profiles from PyPI on Linux. Each a
 | Quality and audit tools | `.venvs/quality`, Python 3.12 | `constraints/quality.txt` | Development and CI |
 | DLP with prose NER (`prose` extra) | — | — | **Excluded** from the first qualified release |
 
-Run `quality_gate.py --audit` with the quality environment's Python to audit the two installed runtime environments on the current machine. Windows and macOS can resolve platform-specific packages that the Linux jobs do not install. OS packages, model weights, code vendored into wheels, and vulnerabilities absent from the PyPI advisory service are outside this check.
+Run `scripts/quality_gate.py --audit` with the quality environment's Python to audit the two installed runtime environments on the current machine. Windows and macOS can resolve platform-specific packages that the Linux jobs do not install. OS packages, model weights, code vendored into wheels, and vulnerabilities absent from the PyPI advisory service are outside this check.
 
 ## Lock files and inventory
 
@@ -28,7 +28,7 @@ The license check reviews declared metadata against the supported license labels
 
 ## Third-party licenses and attribution
 
-The release assets contain only this project's source archive and its `agent_dlp_proxy` wheel, both under the [MIT License](../LICENSE). They vendor no third-party code. The installer downloads every dependency from PyPI into the local `.venvs/runtime` and `.venvs/headroom`, and each installed wheel carries its own license files. The project therefore does not need a `NOTICE` file for its current distribution model.
+The release assets contain only this project's source archive and its `agent_dlp_proxy` wheel, both under the [MIT License](../../LICENSE). They vendor no third-party code. The installer downloads every dependency from PyPI into the local `.venvs/runtime` and `.venvs/headroom`, and each installed wheel carries its own license files. The project therefore does not need a `NOTICE` file for its current distribution model.
 
 | Direct dependency | Profile | License |
 | --- | --- | --- |

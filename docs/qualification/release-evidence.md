@@ -21,7 +21,7 @@
 
 | Profile | Runtime | CI Artifact | Artifact ID | Audit Findings |
 | --- | --- | --- | --- | --- |
-| Default DLP + `mitmdump` | `.venv` (Python 3.12) | `runtime-packages-dlp` | `15411711210` | `0` unapproved findings (time-bounded `LEDGER-03` exception for unreachable Tornado `6.5.10` CVEs, expires `2026-12-31`; see [dependency-audit.md](../dependency-audit.md)) |
+| Default DLP + `mitmdump` | `.venv` (Python 3.12) | `runtime-packages-dlp` | `15411711210` | `0` unapproved findings (time-bounded `LEDGER-03` exception for unreachable Tornado `6.5.10` CVEs, expires `2026-12-31`; see [dependency-audit.md](../security/dependency-audit.md)) |
 | Headroom proxy | `.headroom-venv` (Python 3.11) | `runtime-packages-headroom` | `15410023976` | `0` findings |
 | Prose NER (`prose` extra) | — | — | — | **Excluded** from release |
 
@@ -33,8 +33,8 @@
 - **P1 Installation & Lifecycle (`STAB-07`, 12 clean-install CI jobs):** [p1-qualification.md](p1-qualification.md)
 - **P2 Protocol Compatibility & Streaming (`P2-06`):** [protocol-compatibility.md](protocol-compatibility.md)
 - **P2 Performance & Regression Gates (`P2-08`):** [performance-regressions.md](performance-regressions.md)
-- **Threat Model & Protection Boundary:** [threat-model.md](../threat-model.md)
-- **System Architecture & ADRs:** [architecture.md](../architecture.md) · [ADR-001](../adr/ADR-001-independent-operating-modes.md) · [ADR-002](../adr/ADR-002-isolated-synthetic-diagnostics.md) · [ADR-003](../adr/ADR-003-route-registry-di.md) · [ADR-004](../adr/ADR-004-quality-gate-tier1.md)
+- **Threat Model & Protection Boundary:** [threat-model.md](../security/threat-model.md)
+- **System Architecture & ADRs:** [architecture.md](../development/architecture.md) · [ADR-001](../development/adr/ADR-001-independent-operating-modes.md) · [ADR-002](../development/adr/ADR-002-isolated-synthetic-diagnostics.md) · [ADR-003](../development/adr/ADR-003-route-registry-di.md) · [ADR-004](../development/adr/ADR-004-quality-gate-tier1.md)
 
 ---
 
@@ -48,18 +48,18 @@
 - **CLI cleanup:** Retired redundant legacy shell entry points in favor of `agent-dlp` (PR #16).
 
 ### Explicitly excluded / limitations
-- **Prose NER (`prose` extra):** Excluded due to upstream Transformers/Optimum ONNX advisories ([dependency-audit.md](../dependency-audit.md)).
+- **Prose NER (`prose` extra):** Excluded due to upstream Transformers/Optimum ONNX advisories ([dependency-audit.md](../security/dependency-audit.md)).
 - **Consumer OAuth / Antigravity routes:** Excluded from built-in core (`ADR-003`; operator-owned external TOML route packs supported).
-- **Baseline exception (`LEDGER-03`, recorded expiry `2026-12-31`):** Time-bounded exception for unreachable `tornado==6.5.10` CVEs in the v0.2.0 `.venv` (`mitmdump` only). See the [dependency audit](../dependency-audit.md) for the current exception and expiry.
+- **Baseline exception (`LEDGER-03`, recorded expiry `2026-12-31`):** Time-bounded exception for unreachable `tornado==6.5.10` CVEs in the v0.2.0 `.venv` (`mitmdump` only). See the [dependency audit](../security/dependency-audit.md) for the current exception and expiry.
 - **Test scope:** Automated qualification uses synthetic offline fixtures; live provider APIs, real commercial agent binaries, signed provenance/SBOM (P3), and cross-version upgrade/rollback automation remain deferred to P3.
 
 ---
 
 ## 4. Reconstructing and Verifying `v0.2.0`
 
-For new releases, use the [release checklist](../release-checklist.md) and [upgrade and rollback qualification](upgrade-rollback.md).
+For new releases, use the [release checklist](../development/release-checklist.md) and [upgrade and rollback qualification](upgrade-rollback.md).
 
-This historical baseline predates signed build provenance. Subsequent tags built by the P3-02 workflow carry a checksum manifest and Sigstore bundle. Verification commands and the archive installation procedure are in the [release verification guide](../release-verification.md).
+This historical baseline predates signed build provenance. Subsequent tags built by the P3-02 workflow carry a checksum manifest and Sigstore bundle. Verification commands and the archive installation procedure are in the [release verification guide](../reference/release-verification.md).
 
 ```bash
 git clone https://github.com/krj29b/agent-dlp-proxy.git

@@ -66,7 +66,7 @@ def main() -> None:
     print_exceptions()
     docs = f"{root}/blob/{commit}/docs"
     print("\n## Install and verify\n")
-    print(f"- [Verify the checksums and signed provenance]({docs}/release-verification.md)")
+    print(f"- [Verify the checksums and signed provenance]({docs}/reference/release-verification.md)")
     print(f"- [Release qualification evidence]({docs}/qualification/release-evidence.md)")
     print(f"- [Upgrade and rollback]({docs}/qualification/upgrade-rollback.md)")
     print(f"- [Candidate CI results]({run_url})")
