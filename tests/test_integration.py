@@ -891,6 +891,7 @@ class FullStackTests(unittest.TestCase):
                 self.assertEqual(report["restoration"], saved["restoration"])
                 self.assertEqual(report["restoration"], {
                     "responses_json": 1, "responses_sse": 1, "placeholders_restored_total": 3,
+                    "expected_mapping_misses_total": 0,
                     "fallbacks": {"decode_error": 0, "sse_abort": 0, "output_limit": 0},
                 })
                 self.assertIn("generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", report["by_endpoint"])
