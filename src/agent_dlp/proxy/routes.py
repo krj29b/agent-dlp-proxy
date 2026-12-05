@@ -25,6 +25,8 @@ MAX_ROUTE_FILE_BYTES = 256 * 1024
 MAX_ROUTES = 64
 MAX_AGENTS = 32
 MAX_PATH_PATTERN_LEN = 256
+MAX_SKILL_ARGS = 16
+MAX_SKILL_ARG_LEN = 256
 
 HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
@@ -95,6 +97,10 @@ ROUTE_KEYS = frozenset({
     "priority",
 })
 PACK_KEYS = frozenset({"schema_version", "routes", "agents"})
+AGENT_KEYS = frozenset({"name", "skill_args"})
+SKILL_PLACEHOLDERS = frozenset({"{skill_dir}", "{skill_file}", "{skill_root}"})
+_SKILL_PLACEHOLDER_RE = re.compile("|".join(map(re.escape, sorted(SKILL_PLACEHOLDERS))))
+_UNSAFE_SKILL_ARG_RE = re.compile(r"""[\x00-\x1f\x7f{};&|<>`$%!*?~^()"'\\#\[\]]""")
 
 
 class RouteError(ValueError):
@@ -238,9 +244,10 @@ class RouteSpec:
 @dataclass(frozen=True)
 class AgentSpec:
     name: str
+    skill_args: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, str]:
-        return {"name": self.name}
+    def to_dict(self) -> dict[str, str | list[str]]:
+        return {"name": self.name, "skill_args": list(self.skill_args)} if self.skill_args else {"name": self.name}
 
 
 @dataclass(frozen=True)
@@ -315,15 +322,13 @@ class RouteRegistry:
             merged_routes.append(spec)
         if len(merged_routes) > MAX_ROUTES:
             raise RouteError(f"Configured routes exceed limit of {MAX_ROUTES}.")
-        merged_agents = list(self.agents)
-        seen_agents = {agent.name for agent in merged_agents}
+        merged_agents = {agent.name: agent for agent in self.agents}
         for agent in extra_agents:
-            if agent.name not in seen_agents:
-                seen_agents.add(agent.name)
-                merged_agents.append(agent)
+            if agent.skill_args or agent.name not in merged_agents:
+                merged_agents[agent.name] = agent
         if len(merged_agents) > MAX_AGENTS:
             raise RouteError(f"Configured agents exceed limit of {MAX_AGENTS}.")
-        return RouteRegistry(tuple(merged_routes), tuple(merged_agents))
+        return RouteRegistry(tuple(merged_routes), tuple(merged_agents.values()))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -436,11 +441,24 @@ def _parse_route_entry(entry: object, index: int) -> RouteSpec:
     )
 
 
+def _validate_skill_args(value: object, field: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_SKILL_ARGS:
+        raise RouteError(f"{field} must be a nonempty array of at most {MAX_SKILL_ARGS} arguments.")
+    for argument in value:
+        if not isinstance(argument, str) or not argument.strip() or len(argument) > MAX_SKILL_ARG_LEN:
+            raise RouteError(f"{field} arguments must be nonempty strings of at most {MAX_SKILL_ARG_LEN} characters.")
+        if _UNSAFE_SKILL_ARG_RE.search(_SKILL_PLACEHOLDER_RE.sub("", argument)):
+            raise RouteError(f"{field} arguments contain an unsafe character or an unknown placeholder.")
+    return tuple(value)
+
+
 def _parse_agent_entry(entry: object, index: int) -> AgentSpec:
     prefix = f"agents[{index}]"
-    if not isinstance(entry, Mapping) or entry.keys() != {"name"}:
-        raise RouteError(f"{prefix} must be a table with a single 'name' key.")
-    return AgentSpec(name=_validate_agent_name(entry["name"], f"{prefix}.name"))
+    if not isinstance(entry, Mapping) or "name" not in entry or entry.keys() - AGENT_KEYS:
+        raise RouteError(f"{prefix} must be a table with 'name' and optional 'skill_args' keys.")
+    name = _validate_agent_name(entry["name"], f"{prefix}.name")
+    skill_args = _validate_skill_args(entry["skill_args"], f"{prefix}.skill_args") if "skill_args" in entry else ()
+    return AgentSpec(name, skill_args)
 
 
 def _read_pack_toml(path: Path) -> dict[str, object]:

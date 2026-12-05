@@ -441,6 +441,7 @@ def check_doc_links() -> bool:
     doc_files = [
         *(ROOT / name for name in ("README.md", "SECURITY.md", "AGENTS.md", "CONTRIBUTING.md") if (ROOT / name).is_file()),
         *sorted((ROOT / "docs").rglob("*.md")),
+        *sorted((ROOT / "skills").rglob("*.md")),
     ]
     broken: list[str] = []
     for doc in doc_files:

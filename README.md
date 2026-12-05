@@ -148,6 +148,42 @@ DLP_PROSE_NER=1 bash ./agent-dlp.sh start
 
 You can override the default prose NER models with any HuggingFace token-classification model (including commercial-friendly Apache-2.0/MIT models) via `DLP_PROSE_EN_MODEL` / `DLP_PROSE_PL_MODEL` or `[prose_ner]` in `dlp-policy.toml`.
 
+### Using the agent-dlp skill
+
+The [agent-dlp skill](skills/agent-dlp/SKILL.md) helps coding agents minimize
+sensitive input and use the local scanner. To use it directly, ask the agent to
+follow the skill and provide the absolute path to its `SKILL.md`. The skill
+provides advisory guidance. The scanner, proxy, and any runtime hooks apply
+their own policies independently.
+
+To pass the skill to a single launched process, configure a route pack with
+arguments supported by your installed agent. For example, Claude Code can
+append the skill file to its system prompt. [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference#system-prompt-flags)
+
+```toml
+schema_version = 1
+
+[[agents]]
+name = "claude"
+skill_args = ["--append-system-prompt-file", "{skill_file}"]
+```
+
+```bash
+agent-dlp --routes-files ./agents.toml run --with-skill claude
+agent-dlp --routes-files ./agents.toml config show --json
+```
+
+Place launcher options before the agent name and agent arguments after it.
+The launcher passes the configured arguments only when you use `--with-skill`.
+It expands `{skill_file}` to the absolute path to `SKILL.md`, `{skill_dir}` to
+its directory, and `{skill_root}` to that directory’s parent. Use
+`run --with-skill --skill-dir PATH` to select another skill directory. The
+launcher passes the existing path directly and leaves the worktree untouched.
+
+The last declaration with `skill_args` wins for each agent. A name-only
+declaration preserves any earlier template. The `agents` array in
+`config show --json` lists the effective templates.
+
 ### Scanning local files and stdin
 
 `agent-dlp scan` reports detections in a single UTF-8 file or on stdin. `agent-dlp sanitize` writes UTF-8 text with detected spans replaced by markers such as `[REDACTED:EMAIL_ADDRESS]`. Both commands work with the stack stopped and use the local DLP policy without requiring a CA or proxy.

@@ -3,7 +3,7 @@ import asyncio
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import date, timedelta
 import errno
@@ -35,6 +35,7 @@ from mitmproxy.proxy.layers import http as proxy_http
 from mitmproxy.proxy.layers.http._events import RequestData, RequestEndOfMessage, RequestHeaders
 from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 import psutil
+from ruamel.yaml import YAML
 
 from agent_dlp import cli as agent_dlp
 from agent_dlp import config as runtime_config
@@ -106,6 +107,34 @@ from scripts import quality_gate, repo_map, select_tests
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class SkillPackageTests(unittest.TestCase):
+    def test_manifest_and_invocation_policy(self) -> None:
+        skill = ROOT / "skills" / "agent-dlp"
+        document = (skill / "SKILL.md").read_text(encoding="utf-8")
+        opening, frontmatter, body = document.split("---\n", 2)
+        self.assertEqual(opening, "")
+        self.assertLess(len(document.splitlines()), 150)
+        yaml = YAML(typ="safe")
+        manifest = yaml.load(frontmatter)
+        self.assertEqual(manifest["name"], skill.name)
+        self.assertIs(manifest["disable-model-invocation"], True)
+        self.assertIn("Manual-only", manifest["description"])
+        self.assertIn("explicitly", manifest["description"])
+        policy = yaml.load((skill / "agents" / "openai.yaml").read_text(encoding="utf-8"))
+        self.assertIs(policy["policy"]["allow_implicit_invocation"], False)
+        links = quality_gate.MD_LINK_RE.findall(body)
+        self.assertCountEqual(links, ["references/scanner-contract.md", "references/safe-workflows.md"])
+        for link in links:
+            self.assertTrue((skill / link).is_file())
+
+    def test_skill_is_outside_workspace_discovery(self) -> None:
+        skill = (ROOT / "skills" / "agent-dlp").resolve()
+        for directory in (".agents/skills", ".claude/skills", ".gemini/antigravity/skills"):
+            discovery_root = ROOT / directory
+            self.assertFalse(skill.is_relative_to(discovery_root.resolve()))
+            self.assertFalse((discovery_root / skill.name).exists())
 
 
 class AgentCliTests(unittest.TestCase):
@@ -271,6 +300,84 @@ class AgentCliTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(receipt.read_text(encoding="utf-8")), [arguments, "http://127.0.0.1:19080", str(bundle)],
             )
+
+    def test_run_skill_arguments_are_opt_in_and_precede_forwarded_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            workspace = root / "worktree"
+            workspace.mkdir()
+            skill = root / "skill with spaces {skill_file}"
+            skill.mkdir()
+            (skill / "SKILL.md").touch()
+            pack = root / "agents.toml"
+            templates = ["--test-root", "{skill_root}", "--test-dir={skill_dir}", "--test-file", "{skill_file}"]
+            pack.write_text(
+                f'schema_version = 1\n[[agents]]\nname = "codex"\nskill_args = {json.dumps(templates)}\n',
+                encoding="utf-8",
+            )
+            (root / "ca-bundle.pem").touch()
+            options = ["--routes-files", str(pack), "--state-dir", str(root), "run"]
+            forwarded = ["two words", "--flag"]
+            with (chdir(workspace),
+                  patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+                  patch.object(agent_dlp, "_agent_command", return_value=["test-agent"]),
+                  patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=23)) as launch):
+                self.assertEqual(agent_dlp.main([*options, "codex", "--", *forwarded]), 23)
+                self.assertEqual(launch.call_args.args[0], ["test-agent", *forwarded])
+                for directory, flags in (
+                    (ROOT / "skills" / "agent-dlp", []),
+                    (skill, ["--skill-dir", str(Path("..") / skill.name)]),
+                ):
+                    with self.subTest(directory=directory):
+                        self.assertEqual(agent_dlp.main([*options, "--with-skill", *flags, "codex", "--", *forwarded]), 23)
+                        self.assertEqual(launch.call_args.args[0], [
+                            "test-agent", "--test-root", str(directory.parent), f"--test-dir={directory}",
+                            "--test-file", str(directory / "SKILL.md"), *forwarded,
+                        ])
+            self.assertEqual(list(workspace.iterdir()), [])
+            with redirect_stdout(output := StringIO()):
+                self.assertEqual(agent_dlp.main(["--routes-files", str(pack), "config", "show", "--json"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["agents"], [
+                {"name": "codex", "skill_args": templates}, {"name": "claude"},
+            ])
+
+    def test_run_skill_errors_before_preparing_stack(self) -> None:
+        routes = DEFAULT_ROUTES.merge((), (AgentSpec("codex", ("--test-file", "{skill_file}")),))
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(agent_dlp, "load_runtime_config", return_value=replace(DEFAULT_CONFIG, routes=routes)),
+              patch.object(agent_dlp, "_prepare_run_stack") as prepare):
+            root = Path(folder)
+            for directory in (root / "missing", root):
+                with redirect_stderr(output := StringIO()):
+                    self.assertEqual(agent_dlp.main(["run", "--with-skill", "--skill-dir", str(directory), "codex"]), 2)
+                self.assertIn("regular, non-symlink SKILL.md", output.getvalue())
+            with redirect_stderr(output := StringIO()):
+                self.assertEqual(agent_dlp.main(["run", "--with-skill", "claude"]), 2)
+            self.assertIn("Agent 'claude' has no skill_args configured", output.getvalue())
+            prepare.assert_not_called()
+
+    def test_run_skill_rejects_nonregular_manifest(self) -> None:
+        routes = DEFAULT_ROUTES.merge((), (AgentSpec("codex", ("{skill_file}",)),))
+        config = replace(DEFAULT_CONFIG, routes=routes)
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            (directory / "SKILL.md").mkdir()
+            with self.assertRaisesRegex(ConfigError, "regular, non-symlink SKILL.md"):
+                agent_dlp._resolve_skill_args("codex", config, with_skill=True, skill_dir=directory)
+
+    def test_run_skill_rejects_symlink_manifest(self) -> None:
+        routes = DEFAULT_ROUTES.merge((), (AgentSpec("codex", ("{skill_file}",)),))
+        config = replace(DEFAULT_CONFIG, routes=routes)
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            target = directory / "target.md"
+            target.touch()
+            try:
+                (directory / "SKILL.md").symlink_to(target)
+            except OSError:
+                self.skipTest("Creating symlinks requires local OS permissions.")
+            with self.assertRaisesRegex(ConfigError, "regular, non-symlink SKILL.md"):
+                agent_dlp._resolve_skill_args("codex", config, with_skill=True, skill_dir=directory)
 
     def test_launch_requires_agent_policy_and_ready_stack(self) -> None:
         for error, status in ((PolicyError("Invalid policy"), 2), (RuntimeError("Stack unready"), 1)):
@@ -772,6 +879,43 @@ class RuntimeConfigTests(unittest.TestCase):
 
 
 class RouteRegistryTests(unittest.TestCase):
+    def test_route_packs_override_agent_skill_args_and_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            first, second = root / "first.toml", root / "second.toml"
+            first.write_text(
+                'schema_version = 1\n[[agents]]\nname = "codex"\n'
+                'skill_args = ["--root", "{skill_root}", "--dir={skill_dir}", "{skill_file}"]\n',
+                encoding="utf-8",
+            )
+            second.write_text(
+                'schema_version = 1\n[[agents]]\nname = "codex"\nskill_args = ["--skill", "{skill_file}"]\n'
+                '[[agents]]\nname = "codex"\n[[agents]]\nname = "custom-cli"\n',
+                encoding="utf-8",
+            )
+            registry = load_route_registry([first])
+            self.assertEqual(registry.agents[0].skill_args, ("--root", "{skill_root}", "--dir={skill_dir}", "{skill_file}"))
+            registry = load_route_registry([first, second])
+            self.assertEqual(registry.agents, (
+                AgentSpec("codex", ("--skill", "{skill_file}")), AgentSpec("claude"), AgentSpec("custom-cli"),
+            ))
+            with patch.dict(os.environ, {SNAPSHOT_ENV: replace(DEFAULT_CONFIG, routes=registry).snapshot()}):
+                self.assertEqual(child_runtime_config().routes, registry)
+
+    def test_route_packs_reject_invalid_agent_skill_args(self) -> None:
+        invalid: list[object] = [
+            [], "not-an-array", [42], [""], ["a" * 257], ["a"] * 17, ["{unknown}"],
+            ["{skill_dir!r}"], ["{{skill_dir}}"], ["{skill_dir"], ["a\0b"], ["a\rb"], ["a\nb"],
+            ["a;b"], ["a | b"], ["${skill_dir}"], ["a > b"], ["a & b"], ["a`b"], ["a%b"],
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            pack = Path(folder) / "agents.toml"
+            for setting in ["unknown = 1", *(f"skill_args = {json.dumps(value)}" for value in invalid)]:
+                with self.subTest(setting=setting):
+                    pack.write_text(f'schema_version = 1\n[[agents]]\nname = "codex"\n{setting}\n', encoding="utf-8")
+                    with self.assertRaises(RouteError):
+                        load_route_registry([pack])
+
     def test_priority_and_equivalent_overlaps(self) -> None:
         host = "api.openai.com"
         equivalent = RouteSpec(host, "/v1/responses", "openai")
@@ -6027,7 +6171,7 @@ def main(argv: list[str] | None = None) -> int:
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
             TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
-            SessionReportTests,
+            SessionReportTests, SkillPackageTests,
         ))
     if args.with_prose_ner:
         classes.append(ProseNerTests)
