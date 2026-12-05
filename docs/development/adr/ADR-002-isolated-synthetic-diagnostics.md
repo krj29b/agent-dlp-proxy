@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (implemented in `0d96327`)
 - **Date:** 2026-11-28
-- **Related:** [System Architecture](../architecture.md#bounded-service-logs-and-telemetry) · [Threat Model](../threat-model.md) · [diagnostics.py](../../src/agent_dlp/diagnostics.py)
+- **Related:** [System Architecture](../architecture.md#bounded-service-logs-and-telemetry) · [Threat Model](../../security/threat-model.md) · [diagnostics.py](../../../src/agent_dlp/diagnostics.py)
 
 ---
 

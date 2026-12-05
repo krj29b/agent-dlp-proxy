@@ -2,13 +2,13 @@
 
 - **Status:** Accepted (implemented on `feat/quality-gate-tier1`)
 - **Date:** 2026-11-29
-- **Related:** [System Architecture](../architecture.md) · [quality_gate.py](../../scripts/quality_gate.py) · [pyproject.toml](../../pyproject.toml)
+- **Related:** [System Architecture](../architecture.md) · [quality_gate.py](../../../scripts/quality_gate.py) · [pyproject.toml](../../../pyproject.toml)
 
 ---
 
 ## Context
 
-`agent-dlp-proxy` relies on [quality_gate.py](../../scripts/quality_gate.py) as its fast local and CI pre-commit contract (`unref`, `ruff`, `radon`, `pyright`, `shellcheck`, `coverage`, `AGENTS.md` exception sync, and repo hygiene). As the codebase grew beyond `v0.1.0`, six concrete blind spots remained that could all be closed with **zero new dependencies**:
+`agent-dlp-proxy` relies on [quality_gate.py](../../../scripts/quality_gate.py) as its fast local and CI pre-commit contract (`unref`, `ruff`, `radon`, `pyright`, `shellcheck`, `coverage`, `AGENTS.md` exception sync, and repo hygiene). As the codebase grew beyond `v0.1.0`, six concrete blind spots remained that could all be closed with **zero new dependencies**:
 
 1. The zero-ML stdlib-only invariant for `dlp/` (excluding `dlp/prose.py`) was documented in `AGENTS.md` but not mechanically enforced.
 2. Branch coverage only measured `dlp/` and `dlp_headroom_addon.py`, excluding orchestration modules (`route_registry.py`, `runtime_config.py`, `stack_state.py`, `service_runner.py`, `agent_dlp.py`, `stack.py`, `diagnostics.py`).
@@ -19,7 +19,7 @@
 
 ## Decision
 
-Expand the default [quality_gate.py](../../scripts/quality_gate.py) and [pyproject.toml](../../pyproject.toml) checks using only existing tools and Python 3.12+ stdlib:
+Expand the default [quality_gate.py](../../../scripts/quality_gate.py) and [pyproject.toml](../../../pyproject.toml) checks using only existing tools and Python 3.12+ stdlib:
 
 1. **Stdlib AST import-boundary check (`check_import_boundaries`):** Parse `dlp/*.py` (excluding `dlp/prose.py`) and fail if any module imports anything outside `sys.stdlib_module_names` or `dlp`.
 2. **Two-tier branch coverage (`_run_branch_coverage`):** Measure `dlp`, `dlp_headroom_addon`, and all orchestration modules in a single `coverage run`, enforcing **`>= 85%`** on core DLP (`dlp/*`, `dlp_headroom_addon.py`) and **`>= 80%`** combined across core + orchestration.

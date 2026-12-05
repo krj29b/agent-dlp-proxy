@@ -27,8 +27,8 @@
 ## Documentation routing
 
 - [System topology, request flow, and configuration](architecture.md)
-- [Trust boundaries and security invariants](threat-model.md)
-- [Runtime dependency decisions](dependency-audit.md)
+- [Trust boundaries and security invariants](../security/threat-model.md)
+- [Runtime dependency decisions](../security/dependency-audit.md)
 - [Architecture decision records](adr/)
 - [Test selection and fallback](test-impact-map.md)
-- [Failed approaches](../DEAD_ENDS.md)
+- [Failed approaches](../../DEAD_ENDS.md)
