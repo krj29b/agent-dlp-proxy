@@ -1343,6 +1343,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_start_failure_is_recoverable_only_through_explicit_management(self) -> None:
         with (patch.object(stack, "launch_services", side_effect=RuntimeError("synthetic startup failure")) as launch,
+              patch.object(stack, "protect_ca_directory") as protect,
               patch.object(stack, "listening", return_value=False)):
             with self.assertRaisesRegex(RuntimeError, "synthetic startup failure"):
                 stack.start(self.config)
@@ -1350,6 +1351,7 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "START_FAILED"):
                 stack.ensure(self.config)
             launch.assert_called_once()
+            protect.assert_called_once_with(self.config.ca_dir)
 
     def test_shutdown_timeout_leaves_failed_registry(self) -> None:
         write_state(self.path, self._state(Phase.READY))

@@ -24,6 +24,7 @@ from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, Confi
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from agent_dlp.proxy.session import clear_sessions
+from agent_dlp.stack.ca import protect_ca_directory
 from agent_dlp.stack.state import Phase, StackState, StateError, read_state, write_state
 
 if TYPE_CHECKING:
@@ -389,6 +390,7 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
                                           phase=Phase.FAILED, failure="PORT_IN_USE"))
             raise RuntimeError(f"Stack port {port} is already in use. Select another port or free the listener.")
     try:
+        protect_ca_directory(config.ca_dir)
         clear_sessions(config.state_dir)
         env = service_environment(config, policy_fingerprint=policy_fp)
         wait_until_ready(launch_services(service_commands(config), env, config, policy_fingerprint=policy_fp), config)

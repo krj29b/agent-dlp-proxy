@@ -58,6 +58,8 @@ Removal is manual. Stop the stack with `agent-dlp stop` and check for `STOPPED`.
 
 On its first start, mitmproxy generates a public certificate at `~/.mitmproxy/mitmproxy-ca-cert.pem`. The startup script creates `ca-bundle.pem` by combining the certificates from `certifi` with the local mitmproxy CA certificate. The launcher configures the agent to use that bundle. Keep `mitmproxy-ca.pem` local because it contains the CA private key.
 
+On Windows, use a dedicated CA directory on a filesystem that supports Windows ACLs. Stack startup restricts that directory and any existing private-key files to the launching account and Local System. Restart a running stack to apply the permissions. Rotate the CA if its private key may have been copied under earlier permissions.
+
 If a client on macOS or Linux requires the certificate in the system trust store, run the appropriate command manually.
 
 **Ubuntu or Debian**

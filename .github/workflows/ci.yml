@@ -146,6 +146,36 @@ jobs:
         run: |
           git rev-parse HEAD
           bash tests/test_install.sh "${{ matrix.mode }}"
+      - name: Verify POSIX CA key access and upstream TLS
+        if: runner.os == 'Linux' && matrix.mode == 'dlp-only'
+        shell: bash
+        run: |
+          key_status=0
+          bash tests/test_posix_ca_access.sh || key_status=$?
+          .venvs/runtime/bin/python -m unittest tests.test_integration.FullStackTests.test_dlp_only_rejects_untrusted_upstream_certificate
+          exit "$key_status"
+      - name: Collect Linux CA access result
+        if: ${{ !cancelled() && runner.os == 'Linux' && matrix.mode == 'dlp-only' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dlp15-${{ matrix.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dlp15-posix.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Verify Windows CA key access and agent trust
+        if: matrix.os == 'windows-latest' && matrix.mode == 'dlp-only'
+        shell: pwsh
+        run: |
+          ./tests/test_windows_ca_access.ps1
+          .venvs/runtime/Scripts/python.exe -m unittest tests.test_integration.FullStackTests.test_dlp_only_rejects_untrusted_upstream_certificate
+      - name: Collect Windows CA access result
+        if: always() && matrix.os == 'windows-latest' && matrix.mode == 'dlp-only'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dlp15-windows-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dlp15-windows.json
+          if-no-files-found: error
+          retention-days: 14
 
   macos-clean-install:
     name: macOS clean-install tests
@@ -176,7 +206,20 @@ jobs:
         id: dlp-only
         working-directory: ${{ runner.temp }}/clean-install/dlp-only
         shell: bash
-        run: bash tests/test_install.sh dlp-only
+        run: |
+          bash tests/test_install.sh dlp-only
+          key_status=0
+          bash tests/test_posix_ca_access.sh || key_status=$?
+          .venvs/runtime/bin/python -m unittest tests.test_integration.FullStackTests.test_dlp_only_rejects_untrusted_upstream_certificate
+          exit "$key_status"
+      - name: Collect macOS CA access result
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dlp15-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dlp15-posix.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify combined install and lifecycle
         id: combined
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
