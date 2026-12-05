@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $outcome = 'unverified'
 $account = $null
+$task = $null
 try {
     $key = (Resolve-Path '.build/p1-install/ca/mitmproxy-ca.pem').Path
     $ownerHandle = [IO.File]::OpenRead($key)
@@ -29,19 +30,27 @@ try {
         $handle.Dispose()
         exit 2
     } catch [UnauthorizedAccessException] {
-        exit 0
+        exit 41
     }
 } catch { exit 3 }
 '@
     $probe = $probe.Replace('EXPECTED_SID', $account.SID.Value).Replace('KEY_PATH', $key.Replace("'", "''"))
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
-    $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $password)
-    Start-Service seclogon
-    $child = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $encoded" -Credential $credential `
-        -WorkingDirectory $env:SystemRoot -WindowStyle Hidden -Wait -PassThru
-    switch ($child.ExitCode) {
-        0 { $outcome = 'pass' }
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+        -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded" -WorkingDirectory $env:SystemRoot
+    $principal = New-ScheduledTaskPrincipal -UserId $account.SID.Value -LogonType S4U -RunLevel Limited
+    $task = Register-ScheduledTask -TaskName $name -Action $action -Principal $principal
+    # A distinct success code also distinguishes completion from an unstarted task.
+    Start-ScheduledTask -InputObject $task
+    $deadline = [DateTime]::UtcNow.AddSeconds(45)
+    do {
+        Start-Sleep -Milliseconds 250
+        $result = Get-ScheduledTaskInfo -TaskName $name
+        $state = (Get-ScheduledTask -TaskName $name).State
+    } while (($state -ne 'Ready' -or $result.LastRunTime.Year -lt 2000) -and [DateTime]::UtcNow -lt $deadline)
+    if ($state -ne 'Ready') { throw 'Windows access probe timed out' }
+    switch ($result.LastTaskResult) {
+        41 { $outcome = 'pass' }
         2 { $outcome = 'fail' }
     }
 } finally {
@@ -55,6 +64,7 @@ try {
     }
     $report | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP/dlp15-windows.json" -Encoding utf8
     "DLP-15 Windows second-user CA key access check - **$outcome**" >> $env:GITHUB_STEP_SUMMARY
+    if ($task) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
     if ($account) { Remove-LocalUser -SID $account.SID }
 }
 if ($outcome -ne 'pass') { throw "Windows second-user CA key access check: $outcome" }
