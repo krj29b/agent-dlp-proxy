@@ -1,8 +1,6 @@
 # Compatibility, support, and deprecation policy
 
-This policy applies to `agent-dlp-proxy` 0.4.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
-
-> **Version review required:** This policy names 0.4.x, while the supplied source snapshot declares 0.5.0 in [pyproject.toml](../../pyproject.toml). The support scope has not been requalified as part of this documentation migration.
+This policy applies to `agent-dlp-proxy` 0.6.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
 ## Support levels
 
