@@ -1,0 +1,461 @@
+"""Per-session proxy delta reporting and local agent usage log cross-checks."""
+
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime, timedelta
+import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any
+
+from agent_dlp.dlp.usage import UsageSnapshot, extract_usage
+
+
+REPORT_SCHEMA_VERSION = 1
+MAX_SCAN_LOG_FILES = 32
+USAGE_FIELDS = (
+    "calls",
+    "uncached_input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+)
+
+
+def _as_int(value: Any) -> int:
+    return value if type(value) is int else 0
+
+
+def _empty_bucket() -> dict[str, int]:
+    return dict.fromkeys(USAGE_FIELDS, 0)
+
+
+def _enrich_bucket(bucket: Mapping[str, Any]) -> dict[str, int | float]:
+    out: dict[str, int | float] = {field: max(0, _as_int(bucket.get(field, 0))) for field in USAGE_FIELDS}
+    total_in = int(out["uncached_input_tokens"]) + int(out["cache_read_tokens"]) + int(out["cache_write_tokens"])
+    out["total_input_tokens"] = total_in
+    out["cache_hit_rate_pct"] = round(int(out["cache_read_tokens"]) * 100.0 / total_in, 2) if total_in else 0.0
+    return out
+
+
+def _add_snapshot(bucket: dict[str, int], snap: UsageSnapshot) -> None:
+    bucket["calls"] += 1
+    bucket["uncached_input_tokens"] += snap.uncached_input_tokens
+    bucket["cache_read_tokens"] += snap.cache_read_tokens
+    bucket["cache_write_tokens"] += snap.cache_write_tokens
+    bucket["output_tokens"] += snap.output_tokens
+    bucket["reasoning_tokens"] += snap.reasoning_tokens
+
+
+def _diff_int_map(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, int]:
+    if not isinstance(after, Mapping):
+        return {}
+    prev = before if isinstance(before, Mapping) else {}
+    result: dict[str, int] = {}
+    for key, value in after.items():
+        delta = max(0, _as_int(value) - _as_int(prev.get(key, 0)))
+        if delta:
+            result[str(key)] = delta
+    return dict(sorted(result.items()))
+
+
+def _diff_bucket(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, int | float]:
+    prev = before if isinstance(before, Mapping) else {}
+    curr = after if isinstance(after, Mapping) else {}
+    raw = {field: max(0, _as_int(curr.get(field, 0)) - _as_int(prev.get(field, 0))) for field in USAGE_FIELDS}
+    return _enrich_bucket(raw)
+
+
+def _diff_headroom_row(before: Mapping[str, Any] | None, after: Mapping[str, Any]) -> dict[str, Any]:
+    prev = before if isinstance(before, Mapping) else {}
+    requests = max(0, _as_int(after.get("requests", 0)) - _as_int(prev.get("requests", 0)))
+    compressed = max(0, _as_int(after.get("compressed", 0)) - _as_int(prev.get("compressed", 0)))
+    tokens_before = max(0, _as_int(after.get("tokens_before", 0)) - _as_int(prev.get("tokens_before", 0)))
+    tokens_saved = max(0, _as_int(after.get("tokens_saved", 0)) - _as_int(prev.get("tokens_saved", 0)))
+    saved_usd = round(max(0.0, float(after.get("saved_usd") or 0.0) - float(prev.get("saved_usd") or 0.0)), 6)
+    return {
+        "source": after.get("source", ""),
+        "requests": requests,
+        "compressed": compressed,
+        "tokens_before": tokens_before,
+        "tokens_saved": tokens_saved,
+        "compression_pct": round(tokens_saved * 100.0 / tokens_before, 2) if tokens_before else 0.0,
+        "saved_usd": saved_usd,
+    }
+
+
+def _diff_headroom(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(after, Mapping):
+        return None
+    prev_services = before.get("services", {}) if isinstance(before, Mapping) else {}
+    services: dict[str, dict[str, Any]] = {}
+    for name, item in after.get("services", {}).items():
+        if not isinstance(item, Mapping):
+            continue
+        prev_item = prev_services.get(name) if isinstance(prev_services, Mapping) else None
+        services[str(name)] = _diff_headroom_row(prev_item, item)
+    prev_totals = before.get("totals") if isinstance(before, Mapping) else None
+    after_totals = after.get("totals", {})
+    totals = _diff_headroom_row(prev_totals, after_totals if isinstance(after_totals, Mapping) else {})
+    totals.pop("source", None)
+    return {"services": services, "totals": totals}
+
+
+def _diff_endpoints(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, dict[str, int]]:
+    if not isinstance(after, Mapping):
+        return {}
+    prev = before if isinstance(before, Mapping) else {}
+    result: dict[str, dict[str, int]] = {}
+    for endpoint, row in after.items():
+        if not isinstance(row, Mapping):
+            continue
+        prev_row = prev.get(endpoint, {}) if isinstance(prev.get(endpoint), Mapping) else {}
+        delta = {
+            field: max(0, _as_int(row.get(field, 0)) - _as_int(prev_row.get(field, 0)))
+            for field in ("requests", "masked", "redactions")
+        }
+        if any(delta.values()):
+            result[str(endpoint)] = delta
+    return dict(sorted(result.items()))
+
+
+def _diff_restoration(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any]:
+    prev = before if isinstance(before, Mapping) else {}
+    curr = after if isinstance(after, Mapping) else {}
+    raw_prev_fb = prev.get("fallbacks")
+    raw_curr_fb = curr.get("fallbacks")
+    prev_fb: Mapping[str, Any] = raw_prev_fb if isinstance(raw_prev_fb, Mapping) else {}
+    curr_fb: Mapping[str, Any] = raw_curr_fb if isinstance(raw_curr_fb, Mapping) else {}
+    return {
+        "responses_json": max(0, _as_int(curr.get("responses_json", 0)) - _as_int(prev.get("responses_json", 0))),
+        "responses_sse": max(0, _as_int(curr.get("responses_sse", 0)) - _as_int(prev.get("responses_sse", 0))),
+        "placeholders_restored_total": max(
+            0, _as_int(curr.get("placeholders_restored_total", 0)) - _as_int(prev.get("placeholders_restored_total", 0)),
+        ),
+        "fallbacks": {
+            key: max(0, _as_int(curr_fb.get(key, 0)) - _as_int(prev_fb.get(key, 0)))
+            for key in ("decode_error", "sse_abort", "output_limit")
+        },
+    }
+
+
+def _diff_dlp(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(after, Mapping):
+        return None
+    prev = before if isinstance(before, Mapping) else {}
+    prev_perf = prev.get("performance", {}) if isinstance(prev.get("performance"), Mapping) else {}
+    curr_perf = after.get("performance", {}) if isinstance(after.get("performance"), Mapping) else {}
+    return {
+        "requests": max(0, _as_int(after.get("requests", 0)) - _as_int(prev.get("requests", 0))),
+        "requests_with_redactions": max(
+            0, _as_int(after.get("requests_with_redactions", 0)) - _as_int(prev.get("requests_with_redactions", 0)),
+        ),
+        "rejected": max(0, _as_int(after.get("rejected", 0)) - _as_int(prev.get("rejected", 0))),
+        "rejected_by_reason": _diff_int_map(prev.get("rejected_by_reason"), after.get("rejected_by_reason")),
+        "blocked": max(0, _as_int(after.get("blocked", 0)) - _as_int(prev.get("blocked", 0))),
+        "blocked_by_status": _diff_int_map(prev.get("blocked_by_status"), after.get("blocked_by_status")),
+        "unmapped_routes": _diff_int_map(prev.get("unmapped_routes"), after.get("unmapped_routes")),
+        "secrets_total": max(0, _as_int(after.get("secrets_total", 0)) - _as_int(prev.get("secrets_total", 0))),
+        "redactions_total": max(0, _as_int(after.get("redactions_total", 0)) - _as_int(prev.get("redactions_total", 0))),
+        "by_kind": _diff_int_map(prev.get("by_kind"), after.get("by_kind")),
+        "by_endpoint": _diff_endpoints(prev.get("by_endpoint"), after.get("by_endpoint")),
+        "restoration": _diff_restoration(prev.get("restoration"), after.get("restoration")),
+        "bytes_scanned_total": max(
+            0, _as_int(curr_perf.get("bytes_scanned_total", 0)) - _as_int(prev_perf.get("bytes_scanned_total", 0)),
+        ),
+        "policy": after.get("policy"),
+        "vault_snapshot": after.get("vault"),
+        "scan_latency_ms": curr_perf.get("scan_latency_ms"),
+        "span_cache_snapshot": curr_perf.get("span_cache"),
+    }
+
+
+def _session_upstream_usage(curr: Mapping[str, Any] | None, scope_id: str | None) -> dict[str, Any] | None:
+    if not isinstance(curr, Mapping) or not scope_id:
+        return None
+    sessions = curr.get("by_session")
+    if not isinstance(sessions, Mapping):
+        return None
+    entry = sessions.get(scope_id)
+    if not isinstance(entry, Mapping):
+        return None
+    raw_models = entry.get("by_model", {})
+    by_model = {
+        str(model): _enrich_bucket(bucket)
+        for model, bucket in sorted(raw_models.items())
+        if isinstance(bucket, Mapping)
+    } if isinstance(raw_models, Mapping) else {}
+    raw_total = entry.get("total")
+    return {
+        "scope": "session",
+        "total": _enrich_bucket(raw_total if isinstance(raw_total, Mapping) else {}),
+        "by_model": by_model,
+    }
+
+
+def _delta_model_usage(prev: Mapping[str, Any] | None, curr: Mapping[str, Any] | None) -> dict[str, dict[str, int | float]]:
+    curr_models = curr.get("by_model") if isinstance(curr, Mapping) else None
+    if not isinstance(curr_models, Mapping):
+        return {}
+    prev_models = prev.get("by_model") if isinstance(prev, Mapping) else None
+    by_model: dict[str, dict[str, int | float]] = {}
+    for model, bucket in sorted(curr_models.items()):
+        if not isinstance(bucket, Mapping):
+            continue
+        prev_bucket = prev_models.get(model) if isinstance(prev_models, Mapping) else None
+        diff = _diff_bucket(prev_bucket, bucket)
+        if diff["calls"]:
+            by_model[str(model)] = diff
+    return by_model
+
+
+def _extract_upstream_usage(
+    before_dlp: Mapping[str, Any] | None,
+    after_dlp: Mapping[str, Any] | None,
+    *,
+    scope_id: str | None,
+) -> dict[str, Any]:
+    curr = after_dlp.get("upstream_usage") if isinstance(after_dlp, Mapping) else None
+    prev = before_dlp.get("upstream_usage") if isinstance(before_dlp, Mapping) else None
+    if (session_block := _session_upstream_usage(curr, scope_id)) is not None:
+        return session_block
+    return {
+        "scope": "stack_delta",
+        "total": _diff_bucket(
+            prev.get("total") if isinstance(prev, Mapping) else None,
+            curr.get("total") if isinstance(curr, Mapping) else None,
+        ),
+        "by_model": _delta_model_usage(prev, curr),
+    }
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _in_window(ts: datetime | None, started_at: datetime, ended_at: datetime) -> bool:
+    if ts is None:
+        return True
+    return (started_at - timedelta(seconds=2)) <= ts <= (ended_at + timedelta(seconds=5))
+
+
+def _recent_jsonl_files(root: Path, *, started_ts: float) -> list[Path]:
+    if not root.is_dir():
+        return []
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for path in root.rglob("*.jsonl"):
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= started_ts - 2.0:
+                candidates.append((mtime, path))
+    except OSError:
+        return []
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in candidates[:MAX_SCAN_LOG_FILES]]
+
+
+def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    record = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except OSError:
+        return
+
+
+def _aggregate_snapshots(snapshots: Iterable[UsageSnapshot]) -> tuple[dict[str, int | float], dict[str, dict[str, int | float]]]:
+    total = _empty_bucket()
+    by_model_raw: dict[str, dict[str, int]] = {}
+    for snap in snapshots:
+        if not snap.has_tokens:
+            continue
+        _add_snapshot(total, snap)
+        model_key = snap.model or "_unknown"
+        _add_snapshot(by_model_raw.setdefault(model_key, _empty_bucket()), snap)
+    by_model = {model: _enrich_bucket(bucket) for model, bucket in sorted(by_model_raw.items())}
+    return _enrich_bucket(total), by_model
+
+
+def _claude_message_id(record: Mapping[str, Any], index: int) -> str:
+    req_id = record.get("requestId")
+    if isinstance(req_id, str) and req_id:
+        return req_id
+    message = record.get("message")
+    if isinstance(message, Mapping):
+        msg_id = message.get("id")
+        if isinstance(msg_id, str) and msg_id:
+            return msg_id
+    return f"_row_{index}"
+
+
+def _collect_claude_log_usage(home: Path, *, started_at: datetime, ended_at: datetime) -> dict[str, Any]:
+    files = _recent_jsonl_files(home / ".claude" / "projects", started_ts=started_at.timestamp())
+    by_id: dict[str, UsageSnapshot] = {}
+    matched_files: list[str] = []
+    for path in files:
+        file_hit = False
+        for index, record in enumerate(_iter_jsonl(path)):
+            if not _in_window(_parse_iso_timestamp(record.get("timestamp")), started_at, ended_at):
+                continue
+            snap = extract_usage(record)
+            if not snap.has_tokens:
+                continue
+            file_hit = True
+            key = _claude_message_id(record, index)
+            prev = by_id.get(key)
+            if prev is None or snap.output_tokens >= prev.output_tokens:
+                by_id[key] = snap
+        if file_hit:
+            matched_files.append(path.name)
+    total, by_model = _aggregate_snapshots(by_id.values())
+    return {
+        "source": "claude_jsonl" if matched_files else "unavailable",
+        "files_matched": len(matched_files),
+        "total": total,
+        "by_model": by_model,
+    }
+
+
+def _codex_event_usage(record: Mapping[str, Any], active_model: str) -> tuple[str, UsageSnapshot]:
+    payload = record.get("payload")
+    if not isinstance(payload, Mapping):
+        return active_model, extract_usage(record)
+    model = payload.get("model")
+    if isinstance(model, str) and model:
+        active_model = model
+    if payload.get("type") != "token_count":
+        return active_model, extract_usage(payload)
+    info = payload.get("info")
+    if not isinstance(info, Mapping):
+        return active_model, UsageSnapshot()
+    raw_usage = info.get("last_token_usage")
+    if not isinstance(raw_usage, Mapping):
+        return active_model, UsageSnapshot()
+    wrapped: dict[str, Any] = {"model": active_model, "usage": raw_usage}
+    return active_model, extract_usage(wrapped)
+
+
+def _collect_codex_log_usage(home: Path, *, started_at: datetime, ended_at: datetime) -> dict[str, Any]:
+    files = _recent_jsonl_files(home / ".codex" / "sessions", started_ts=started_at.timestamp())
+    snapshots: list[UsageSnapshot] = []
+    matched_files: list[str] = []
+    for path in files:
+        active_model = ""
+        file_hit = False
+        for record in _iter_jsonl(path):
+            active_model, snap = _codex_event_usage(record, active_model)
+            if not snap.has_tokens:
+                continue
+            if not _in_window(_parse_iso_timestamp(record.get("timestamp")), started_at, ended_at):
+                continue
+            file_hit = True
+            snapshots.append(snap)
+        if file_hit:
+            matched_files.append(path.name)
+    total, by_model = _aggregate_snapshots(snapshots)
+    return {
+        "source": "codex_jsonl" if matched_files else "unavailable",
+        "files_matched": len(matched_files),
+        "total": total,
+        "by_model": by_model,
+    }
+
+
+def collect_agent_log_usage(
+    agent: str, *, started_at: datetime, ended_at: datetime, home: Path | None = None,
+) -> dict[str, Any]:
+    """Read numeric token usage from local agent JSONL logs for the session window."""
+    base_home = home if home is not None else Path.home()
+    if agent == "claude":
+        return _collect_claude_log_usage(base_home, started_at=started_at, ended_at=ended_at)
+    if agent == "codex":
+        return _collect_codex_log_usage(base_home, started_at=started_at, ended_at=ended_at)
+    return {
+        "source": "unsupported",
+        "files_matched": 0,
+        "total": _enrich_bucket(_empty_bucket()),
+        "by_model": {},
+    }
+
+
+def build_session_report(
+    *,
+    agent: str,
+    mode: str,
+    scope_id: str | None,
+    exit_code: int,
+    started_at: datetime,
+    ended_at: datetime,
+    before_stats: Mapping[str, Any] | None,
+    after_stats: Mapping[str, Any] | None,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-serializable session evaluation report combining proxy deltas and agent logs."""
+    before_headroom = before_stats.get("headroom") if isinstance(before_stats, Mapping) else None
+    after_headroom = after_stats.get("headroom") if isinstance(after_stats, Mapping) else None
+    before_dlp = before_stats.get("dlp") if isinstance(before_stats, Mapping) else None
+    after_dlp = after_stats.get("dlp") if isinstance(after_stats, Mapping) else None
+    duration_seconds = round(max(0.0, (ended_at - started_at).total_seconds()), 2)
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "session": {
+            "agent": agent,
+            "mode": mode,
+            "scope_id": scope_id,
+            "exit_code": exit_code,
+            "started_at": started_at.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "ended_at": ended_at.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "duration_seconds": duration_seconds,
+        },
+        "proxy": {
+            "headroom": _diff_headroom(before_headroom, after_headroom),
+            "dlp": _diff_dlp(before_dlp, after_dlp),
+            "upstream_usage": _extract_upstream_usage(before_dlp, after_dlp, scope_id=scope_id),
+        },
+        "agent_log": collect_agent_log_usage(agent, started_at=started_at, ended_at=ended_at, home=home),
+    }
+
+
+def resolve_report_path(target: Path, *, agent: str, ended_at: datetime) -> Path:
+    """Resolve a target file or directory path into the final JSON report file path."""
+    if target.is_dir() or str(target).endswith(("/", "\\")):
+        stamp = ended_at.astimezone(UTC).strftime("%Y%m%d_%H%M%S")
+        return target / f"{agent}_{stamp}.json"
+    return target
+
+
+def write_session_report(target: Path, report: Mapping[str, Any], *, agent: str, ended_at: datetime) -> Path:
+    """Atomically persist a session report to disk and return the written path."""
+    destination = resolve_report_path(target, agent=agent, ended_at=ended_at)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=destination.parent,
+            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(body)
+        temporary.replace(destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return destination
