@@ -210,6 +210,8 @@ def dump(payload: Any) -> bytes:
 @dataclass
 class ReplacementCount:
     total: int = 0
+    expected_missing: frozenset[str] = frozenset()
+    missing: int = 0
 
 
 def restore(
@@ -223,6 +225,8 @@ def restore(
     def replace(match: re.Match[str]) -> str:
         original = mapping.get(match[0])
         if original is None:
+            if count is not None and match[0] in count.expected_missing:
+                count.missing += 1
             return match[0]
         if budget := _ACTIVE.get():
             budget.charge(original, json_escaped)
@@ -269,7 +273,7 @@ def restore_json(
     skip_fields: frozenset[tuple[int, str]] = frozenset(),
     count: ReplacementCount | None = None,
 ) -> Any:
-    if not mapping:
+    if not mapping and not (count and count.expected_missing):
         return payload
 
     def transform(text: str, key: str) -> str:
@@ -330,7 +334,7 @@ def split_safe_and_hold(
     count: ReplacementCount | None = None,
 ) -> tuple[str, str]:
     """Split text into a safe restored prefix and any trailing proper prefix of a mapping key."""
-    if not text or not mapping:
+    if not text or not (mapping or (count and count.expected_missing)):
         return text, ""
     scan_start = max(0, len(text) - max_key_len)
     hold_at = -1
@@ -662,6 +666,7 @@ class SSE:
         protocol: StreamProtocol = StreamProtocol.GENERIC,
         max_pending_channels: int = MAX_PENDING_CHANNELS,
         max_pending_bytes: int = MAX_PENDING_BYTES,
+        expected_missing: frozenset[str] = frozenset(),
     ) -> None:
         self.next_sequence = 0
         self.protocol = protocol
@@ -672,6 +677,9 @@ class SSE:
         self.remaining_output = MAX_RESTORED_BYTES
         self.mapping = mapping
         self._sorted_keys: tuple[str, ...] = tuple(sorted(mapping)) if sorted_keys is None else sorted_keys
+        if expected_missing:
+            self._sorted_keys = tuple(sorted((*self._sorted_keys, *expected_missing)))
+            max_key_len = None
         self.max_key_len = (
             max((len(key) for key in self._sorted_keys), default=0) if max_key_len is None else max_key_len
         )
@@ -683,7 +691,7 @@ class SSE:
         self.pending: dict[ChannelKey, PendingBuffer] = {}
         self.pending_bytes = 0
         self.last_sep = b"\n\n"
-        self._replacements = ReplacementCount()
+        self._replacements = ReplacementCount(expected_missing=expected_missing)
         self.decode_fallbacks: int = 0
         self.aborted: bool = False
         self.limit_exceeded = False
@@ -696,6 +704,10 @@ class SSE:
     @property
     def restored_placeholders(self) -> int:
         return self._replacements.total
+
+    @property
+    def expected_mapping_misses(self) -> int:
+        return self._replacements.missing
 
     def __call__(self, chunk: bytes) -> bytes:
         return self.transform(chunk, final=not chunk)
@@ -730,6 +742,7 @@ class SSE:
                 raise OutputLimit("oversized event")
             self.last_sep = match[0]
             before = self.restored_placeholders
+            missing_before = self.expected_mapping_misses
             try:
                 with output_budget(min(MAX_BODY, self.remaining_output)):
                     event = self.event(bytes(self.buffer[start:match.start()]), match[0])
@@ -738,6 +751,7 @@ class SSE:
                 self._emit(output, event + match[0])
             except (ValueError, TypeError, AttributeError, RecursionError):
                 self._replacements.total = before
+                self._replacements.missing = missing_before
                 raise
             start = self.search_from = match.end()
         del self.buffer[:start]
@@ -773,6 +787,7 @@ class SSE:
         self._clear_pending()
         self.mapping.clear()
         self._sorted_keys = ()
+        self._replacements.expected_missing = frozenset()
         self.search_from = 0
 
     def _pop_pending(self, channel: ChannelKey) -> PendingBuffer | None:
@@ -805,11 +820,12 @@ class SSE:
             pending = self._pop_pending(channel)
             if pending is None or not pending.held:
                 continue
-            count = ReplacementCount()
+            count = ReplacementCount(expected_missing=self._replacements.expected_missing)
             restored = restore(pending.held, self.mapping, json_escaped=pending.json_escaped, count=count)
             payload = pending.flush_template.build_payload(restored)
             flushed.append(pending.event_header + b"data: " + dump(payload) + sep)
             self._replacements.total += count.total
+            self._replacements.missing += count.missing
         return flushed
 
     def _process_slots(self, slots: list[DeltaSlot], event_header: bytes, count: ReplacementCount) -> None:
@@ -832,6 +848,8 @@ class SSE:
                 raise OutputLimit("pending buffer limit")
 
     def _can_bypass(self, event: bytes) -> bool:
+        if not (self.mapping or self._replacements.expected_missing):
+            return True
         return (
             not self.pending
             and _MASK_PREFIX_BYTES not in event
@@ -860,7 +878,7 @@ class SSE:
         raw: bytes,
         sep: bytes,
     ) -> tuple[bytes, bytes]:
-        count = ReplacementCount()
+        count = ReplacementCount(expected_missing=self._replacements.expected_missing)
         self._process_slots(slots, _extract_event_header(lines), count)
         handled = {slot.channel for slot in slots}
         remaining = [ch for ch in _flush_channels_for_payload(payload, list(self.pending)) if ch not in handled]
@@ -868,14 +886,16 @@ class SSE:
         restored_payload = _restore_non_slot_payload(payload, slots, self.mapping, raw, count)
         transformed = dump(restored_payload)
         self._replacements.total += count.total
+        self._replacements.missing += count.missing
         return prefix_bytes, transformed
 
     def _transform_plain_event(self, payload: Any, raw: bytes) -> bytes | None:
         if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
             return None
-        count = ReplacementCount()
+        count = ReplacementCount(expected_missing=self._replacements.expected_missing)
         transformed = dump(restore_json(payload, self.mapping, count=count))
         self._replacements.total += count.total
+        self._replacements.missing += count.missing
         return transformed
 
     def _observe_completion(self, payload: dict[str, Any]) -> None:
@@ -931,7 +951,7 @@ class SSE:
             if not isinstance(payload, dict):
                 raise MalformedStream("expected an SSE object")
             self._observe_completion(payload)
-        if not self.mapping or self._can_bypass(event):
+        if self._can_bypass(event):
             return event
         slots = extract_delta_slots(payload)
         if slots:

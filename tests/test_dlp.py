@@ -2392,6 +2392,7 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(persisted["performance"]["bytes_scanned_total"], len(body) + 2)
             self.assertEqual(persisted["restoration"], {
                 "responses_json": 1, "responses_sse": 1, "placeholders_restored_total": 2,
+                "expected_mapping_misses_total": 0,
                 "fallbacks": {"decode_error": 1, "sse_abort": 1, "output_limit": 0},
             })
 
@@ -2421,6 +2422,7 @@ class DlpHookTests(unittest.TestCase):
                 self._assert_aborted_stream(addon, token, frame, overflow)
             self.assertEqual(addon.stats.data["restoration"], {
                 "responses_json": 0, "responses_sse": 2, "placeholders_restored_total": 4,
+                "expected_mapping_misses_total": 0,
                 "fallbacks": {"decode_error": 0, "sse_abort": 2, "output_limit": 2},
             })
 
@@ -3067,6 +3069,7 @@ class DlpHookTests(unittest.TestCase):
             self.assertNotIn("gzip-bomb", dlp_addon.mappings)
             self.assertEqual(dlp_addon.stats.data["restoration"], {
                 "responses_json": 2, "responses_sse": 2, "placeholders_restored_total": 2,
+                "expected_mapping_misses_total": 0,
                 "fallbacks": {"decode_error": 1, "sse_abort": 1, "output_limit": 1},
             })
 
@@ -3505,12 +3508,56 @@ class DlpHookTests(unittest.TestCase):
             new_token, _ = self._roundtrip_json(addon, "new", newer, "Acknowledged", conn=owner)
             self.assertRegex(new_token, r"^\[REDACTED_PROJECT_\d{29}\]$")
             self.assertEqual(addon.scanner.vault_metrics().evictions_total, 1)
-            echo = f"{old_token} / {new_token}"
+            literal = "[REDACTED_PROJECT_123]"
+            echo = f"{old_token} / {new_token} / {literal}"
             sent, reply = self._roundtrip_json(addon, "after", "Continue", echo, conn=owner)
-            self.assertEqual((sent, reply), ("Continue", f"{old_token} / {newer}"))
+            self.assertEqual((sent, reply), ("Continue", f"{old_token} / {newer} / {literal}"))
             _, other_reply = self._roundtrip_json(addon, "other", "Continue", echo, conn=other)
             self.assertEqual(other_reply, echo)
+            reminted, recovered = self._roundtrip_json(addon, "recover", older, old_token, conn=owner)
+            self.assertEqual((reminted, recovered), (old_token, older))
             self.assertFalse(addon.mappings)
+            stats = addon.stats.path.read_text(encoding="utf-8")
+            self.assertNotIn(older, stats)
+            self.assertNotIn(newer, stats)
+            restoration = json.loads(stats)["restoration"]
+            self.assertEqual(restoration["expected_mapping_misses_total"], 1)
+            for token in (old_token, new_token, literal):
+                self.assertNotIn(token, json.dumps(restoration))
+
+    def test_mapping_loss_after_total_budget_eviction_and_scope_deletion(self) -> None:
+        scanner = Scanner(Policy(), max_total_vault_bytes=80)
+        token = "[REDACTED_SECRET_68934404934950295731328178034]"
+        other = "[REDACTED_SECRET_66932896049075714478049826545]"
+        scanner.commit_mappings({token: "synthetic fixture"}, scope="owner")
+        scanner.commit_mappings({other: "synthetic fixture"}, scope="other")
+        lost: set[str] = set()
+        mapping, _, _ = scanner.restoration_snapshot(scope="owner", lost=lost)
+        self.assertEqual((mapping, lost), ({}, {token}))
+        self.assertTrue(scanner.delete_scope("owner"))
+        lost.clear()
+        mapping, _, _ = scanner.restoration_snapshot(scope="owner", lost=lost)
+        self.assertEqual((mapping, lost), ({}, set()))
+
+    def test_mapping_loss_history_is_bounded_and_expires(self) -> None:
+        vault = SessionVault(max_entries=1)
+        tokens = [f"[REDACTED_PROJECT_{index}]" for index in range(5)]
+        lost: set[str] = set()
+        with (
+            patch("agent_dlp.dlp.engine.MAX_LOST_MAPPINGS", 2),
+            patch("agent_dlp.dlp.engine.monotonic", return_value=100) as clock,
+        ):
+            for token in tokens:
+                vault.commit({token: "synthetic fixture"})
+            vault.snapshot(lost=lost)
+            self.assertEqual(lost, set(tokens[2:4]))
+            lost.clear()
+            vault.snapshot({tokens[2]: "in-flight fixture"}, lost=lost)
+            self.assertEqual(lost, {tokens[3]})
+            lost.clear()
+            clock.return_value += 3600
+            vault.snapshot(lost=lost)
+            self.assertEqual(lost, set())
 
     def test_vault_scope_isolation_concurrent_turns_deletion_untrusted_and_shutdown(self) -> None:
         with self.assertRaises(ConfigError):
@@ -4365,6 +4412,24 @@ class CodeFirstScannerTests(unittest.TestCase):
 
 
 class CrossEventSseTests(unittest.TestCase):
+    def test_expected_missing_placeholder_split_across_delta_events(self) -> None:
+        token = "[REDACTED_PROJECT_12345]"
+        literal = "[REDACTED_PROJECT_123]"
+        payloads = [
+            (None, {"choices": [{"index": 0, "delta": {"content": part}}]})
+            for part in (token[:12], token[12:] + literal)
+        ]
+        stream = SSE({}, expected_missing=frozenset({token}))
+        wire = stream(self._encode_sse([*payloads, (None, "[DONE]")])) + stream(b"")
+        observed = "".join(
+            event["choices"][0]["delta"]["content"]
+            for event in self._parse_sse_events(wire)
+            if isinstance(event, dict)
+        )
+        self.assertEqual(observed, token + literal)
+        self.assertEqual(stream.expected_mapping_misses, 1)
+        self.assertEqual(stream.restored_placeholders, 0)
+
     def test_provider_transcripts_are_invariant_under_byte_fragmentation(self) -> None:
         from itertools import pairwise
 

@@ -950,6 +950,7 @@ class FullStackTests(unittest.TestCase):
                 self.assertEqual(report["restoration"], saved["restoration"])
                 self.assertEqual(report["restoration"], {
                     "responses_json": 1, "responses_sse": 1, "placeholders_restored_total": 3,
+                    "expected_mapping_misses_total": 0,
                     "fallbacks": {"decode_error": 0, "sse_abort": 0, "output_limit": 0},
                 })
                 self.assertIn("generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", report["by_endpoint"])
@@ -1071,7 +1072,12 @@ class FullStackTests(unittest.TestCase):
         self.assertIn(CANARY.encode(), response)
         (new_token,) = PLACEHOLDER.findall(json.dumps(services.provider.requests()[-1][1]))
         self.assertNotEqual(new_token, old_token)
-        self.assertNotIn(CANARY, config.stats_file.read_text(encoding="utf-8"))
+        raw_stats = config.stats_file.read_text(encoding="utf-8")
+        self.assertNotIn(CANARY, raw_stats)
+        restoration = json.loads(raw_stats)["restoration"]
+        self.assertEqual(restoration["expected_mapping_misses_total"], 0)
+        for token in (old_token, new_token):
+            self.assertNotIn(token, json.dumps(restoration))
 
     def test_session_vault_isolation_across_concurrent_conversations(self) -> None:
         with running_stack(mode=Mode.DLP_ONLY) as services:
