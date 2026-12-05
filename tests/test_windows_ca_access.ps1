@@ -115,7 +115,7 @@ public static class CaAccessCheck {
 
         $bin = New-Item -ItemType Directory '.build/p1-install/trust-agent'
         $modules = New-Item -ItemType Directory (Join-Path $bin.FullName 'node_modules')
-        'node "%~dp0node_modules\trust-check.js" %*' | Set-Content (Join-Path $bin.FullName 'codex.cmd')
+        'node "%~dp0\node_modules\trust-check.js" %*' | Set-Content (Join-Path $bin.FullName 'codex.cmd')
         @'
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
