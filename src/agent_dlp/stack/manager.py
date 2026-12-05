@@ -864,6 +864,7 @@ def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> Non
     if out["restoration"] is not None:
         count = data["restoration"]["fallbacks"].get("output_limit", 0)
         out["restoration"]["fallbacks"]["output_limit"] = _project_stat(count, int)
+        _project_optional_ints(data["restoration"], out["restoration"], ("expected_mapping_misses_total",))
     if out["vault"] is not None:
         _project_optional_ints(data["vault"], out["vault"], BYTE_BUDGET_FIELDS)
     if out["performance"] is not None:
@@ -919,6 +920,11 @@ def _dlp_details(data: dict[str, Any]) -> list[str]:
             f"  Fallbacks: {fallbacks['decode_error']} decode, {fallbacks['sse_abort']} SSE abort, "
             f"{fallbacks['output_limit']} restoration limits"
         )
+        if misses := restoration.get("expected_mapping_misses_total"):
+            lines.append(
+                f"  {misses} expected mapping misses since startup. Re-send the original input in the active "
+                "session or start a fresh conversation."
+            )
     if performance := data["performance"]:
         latency, cache = performance["scan_latency_ms"], performance["span_cache"]
         lines.append(

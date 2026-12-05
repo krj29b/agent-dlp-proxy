@@ -201,11 +201,13 @@ class Restoration:
     sse_abort: bool = False
     output_limit: bool = False
     usage: UsageSnapshot = EMPTY_USAGE
+    expected_mapping_misses: int = 0
 
     @classmethod
     def from_stream(cls, stream: SSE) -> "Restoration":
         return cls(
             stream.restored_placeholders, stream.decode_fallbacks, stream.aborted, stream.limit_exceeded, stream.usage,
+            stream.expected_mapping_misses,
         )
 
 
@@ -322,6 +324,7 @@ class DLPStats:
             "vault": {},
             "restoration": {
                 "responses_json": 0, "responses_sse": 0, "placeholders_restored_total": 0,
+                "expected_mapping_misses_total": 0,
                 "fallbacks": {"decode_error": 0, "sse_abort": 0, "output_limit": 0},
             },
             "performance": {
@@ -533,6 +536,7 @@ class DLPStats:
                 field = "responses_sse" if mime == "text/event-stream" else "responses_json"
                 stats[field] += 1
                 stats["placeholders_restored_total"] += result.placeholders
+                stats["expected_mapping_misses_total"] += result.expected_mapping_misses
                 stats["fallbacks"]["decode_error"] += result.decode_errors
                 stats["fallbacks"]["output_limit"] += int(result.output_limit)
                 stats["fallbacks"]["sse_abort"] += int(result.sse_abort)
@@ -851,29 +855,49 @@ def _restore_response_body(
     sorted_keys: tuple[str, ...] | None = None,
     max_key_len: int | None = None,
     protocol: StreamProtocol = StreamProtocol.GENERIC,
+    expected_missing: frozenset[str] = frozenset(),
 ) -> tuple[bytes, Restoration]:
     body = _checked_body(raw, encoding)
     if mime == "text/event-stream":
-        stream = SSE(mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys, max_key_len=max_key_len)
+        stream = SSE(
+            mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys,
+            max_key_len=max_key_len, expected_missing=expected_missing,
+        )
         restored = stream.transform(body, final=True)
         if stream.limit_exceeded:
             raise OutputLimit("buffered SSE limit")
         if stream.failed:
             raise MalformedStream(stream.failure_code)
         return restored, Restoration.from_stream(stream)
-    count = ReplacementCount()
+    count = ReplacementCount(expected_missing=expected_missing)
     with restoration_slot(), output_budget(MAX_RESTORED_BYTES):
         parsed = json.loads(body)
         usage = extract_usage(parsed)
         restored = dump(restore_json(parsed, mapping, count=count))
-    return restored, Restoration(placeholders=count.total, usage=usage)
+    return restored, Restoration(placeholders=count.total, usage=usage, expected_mapping_misses=count.missing)
 
 
-def _extract_json_usage(body: bytes) -> UsageSnapshot:
+def _inspect_json(body: bytes, expected_missing: frozenset[str]) -> Restoration:
     try:
-        return extract_usage(json.loads(body))
+        parsed = json.loads(body)
+        count = ReplacementCount(expected_missing=expected_missing)
+        restore_json(parsed, {}, count=count)
+        return Restoration(usage=extract_usage(parsed), expected_mapping_misses=count.missing)
     except (ValueError, TypeError, RecursionError):
-        return UsageSnapshot()
+        return Restoration()
+
+
+async def _inspect_unmapped_response(
+    response: http.Response, expected_missing: frozenset[str],
+) -> Restoration:
+    encoding = message_encoding(response)
+    if encoding != "identity":
+        body = await asyncio.to_thread(_checked_body, response.raw_content, encoding)
+    else:
+        body = response.raw_content or b""
+    if expected_missing and len(body) >= RESPONSE_OFFLOAD_BYTES:
+        return await asyncio.to_thread(_inspect_json, body, expected_missing)
+    return _inspect_json(body, expected_missing)
 
 
 def _finish_stream(response: http.Response | None) -> Restoration:
@@ -1222,12 +1246,23 @@ class DLP:
 
     def _restoration_snapshot(
         self, flow_mapping: Mapping[str, str], *, scope: str | None = DEFAULT_SCOPE,
+        lost: set[str] | None = None,
     ) -> tuple[dict[str, str], tuple[str, ...], int]:
         if self.scanner is not None:
-            return self.scanner.restoration_snapshot(flow_mapping, scope=scope)
+            return self.scanner.restoration_snapshot(flow_mapping, scope=scope, lost=lost)
         copied = dict(flow_mapping)
         sorted_keys = tuple(sorted(copied))
         return copied, sorted_keys, max((len(key) for key in sorted_keys), default=0)
+
+    def _reserve_snapshot(self, mapping: Mapping[str, str], lost: set[str]) -> int:
+        size = mapping_bytes(mapping)
+        if not self._snapshot_budget.reserve(size):
+            raise OutputLimit("restoration snapshot budget")
+        diagnostic_size = sum(len(token.encode()) for token in lost)
+        if diagnostic_size and not self._snapshot_budget.reserve(diagnostic_size):
+            lost.clear()
+            return size
+        return size + diagnostic_size
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         if flow.response is None or content_type(flow.response) != "text/event-stream":
@@ -1237,9 +1272,11 @@ class DLP:
             return
         if flow.id in self.mappings and message_encoding(flow.response) == "identity":
             scope = self._flow_scopes.get(flow.id)
-            mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id], scope=scope)
-            snap_bytes = mapping_bytes(mapping)
-            if not self._snapshot_budget.reserve(snap_bytes):
+            lost: set[str] = set()
+            mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id], scope=scope, lost=lost)
+            try:
+                snap_bytes = self._reserve_snapshot(mapping, lost)
+            except OutputLimit:
                 mapping.clear()
                 flow.metadata[SNAPSHOT_LIMIT_FLOW] = True
                 _write_restoration_error(flow.response, "restoration_limit")
@@ -1247,7 +1284,10 @@ class DLP:
             self._stream_snapshot_bytes[flow.id] = snap_bytes
             flow.response.headers.pop("content-length", None)
             protocol = flow.metadata.get(STREAM_PROTOCOL, StreamProtocol.GENERIC)
-            flow.response.stream = SSE(mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys, max_key_len=max_key_len)
+            flow.response.stream = SSE(
+                mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys,
+                max_key_len=max_key_len, expected_missing=frozenset(lost),
+            )
 
     async def _restore_buffered(
         self,
@@ -1257,15 +1297,18 @@ class DLP:
         sorted_keys: tuple[str, ...],
         max_key_len: int,
         protocol: StreamProtocol,
+        expected_missing: frozenset[str],
     ) -> Restoration:
         encoding = message_encoding(response)
         raw = response.raw_content
         if _should_offload_response(raw, encoding):
             restored, result = await asyncio.to_thread(
-                _restore_response_body, raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol,
+                _restore_response_body, raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing,
             )
         else:
-            restored, result = _restore_response_body(raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol)
+            restored, result = _restore_response_body(
+                raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing,
+            )
         response.headers.pop("content-encoding", None)
         response.content = restored
         return result
@@ -1276,20 +1319,13 @@ class DLP:
         mapping: dict[str, str] = {}
         snap_bytes = 0
         try:
-            mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope)
+            lost: set[str] = set()
+            mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope, lost=lost)
+            snap_bytes = self._reserve_snapshot(mapping, lost)
+            expected_missing = frozenset(lost)
             if not mapping and mime != "text/event-stream":
-                encoding = message_encoding(response)
-                body = (
-                    await asyncio.to_thread(_checked_body, response.raw_content, encoding)
-                    if encoding != "identity"
-                    else (response.raw_content or b"")
-                )
-                return Restoration(usage=_extract_json_usage(body))
-            reserved = mapping_bytes(mapping)
-            if not self._snapshot_budget.reserve(reserved):
-                raise OutputLimit("restoration snapshot budget")
-            snap_bytes = reserved
-            return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len, protocol)
+                return await _inspect_unmapped_response(response, expected_missing)
+            return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing)
         except (ValueError, TypeError, RecursionError) as exc:
             LOG.warning("DLP response restoration failed")
             limited = isinstance(exc, (OutputLimit, RequestTooLarge))
