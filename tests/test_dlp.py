@@ -5339,11 +5339,25 @@ class BenchmarkHarnessTests(unittest.TestCase):
 
 
 class CodingFidelityTests(unittest.TestCase):
+    def test_history_schema_detects_swapped_credentials_after_log_compression(self) -> None:
+        task = next(item for item in TASKS if item.name == "history_schema")
+        body = task.request_body()
+        body["input"] = [body["input"][0], body["input"][-1]]
+        for swap in (False, True):
+            if swap:
+                message = body["input"][0]
+                settings = json.loads(message["content"].removeprefix("settings="))
+                settings["primary"], settings["backup"] = settings["backup"], settings["primary"]
+                message["content"] = "settings=" + json.dumps(settings)
+            _, raw = respond("/v1/responses", body)
+            facts = json.loads(json.loads(raw)["output"][0]["content"][0]["text"])
+            self.assertEqual(grade(task, facts), "fact_mismatch" if swap else "pass")
+
     def test_fixtures_pass_on_direct_loopback(self) -> None:
         with loopback_session(None, responder=respond) as session:
             rows = [run_task(session, task, None) for task in TASKS]
-        self.assertEqual(len(rows), 6)
-        self.assertEqual([row["outcome"] for row in rows], ["pass"] * 6)
+        self.assertIn("history_schema", [row["task"] for row in rows])
+        self.assertEqual([row["outcome"] for row in rows], ["pass"] * len(TASKS))
 
     def test_grader_rejects_unexpected_edits_and_tool_arguments(self) -> None:
         self.assertEqual(grade(TASKS[0], {"edits": [{"path": "../outside.py"}]}), "patch_mismatch")
