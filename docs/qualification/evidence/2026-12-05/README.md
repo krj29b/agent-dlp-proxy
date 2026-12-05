@@ -3,6 +3,7 @@
 | Measurement | Summary | Raw data |
 | --- | --- | --- |
 | DLP-02 end-to-end loopback and memory | [Run report](dlp-02/dlp-02-summary.md) | [Pilot](dlp-02/dlp-02-pilot.json), [DLP-only](dlp-02/dlp-02-dlp-only.json), [combined](dlp-02/dlp-02-combined.json), [fresh combined SSE](dlp-02/dlp-02-combined-sse.json) |
+| DLP-02 request boundary and recovery | [Qualification report and reproduction commands](dlp-02-qualification/README.md) | [DLP-only](dlp-02-qualification/dlp-02-qualification-dlp-only.json), [combined](dlp-02-qualification/dlp-02-qualification-combined.json), [controlled admission](dlp-02-qualification/dlp-02-qualification-admission.json) |
 | DLP-11 accuracy before Polish fixture additions | [Summary](dlp-11/before/accuracy-summary.md) | [JSON](dlp-11/before/accuracy-results.json) |
 | DLP-11 accuracy after Polish fixture additions | [Summary](dlp-11/after/accuracy-summary.md) | [JSON](dlp-11/after/accuracy-results.json) |
 | DLP-11 accuracy with additional international fixtures | [Summary](dlp-11/international/accuracy-summary.md) | [JSON](dlp-11/international/accuracy-results.json) |

@@ -1,0 +1,273 @@
+{
+  "pilot": true,
+  "rss_limit_bytes": 1610612736,
+  "max_seconds": 180,
+  "window_seconds": 15,
+  "windows": 3,
+  "sample_seconds": 0.1,
+  "runs": [
+    {
+      "mode": "dlp-only",
+      "elapsed_seconds": 19.23399999999674,
+      "stop_triggered": false,
+      "baseline": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 0,
+          "capacity": 16384,
+          "entries": 0,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 0,
+          "occupancy_pct": 0.0,
+          "peak_bytes": 0,
+          "reused_total": 0
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 0,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 0,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 0,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 0,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      },
+      "phases": [
+        {
+          "phase": "warmup",
+          "statuses": {
+            "200": 1
+          },
+          "successful": 1,
+          "provider_requests": 1,
+          "provider_unmasked": 0,
+          "latency_ms": {
+            "p50": 78.0,
+            "p95": 78.0
+          },
+          "memory": {
+            "samples": 1,
+            "peak_bytes": 91058176,
+            "low_bytes": 91058176
+          }
+        },
+        {
+          "phase": "sustained-1",
+          "statuses": {
+            "200": 24
+          },
+          "successful": 24,
+          "provider_requests": 24,
+          "provider_unmasked": 0,
+          "latency_ms": {
+            "p50": 1000.0,
+            "p95": 1500.0
+          },
+          "memory": {
+            "samples": 27,
+            "peak_bytes": 108171264,
+            "low_bytes": 93937664
+          },
+          "seconds": 2.9839999999967404,
+          "concurrency": 12,
+          "stats_before_close": {
+            "in_flight": 0,
+            "vault": {
+              "bytes": 3665,
+              "capacity": 212992,
+              "entries": 38,
+              "evictions_total": 0,
+              "max_bytes": 67108864,
+              "minted_total": 38,
+              "occupancy_pct": 0.017841045673076924,
+              "peak_bytes": 3665,
+              "reused_total": 12
+            },
+            "resources": {
+              "inflight_mapping_bytes": 0,
+              "inflight_mapping_limit_bytes": 33554432,
+              "inflight_mapping_peak_bytes": 2076,
+              "overload_rejections": 0,
+              "pending_scan_bytes": 0,
+              "pending_scan_limit_bytes": 33554432,
+              "pending_scan_peak_bytes": 655360,
+              "restoration_snapshot_bytes": 0,
+              "restoration_snapshot_limit_bytes": 33554432,
+              "restoration_snapshot_peak_bytes": 272,
+              "scans_active": 0,
+              "scans_active_limit": 8,
+              "scans_active_peak": 5,
+              "scans_queued": 0,
+              "scans_queued_limit": 16,
+              "scans_queued_peak": 0
+            }
+          }
+        },
+        {
+          "phase": "near-limit-declared",
+          "statuses": {
+            "200": 1
+          },
+          "successful": 1,
+          "provider_requests": 2,
+          "provider_unmasked": 0,
+          "latency_ms": {
+            "p50": 3766.0,
+            "p95": 3766.0
+          },
+          "memory": {
+            "samples": 34,
+            "peak_bytes": 134053888,
+            "low_bytes": 117149696
+          },
+          "body_bytes": 8384512,
+          "duration_seconds": 3.7660000000032596
+        },
+        {
+          "phase": "near-limit-chunked",
+          "statuses": {
+            "200": 1
+          },
+          "successful": 1,
+          "provider_requests": 1,
+          "provider_unmasked": 0,
+          "latency_ms": {
+            "p50": 3813.0,
+            "p95": 3813.0
+          },
+          "memory": {
+            "samples": 35,
+            "peak_bytes": 151232512,
+            "low_bytes": 125685760
+          },
+          "body_bytes": 8384512,
+          "duration_seconds": 3.813000000009197
+        },
+        {
+          "phase": "oversize-declared",
+          "statuses": {
+            "413": 1
+          },
+          "successful": 0,
+          "provider_requests": 0,
+          "provider_unmasked": 0,
+          "latency_ms": {},
+          "memory": {
+            "samples": 1,
+            "peak_bytes": 142843904,
+            "low_bytes": 142843904
+          },
+          "body_bytes": 8388609,
+          "duration_seconds": 0.062000000005355105
+        },
+        {
+          "phase": "oversize-chunked",
+          "statuses": {
+            "413": 1
+          },
+          "successful": 0,
+          "provider_requests": 0,
+          "provider_unmasked": 0,
+          "latency_ms": {},
+          "memory": {
+            "samples": 1,
+            "peak_bytes": 150507520,
+            "low_bytes": 150507520
+          },
+          "body_bytes": 8388609,
+          "duration_seconds": 0.07799999999406282
+        }
+      ],
+      "memory": {
+        "startup": {
+          "samples": 21,
+          "peak_bytes": 90972160,
+          "low_bytes": 15384576
+        },
+        "idle": {
+          "samples": 9,
+          "peak_bytes": 91000832,
+          "low_bytes": 91000832
+        },
+        "warmup": {
+          "samples": 1,
+          "peak_bytes": 91058176,
+          "low_bytes": 91058176
+        },
+        "sustained-1": {
+          "samples": 27,
+          "peak_bytes": 108171264,
+          "low_bytes": 93937664
+        },
+        "near-limit-declared": {
+          "samples": 34,
+          "peak_bytes": 134053888,
+          "low_bytes": 117149696
+        },
+        "near-limit-chunked": {
+          "samples": 35,
+          "peak_bytes": 151232512,
+          "low_bytes": 125685760
+        },
+        "oversize-declared": {
+          "samples": 1,
+          "peak_bytes": 142843904,
+          "low_bytes": 142843904
+        },
+        "oversize-chunked": {
+          "samples": 1,
+          "peak_bytes": 150507520,
+          "low_bytes": 150507520
+        },
+        "recovery": {
+          "samples": 36,
+          "peak_bytes": 142024704,
+          "low_bytes": 142020608
+        }
+      },
+      "recovery_status": "200",
+      "final_stats": {
+        "in_flight": 0,
+        "vault": {
+          "bytes": 0,
+          "capacity": 16384,
+          "entries": 0,
+          "evictions_total": 0,
+          "max_bytes": 67108864,
+          "minted_total": 40,
+          "occupancy_pct": 0.0,
+          "peak_bytes": 3665,
+          "reused_total": 14
+        },
+        "resources": {
+          "inflight_mapping_bytes": 0,
+          "inflight_mapping_limit_bytes": 33554432,
+          "inflight_mapping_peak_bytes": 2076,
+          "overload_rejections": 0,
+          "pending_scan_bytes": 0,
+          "pending_scan_limit_bytes": 33554432,
+          "pending_scan_peak_bytes": 8388609,
+          "restoration_snapshot_bytes": 0,
+          "restoration_snapshot_limit_bytes": 33554432,
+          "restoration_snapshot_peak_bytes": 371,
+          "scans_active": 0,
+          "scans_active_limit": 8,
+          "scans_active_peak": 5,
+          "scans_queued": 0,
+          "scans_queued_limit": 16,
+          "scans_queued_peak": 0
+        }
+      }
+    }
+  ]
+}

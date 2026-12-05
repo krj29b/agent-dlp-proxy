@@ -1,0 +1,97 @@
+"""Verify rejection and recovery with a reduced-budget loopback test fixture."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+import json
+from pathlib import Path
+import runpy
+import ssl
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import time
+from unittest.mock import patch
+
+from tests import test_integration as integration
+
+folder = Path(__file__).resolve().parent
+source = folder / "dlp-02-qualification.py.txt"
+QUAL = runpy.run_path(str(source if source.exists() else folder / "dlp-02-qualification.py"))
+WRAPPER = """
+from tests.test_integration import addons
+
+for addon in addons:
+    addon._admission.max_active = 1
+    addon._admission.max_queued = 1
+    addon._admission.max_pending_bytes = 1024 * 1024
+"""
+
+
+def run():
+    phases = []
+    with TemporaryDirectory() as temp:
+        fixture = Path(temp, "controlled_admission.py")
+        fixture.write_text(WRAPPER, encoding="utf-8")
+        original_services = integration.local_services
+
+        def commands(*args, **kwargs):
+            entries = original_services(*args, **kwargs)
+            for name, _, command in entries:
+                if name == "mitmdump":
+                    command[2] = str(fixture)
+            return entries
+
+        with (
+            patch.object(integration, "local_services", side_effect=commands),
+            integration.running_stack(mode=integration.Mode.DLP_ONLY) as services,
+        ):
+            stop = Event()
+            usage = []
+
+            def sample():
+                maximum = QUAL["RSS_LIMIT"]
+                while not stop.is_set():
+                    observed = sum(QUAL["BASE"]["rss"](services.processes).values())
+                    usage.append(observed)
+                    if observed > maximum:
+                        stop.set()
+                    stop.wait(0.1)
+
+            thread = Thread(target=sample, daemon=True)
+            thread.start()
+            try:
+                context = ssl.create_default_context(cafile=str(services.folder / "ca" / "mitmproxy-ca-cert.pem"))
+                request = partial(QUAL["request"], services, context, 128 * 1024)
+                for window in range(3):
+                    rows = []
+                    started = time.monotonic()
+                    with ThreadPoolExecutor(max_workers=6) as pool:
+                        while time.monotonic() - started < 8 and not stop.is_set():
+                            seed = window * 10000 + len(rows)
+                            rows.extend(pool.map(request, range(seed, seed + 6)))
+                    drained = QUAL["wait_stats"](
+                        services, lambda stats: stats.get("in_flight") == 0
+                        and stats["resources"].get("scans_active") == 0
+                        and stats["resources"].get("scans_queued") == 0,
+                    )
+                    data = QUAL["verification"](services, f"pressure-{window + 1}", rows, None) | {
+                        "seconds": time.monotonic() - started,
+                        "stats": drained,
+                    }
+                    recovery = request(99000 + window)
+                    data["recovery_status"] = recovery[0]
+                    data["recovery"] = QUAL["verification"](services, "recovery", [recovery], None)
+                    phases.append(data)
+                stopped_early = stop.is_set()
+            finally:
+                stop.set()
+                thread.join()
+    return {"working_set_peak_bytes": max(usage, default=0), "stopped_early": stopped_early, "phases": phases}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    outcome = run()
+    args.output.write_text(json.dumps(outcome, indent=2) + "\n", encoding="utf-8")
+    print([(phase["phase"], phase["statuses"], phase["recovery_status"]) for phase in outcome["phases"]])

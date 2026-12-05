@@ -1,0 +1,247 @@
+"""Bounded Windows loopback acceptance run for DLP-02."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from functools import partial
+from io import BytesIO
+import http.client
+import json
+from pathlib import Path
+import runpy
+import ssl
+from threading import Event, Thread
+import time
+from unittest.mock import patch
+
+from agent_dlp.dlp.sse import MAX_BODY
+from tests.test_integration import CANARY, Mode, ProviderHandler, provider_cases, running_stack, stack
+
+ROOT = Path.cwd()
+BASE = runpy.run_path(str(ROOT / "docs/qualification/evidence/2026-12-05/dlp-02/dlp-02-loopback.py.txt"))
+RSS_LIMIT = 1536 * 1024**2
+MAX_SECONDS = 180
+WINDOW_SECONDS = 15
+WINDOWS = 3
+NEAR_LIMIT = MAX_BODY - 4096
+ORIGINAL_POST = ProviderHandler.do_POST
+
+
+def fixture_post(handler):
+    if handler.headers.get("Transfer-Encoding", "").lower() != "chunked":
+        ORIGINAL_POST(handler)
+        return
+    data = bytearray()
+    while True:
+        size = int(handler.rfile.readline(64).partition(b";")[0], 16)
+        if size == 0:
+            break
+        if len(data) + size > MAX_BODY:
+            handler.send_error(413)
+            return
+        data.extend(handler.rfile.read(size))
+        if handler.rfile.read(2) != b"\r\n":
+            handler.send_error(400)
+            return
+    with BytesIO(data) as buffer:
+        original_stream = handler.rfile
+        try:
+            handler.rfile = buffer
+            if "Content-Length" in handler.headers:
+                handler.headers.replace_header("Content-Length", str(len(data)))
+            else:
+                handler.headers["Content-Length"] = str(len(data))
+            ORIGINAL_POST(handler)
+        finally:
+            handler.rfile = original_stream
+
+
+def make_body(length, serial, *, clean=False, transport_padding=False):
+    marker = "" if clean else f"{CANARY}\napi_key = sk-proj-qualification-{serial:012d}-synthetic-fixture\n"
+    case = provider_cases("")[0]
+    case.body["input"] = marker
+    prefix_size = len(json.dumps(case.body, separators=(",", ":")).encode())
+    filler = b"The project fixture exercises normal source scanning. "
+    extra = length - prefix_size
+    if not transport_padding:
+        case.body["input"] += (filler * (extra // len(filler) + 1))[:extra].decode()
+    body = json.dumps(case.body, separators=(",", ":")).encode()
+    if transport_padding:
+        body += b" " * extra
+    assert len(body) == length
+    return case, body
+
+
+def request(services, context, length, serial, *, chunked=False, clean=False, transport_padding=False):
+    case, body = make_body(length, serial, clean=clean, transport_padding=transport_padding)
+    if chunked:
+        data = (body[i:i + 65536] for i in range(0, len(body), 65536))
+    else:
+        data = body
+    connection = http.client.HTTPSConnection("127.0.0.1", services.port, timeout=40, context=context)
+    connection.set_tunnel(case.host, 443, headers={"Proxy-Authorization": services.session.proxy_auth_header()})
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer integration-fixture"}
+    started = time.monotonic()
+    try:
+        connection.request("POST", case.path, data, headers, encode_chunked=chunked)
+        with connection.getresponse() as response:
+            payload = response.read()
+            return str(response.status), (CANARY.encode() in payload) != clean, time.monotonic() - started
+    except (OSError, http.client.HTTPException) as exc:
+        return type(exc).__name__, False, time.monotonic() - started
+    finally:
+        connection.close()
+
+
+def wait_stats(services, predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        data = BASE["read_stats"](services)
+        if data and predicate(data):
+            return data
+        time.sleep(0.1)
+    return BASE["read_stats"](services)
+
+
+def verification(services, name, rows, memory):
+    codes = {}
+    for code, _, _ in rows:
+        codes[code] = codes.get(code, 0) + 1
+    successful = [duration for code, restored, duration in rows if code == "200" and restored]
+    with services.provider.lock:
+        count = len(services.provider.observed)
+        unmasked = sum(CANARY in json.dumps(body) or "sk-proj-qualification-" in json.dumps(body)
+                       for _, body in services.provider.observed)
+        services.provider.observed.clear()
+        services.provider.auth_at_origin.clear()
+    return {
+        "phase": name, "statuses": codes, "successful": len(successful), "provider_requests": count,
+        "provider_unmasked": unmasked, "latency_ms": BASE["summarize"](successful) if successful else {},
+        "memory": memory,
+    }
+
+
+def run(mode, pilot):
+    launched = {}
+    stop, finish = Event(), Event()
+    memory = {}
+    phase = "startup"
+    launch = stack.launch_services
+    start = time.monotonic()
+
+    def intercept_launch(*args, **kwargs):
+        processes = launch(*args, **kwargs)
+        launched.update({name: process for name, _, process in processes})
+        return processes
+
+    def sample():
+        while not finish.is_set():
+            groups = BASE["rss"](launched.copy())
+            total = sum(groups.values())
+            if groups:
+                point = memory.setdefault(phase, {"samples": 0, "peak_bytes": 0, "low_bytes": total})
+                point["samples"] += 1
+                point["peak_bytes"] = max(point["peak_bytes"], total)
+                point["low_bytes"] = min(point["low_bytes"], total)
+            if total > RSS_LIMIT or time.monotonic() - start > MAX_SECONDS:
+                stop.set()
+            finish.wait(0.1)
+
+    sampler = Thread(target=sample, daemon=True)
+    sampler.start()
+    results = []
+    try:
+        with (
+            patch.object(stack, "launch_services", side_effect=intercept_launch),
+            patch.object(ProviderHandler, "do_POST", fixture_post),
+            running_stack(mode=mode) as services,
+        ):
+            context = ssl.create_default_context(cafile=str(services.folder / "ca" / "mitmproxy-ca-cert.pem"))
+            phase = "idle"
+            time.sleep(1)
+            baseline = BASE["read_stats"](services)
+            warm = partial(request, services, context, 16 * 1024)
+            phase = "warmup"
+            results.append(verification(services, phase, [warm(0)], memory.get(phase)))
+            duration = 2 if pilot else WINDOW_SECONDS
+            concurrency = 12 if mode == Mode.DLP_ONLY else 2
+            total_windows = 1 if pilot else WINDOWS
+            for window in range(total_windows):
+                phase = f"sustained-{window + 1}"
+                credentials = [services.open_session() for _ in range(concurrency)]
+                clients = [replace(services, session=session) for session in credentials]
+                tasks = [
+                    partial(request, client, context, 128 * 1024 if mode == Mode.DLP_ONLY else 16 * 1024)
+                    for client in clients
+                ]
+                rows, batches, window_start = [], 0, time.monotonic()
+                with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                    while time.monotonic() - window_start < duration and not stop.is_set():
+                        seed = window * 100000 + batches * concurrency + 100
+                        pending = [pool.submit(task, seed + index) for index, task in enumerate(tasks)]
+                        rows.extend(item.result() for item in pending)
+                        batches += 1
+                        if mode == Mode.COMBINED:
+                            stop.wait(0.9)
+                results.append(verification(services, phase, rows, memory.get(phase)) | {
+                    "seconds": time.monotonic() - window_start, "concurrency": concurrency,
+                    "stats_before_close": BASE["read_stats"](services),
+                })
+                for session in credentials:
+                    services.close_session(session)
+                clean = warm(900000 + window, clean=True)
+                results.append(verification(services, "session-recycle", [clean], None))
+            for name, size, chunked in [
+                ("near-limit-declared", NEAR_LIMIT, False),
+                ("near-limit-chunked", NEAR_LIMIT, True),
+                ("oversize-declared", MAX_BODY + 1, False),
+                ("oversize-chunked", MAX_BODY + 1, True),
+            ]:
+                if stop.is_set():
+                    break
+                phase = name
+                padding = mode == Mode.COMBINED
+                result = request(
+                    services, context, size, len(results) + 800000, chunked=chunked, transport_padding=padding,
+                )
+                results.append(verification(services, phase, [result], memory.get(phase)) | {
+                    "body_bytes": size, "duration_seconds": result[2], "transport_padding": padding,
+                })
+            phase = "recovery"
+            services.close_session(services.session)
+            check_session = services.open_session()
+            check_client = replace(services, session=check_session)
+            recovered = request(check_client, context, 16 * 1024, 999999, clean=True)
+            services.close_session(check_session)
+            final_stats = wait_stats(services, lambda s: s.get("in_flight") == 0 and s["vault"]["bytes"] == 0)
+            time.sleep(4)
+            phase = "shutdown"
+    finally:
+        finish.set()
+        sampler.join()
+    return {
+        "mode": mode.value, "elapsed_seconds": time.monotonic() - start, "stop_triggered": stop.is_set(),
+        "baseline": baseline, "phases": results, "memory": memory, "recovery_status": recovered[0],
+        "final_stats": final_stats,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("dlp-only", "combined"), required=True)
+    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    results = []
+    for index in range(args.runs):
+        result = run(Mode(args.mode), args.pilot)
+        results.append(result)
+        args.output.write_text(json.dumps({
+            "pilot": args.pilot, "rss_limit_bytes": RSS_LIMIT, "max_seconds": MAX_SECONDS,
+            "window_seconds": WINDOW_SECONDS, "windows": WINDOWS, "sample_seconds": 0.1, "runs": results,
+        }, indent=2) + "\n", encoding="utf-8")
+        print(args.mode, index + 1, [(row["phase"], row["statuses"]) for row in result["phases"]], flush=True)
+
+
+if __name__ == "__main__":
+    main()
