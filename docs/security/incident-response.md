@@ -13,6 +13,8 @@
 3. Create a new, empty CA directory with access limited to the account running the proxy. Set `[paths].ca_dir` in `agent-dlp.toml` to the new directory, or set `DLP_CA_DIR` in the environment used to start the proxy. Check the effective setting if the environment already overrides the file.
 4. Start the stack with `agent-dlp start`. mitmproxy generates a new CA and the stack builds the client bundle. Verify the new public certificate has a different fingerprint from the old one and check `agent-dlp status --json` for `READY` and `enabled_on_mapped_routes`. Relaunch agents through `agent-dlp run` so they receive the new bundle. [Runtime settings](../reference/configuration.md#configuring-ports-and-local-paths)
 
+To retire a CA without replacing it, stop the stack and close the agents using its bundle. Remove any manually installed copies of the public certificate from the trust stores that received it. After checking for other mitmproxy users, remove the retired CA files and generated bundle. Restrict any retained key backup to the accounts authorized to hold it and follow your incident retention policy.
+
 ## Recover policy and route packs
 
 1. With the stack stopped, identify the effective config, policy and route-pack paths and any environment overrides. Preserve suspect files in restricted storage. Restore reviewed copies of `agent-dlp.toml`, `dlp-policy.toml` or the explicit policy file, and all referenced TOML route packs from a trusted source.
