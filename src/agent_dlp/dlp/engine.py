@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import secrets
 from threading import Lock
+from time import monotonic
 from typing import Any, Literal
 
 from agent_dlp.dlp.pii import scan_pii
@@ -80,6 +81,9 @@ MAX_SESSION_MAPPINGS = 16384
 MAX_SCOPE_VAULT_BYTES = 16 * 1024 * 1024
 MAX_TOTAL_VAULT_BYTES = 64 * 1024 * 1024
 MAX_VAULT_SCOPES = 256
+MAX_LOST_MAPPINGS = 256
+MAX_LOST_TOKEN_BYTES = 128
+LOST_MAPPING_TTL_SECONDS = 3600
 DEFAULT_SCOPE = "default"
 _HMAC_BYTES = 12
 
@@ -188,6 +192,23 @@ class SessionVault:
         self._minted_total = 0
         self._reused_total = 0
         self._evictions_total = 0
+        self._lost: OrderedDict[str, float] = OrderedDict()
+
+    def _expire_lost(self, now: float) -> None:
+        while self._lost and next(iter(self._lost.values())) <= now:
+            self._lost.popitem(last=False)
+
+    def _remember_loss(self, placeholder: str) -> None:
+        if len(placeholder) > MAX_LOST_TOKEN_BYTES or not TOKEN.fullmatch(placeholder):
+            return
+        if _utf8_len(placeholder) > MAX_LOST_TOKEN_BYTES:
+            return
+        now = monotonic()
+        self._expire_lost(now)
+        self._lost.pop(placeholder, None)
+        self._lost[placeholder] = now + LOST_MAPPING_TTL_SECONDS
+        if len(self._lost) > MAX_LOST_MAPPINGS:
+            self._lost.popitem(last=False)
 
     def _has_collision(
         self,
@@ -225,6 +246,7 @@ class SessionVault:
         freed = self._entry_sizes.pop(token, 0)
         self._bytes = max(0, self._bytes - freed)
         self._evictions_total += 1
+        self._remember_loss(token)
         return freed
 
     def _upsert_entry(self, placeholder: str, original: str) -> bool:
@@ -237,7 +259,9 @@ class SessionVault:
         size = entry_bytes(placeholder, kind, original)
         if size > self.max_bytes:
             self._evictions_total += 1
+            self._remember_loss(placeholder)
             return False
+        self._lost.pop(placeholder, None)
         previous = self._entry_sizes.pop(placeholder, 0)
         if previous:
             self._bytes = max(0, self._bytes - previous)
@@ -290,11 +314,16 @@ class SessionVault:
         return self._snapshot_cache
 
     def snapshot(
-        self, extra: Mapping[str, str] | None = None,
+        self, extra: Mapping[str, str] | None = None, *, lost: set[str] | None = None,
     ) -> tuple[dict[str, str], tuple[str, ...], int]:
         with self._lock:
             base_map, sorted_keys, max_key_len = self._ensure_cache()
             out = base_map.copy()
+            if lost is not None:
+                self._expire_lost(monotonic())
+                lost.update(self._lost.keys() - base_map.keys())
+        if lost is not None and extra:
+            lost.difference_update(extra)
         if not extra:
             return out, sorted_keys, max_key_len
         has_unseen = any(key not in out for key in extra)
@@ -321,6 +350,7 @@ class SessionVault:
         with self._lock:
             self._by_placeholder.clear()
             self._by_value.clear()
+            self._lost.clear()
             self._entry_sizes.clear()
             self._bytes = 0
             self._peak_bytes = 0
@@ -513,30 +543,23 @@ class Scanner:
         with self._vault_lock:
             return [(None, self.vault), *self._vaults.items()]
 
-    def _evict_victim_vault(self, protected: SessionVault) -> tuple[int, SessionVault | None]:
+    def _evict_victim_vault(self, protected: SessionVault) -> int:
         candidates = self._all_vaults()
         ordered = [item for item in candidates if item[1] is not protected] + [
             item for item in candidates if item[1] is protected
         ]
-        for scope_name, candidate in ordered:
+        for _, candidate in ordered:
             freed = candidate.evict_oldest()
-            if not freed:
-                continue
-            if scope_name is not None and len(candidate) == 0:
-                with self._vault_lock:
-                    removed = self._vaults.pop(scope_name, None) if self._vaults.get(scope_name) is candidate else None
-                return freed, removed
-            return freed, None
-        return 0, None
+            if freed:
+                return freed
+        return 0
 
     def _enforce_total_vault_budget(self, protected: SessionVault) -> None:
         total = sum(vault.current_bytes() for _, vault in self._all_vaults())
         with self._vault_lock:
             self._vault_peak_bytes = max(self._vault_peak_bytes, total)
         while total > self.max_total_vault_bytes:
-            freed, removed = self._evict_victim_vault(protected)
-            if removed is not None:
-                self._retire_vault(removed)
+            freed = self._evict_victim_vault(protected)
             if not freed:
                 break
             total = max(0, total - freed)
@@ -551,13 +574,14 @@ class Scanner:
 
     def restoration_snapshot(
         self, extra: Mapping[str, str] | None = None, *, scope: str | None = DEFAULT_SCOPE,
+        lost: set[str] | None = None,
     ) -> tuple[dict[str, str], tuple[str, ...], int]:
         if not scope:
             return _mapping_snapshot(extra)
         vault = self._vault_for(scope, create=False)
         if vault is None:
             return _mapping_snapshot(extra)
-        return vault.snapshot(extra)
+        return vault.snapshot(extra, lost=lost)
 
     def delete_scope(self, scope: str) -> bool:
         with self._vault_lock:
