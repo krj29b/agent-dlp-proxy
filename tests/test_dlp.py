@@ -35,6 +35,7 @@ from mitmproxy.proxy.layers import http as proxy_http
 from mitmproxy.proxy.layers.http._events import RequestData, RequestEndOfMessage, RequestHeaders
 from mitmproxy.proxy.layers.http._hooks import HttpErrorHook, HttpRequestHook
 import psutil
+from ruamel.yaml import YAML
 
 from agent_dlp import cli as agent_dlp
 from agent_dlp import config as runtime_config
@@ -106,6 +107,34 @@ from scripts import quality_gate, repo_map, select_tests
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class SkillPackageTests(unittest.TestCase):
+    def test_manifest_and_invocation_policy(self) -> None:
+        skill = ROOT / "skills" / "agent-dlp"
+        document = (skill / "SKILL.md").read_text(encoding="utf-8")
+        opening, frontmatter, body = document.split("---\n", 2)
+        self.assertEqual(opening, "")
+        self.assertLess(len(document.splitlines()), 150)
+        yaml = YAML(typ="safe")
+        manifest = yaml.load(frontmatter)
+        self.assertEqual(manifest["name"], skill.name)
+        self.assertIs(manifest["disable-model-invocation"], True)
+        self.assertIn("Manual-only", manifest["description"])
+        self.assertIn("explicitly", manifest["description"])
+        policy = yaml.load((skill / "agents" / "openai.yaml").read_text(encoding="utf-8"))
+        self.assertIs(policy["policy"]["allow_implicit_invocation"], False)
+        links = quality_gate.MD_LINK_RE.findall(body)
+        self.assertCountEqual(links, ["references/scanner-contract.md", "references/safe-workflows.md"])
+        for link in links:
+            self.assertTrue((skill / link).is_file())
+
+    def test_skill_is_outside_workspace_discovery(self) -> None:
+        skill = (ROOT / "skills" / "agent-dlp").resolve()
+        for directory in (".agents/skills", ".claude/skills", ".gemini/antigravity/skills"):
+            discovery_root = ROOT / directory
+            self.assertFalse(skill.is_relative_to(discovery_root.resolve()))
+            self.assertFalse((discovery_root / skill.name).exists())
 
 
 class AgentCliTests(unittest.TestCase):
@@ -6027,7 +6056,7 @@ def main(argv: list[str] | None = None) -> int:
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
             TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
-            SessionReportTests,
+            SessionReportTests, SkillPackageTests,
         ))
     if args.with_prose_ner:
         classes.append(ProseNerTests)
