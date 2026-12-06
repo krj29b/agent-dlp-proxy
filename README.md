@@ -42,7 +42,7 @@ agent-dlp status
 With a supported agent already installed and configured for its commercial API-key endpoint, launch it from your project directory:
 
 ```bash
-agent-dlp run codex   # or: agent-dlp run claude
+agent-dlp run codex   # or: agent-dlp run claude / agent-dlp run opencode
 agent-dlp stats --watch
 agent-dlp stop
 ```

@@ -2,7 +2,7 @@
 
 import argparse
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
 import json
@@ -29,6 +29,10 @@ from agent_dlp.proxy.session import SessionCredentials, create_session, delete_s
 NPM_TARGET = re.compile(
     r'(?:^|&)[ \t]*@?"?(?:%_prog%|node(?:\.exe)?)"?[ \t]+(?:%NODE_OPTIONS%[ \t]+)?'
     r'"(?:%dp0%|%~dp0)\\(node_modules\\[^"\r\n]+)"[ \t]+%\*[ \t]*$',
+    re.IGNORECASE | re.MULTILINE,
+)
+OPENCODE_NPM_TARGET = re.compile(
+    r'^@?"(?:%dp0%\\|%~dp0)(node_modules\\@opencode\\cli\\bin\\opencode\.exe)"[ \t]+%\*[ \t]*$',
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -70,7 +74,7 @@ def _parser() -> argparse.ArgumentParser:
         "--save-report", type=Path, metavar="PATH",
         help="Save a JSON session report (proxy deltas, upstream usage, and local agent logs) on exit",
     )
-    run.add_argument("agent", help="Agent CLI name (default: codex, claude)")
+    run.add_argument("agent", help="Agent CLI name (built in: codex, claude, opencode)")
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
     commands.add_parser("stop", help="Stop the stack")
@@ -99,13 +103,20 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _npm_command(shim: Path) -> list[str]:
+def _npm_command(shim: Path, agent: str) -> list[str]:
     # Stdlib subprocess can hand a Windows batch file to cmd.exe implicitly.
     # Resolve the standard npm shim to its Node entry point instead.
     try:
         source = shim.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError):
         return []
+    if agent == "opencode" and (native := OPENCODE_NPM_TARGET.search(source)):
+        target = shim.parent.joinpath(*PureWindowsPath(native[1]).parts)
+        return [str(target)] if target.is_file() else []
+    return _node_command(shim, source)
+
+
+def _node_command(shim: Path, source: str) -> list[str]:
     match = NPM_TARGET.search(source)
     if match is None:
         return []
@@ -128,10 +139,10 @@ def _agent_command(agent: str) -> list[str]:
     if sys.platform != "win32" or path.suffix.lower() == ".exe":
         return [str(path)]
     if path.suffix.lower() == ".cmd":
-        command = _npm_command(path)
+        command = _npm_command(path, agent)
         if command:
             return command
-    raise AgentUnavailable(f"{agent} requires a Windows executable or a standard npm shim with Node.js.")
+    raise AgentUnavailable(f"{agent} requires a Windows executable or a supported npm shim.")
 
 
 def _agent_environment(config: RuntimeConfig, session: SessionCredentials | None = None) -> dict[str, str]:
@@ -205,7 +216,9 @@ def _prepare_run_stack(agent: str, config: RuntimeConfig, *, legacy_wrapper: boo
     command = _agent_command(agent)
     if legacy_wrapper and not config.mode.dlp_enabled:
         raise ConfigError("Legacy safe-* launchers require DLP. Use agent-dlp run for compression-only mode.")
-    with stack.stack_lock():
+    # OpenCode API clients consume stdout as JSON (or use it for the stdio transport).
+    output = redirect_stdout(sys.stderr) if agent == "opencode" else nullcontext()
+    with output, stack.stack_lock():
         stack.ensure(config)
     if not config.ca_bundle.is_file():
         raise RuntimeError("Missing CA bundle. Run agent-dlp start to prepare the stack.")
@@ -244,6 +257,26 @@ def _resolve_skill_args(
     return [argument.format_map(paths) for argument in spec.skill_args]
 
 
+def _opencode_args(arguments: list[str]) -> list[str]:
+    # A shared or remote service would run outside this launch's proxy session.
+    command = None
+    flags = iter(arguments)
+    for argument in flags:
+        if argument == "--":
+            break
+        option, equals, _ = argument.partition("=")
+        if option in {"--server", "--standalone", "--no-standalone", "--service"}:
+            raise ConfigError(f"agent-dlp manages the OpenCode server; omit {option}.")
+        if command is None and not argument.startswith("-"):
+            command = argument
+        elif command is None and not equals and option in {"--log-level", "--completions"}:
+            next(flags, None)
+    if command == "serve":
+        # serve already owns its foreground server and does not accept --standalone.
+        return arguments
+    return ["--standalone", *arguments]
+
+
 def _run_agent(
     agent: str,
     arguments: list[str],
@@ -257,14 +290,17 @@ def _run_agent(
     from agent_dlp.stack import manager as stack
 
     skill_args = _resolve_skill_args(agent, config, with_skill=with_skill, skill_dir=skill_dir)
-    command = _prepare_run_stack(agent, config, legacy_wrapper=legacy_wrapper)
     forwarded = arguments[1:] if not legacy_wrapper and arguments[:1] == ["--"] else arguments
+    launch_args = [*skill_args, *forwarded]
+    if agent == "opencode":
+        launch_args = _opencode_args(launch_args)
+    command = _prepare_run_stack(agent, config, legacy_wrapper=legacy_wrapper)
     started_at = datetime.now(UTC)
     before_stats = _capture_stats_safe(config) if save_report is not None else None
     with _launcher_session(config) as session:
         scope_id = session.scope_id if session is not None else None
         try:
-            child = subprocess.run([*command, *skill_args, *forwarded], env=_agent_environment(config, session), check=False)  # noqa: S603
+            child = subprocess.run([*command, *launch_args], env=_agent_environment(config, session), check=False)  # noqa: S603
         except OSError as exc:
             raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
     exit_code = _child_exit_status(child.returncode)

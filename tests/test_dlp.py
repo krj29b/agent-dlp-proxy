@@ -338,7 +338,7 @@ class AgentCliTests(unittest.TestCase):
             with redirect_stdout(output := StringIO()):
                 self.assertEqual(agent_dlp.main(["--routes-files", str(pack), "config", "show", "--json"]), 0)
             self.assertEqual(json.loads(output.getvalue())["agents"], [
-                {"name": "codex", "skill_args": templates}, {"name": "claude"},
+                {"name": "codex", "skill_args": templates}, {"name": "claude"}, {"name": "opencode"},
             ])
 
     def test_run_skill_errors_before_preparing_stack(self) -> None:
@@ -448,6 +448,47 @@ class AgentCliTests(unittest.TestCase):
             (Path(folder) / "ca-bundle.pem").touch()
             self.assertEqual(agent_dlp.main(["--state-dir", folder, "run", "codex"]), -1073741510)
 
+    def test_opencode_uses_a_private_server(self) -> None:
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(agent_dlp, "_agent_command", return_value=["opencode"]),
+              patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+              patch.object(stack, "format_stats_snapshot", return_value="session stats"),
+              redirect_stderr(StringIO()),
+              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=23)) as launch):
+            (Path(folder) / "ca-bundle.pem").touch()
+            options = ["--state-dir", folder, "run"]
+            forwarded = ["run", "--model", "openai/gpt-4o", "two words"]
+            for wrapper_flags in ([], ["--legacy-wrapper"]):
+                self.assertEqual(agent_dlp.main([*options, *wrapper_flags, "opencode", "--", *forwarded]), 23)
+                self.assertEqual(launch.call_args.args[0], ["opencode", "--standalone", *forwarded])
+                self.assertRegex(launch.call_args.kwargs["env"]["HTTPS_PROXY"], r"^http://dlp-[0-9a-f]{32}:")
+            for option in ("--server", "--server=http://localhost:4096", "--standalone=false", "--no-standalone"):
+                self.assertEqual(agent_dlp.main([*options, "opencode", "--", "run", option]), 2)
+            self.assertEqual(launch.call_count, 2)
+
+    def test_opencode_api_uses_the_correct_server_mode(self) -> None:
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(agent_dlp, "_agent_command", return_value=["opencode"]),
+              patch.multiple(stack, stack_lock=nullcontext, ensure=Mock(side_effect=lambda _: print("stack ready"))),
+              patch.object(stack, "format_stats_snapshot", return_value="session stats"),
+              redirect_stdout(stdout := StringIO()), redirect_stderr(stderr := StringIO()),
+              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
+            (Path(folder) / "ca-bundle.pem").touch()
+            options = ["--state-dir", folder, "run"]
+            api = ["api", "get", "/openapi.json"]
+            for wrapper_flags in ([], ["--legacy-wrapper"]):
+                command = [*options, *wrapper_flags, "opencode", "--"]
+                self.assertEqual(agent_dlp.main([*command, *api]), 0)
+                self.assertEqual(launch.call_args.args[0], ["opencode", "--standalone", *api])
+                serve = ["--log-level", "warn", "serve", "--hostname", "127.0.0.1", "--port", "4096"]
+                self.assertEqual(agent_dlp.main([*command, *serve]), 0)
+                self.assertEqual(launch.call_args.args[0], ["opencode", *serve])
+                self.assertRegex(launch.call_args.kwargs["env"]["HTTPS_PROXY"], r"^http://dlp-[0-9a-f]{32}:")
+                self.assertEqual(agent_dlp.main([*command, *serve, "--service"]), 2)
+            self.assertEqual(launch.call_count, 4)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("stack ready", stderr.getvalue())
+
     def test_windows_npm_shim_uses_direct_node_invocation(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -477,6 +518,22 @@ class AgentCliTests(unittest.TestCase):
                 with self.assertRaises(agent_dlp.AgentUnavailable):
                     agent_dlp._agent_command("codex")
 
+    def test_windows_opencode_npm_shim_uses_native_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shim = root / "opencode.cmd"
+            target = root / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+            target.parent.mkdir(parents=True)
+            shim.write_text('"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe"   %*\n', encoding="utf-8")
+            with patch.object(agent_dlp.sys, "platform", "win32"), patch.object(agent_dlp, "which", return_value=str(shim)):
+                with self.assertRaises(agent_dlp.AgentUnavailable):
+                    agent_dlp._agent_command("opencode")
+                target.touch()
+                self.assertEqual(agent_dlp._agent_command("opencode"), [str(target)])
+                shim.write_text('"%dp0%\\node_modules\\other\\opencode.exe" %*\n', encoding="utf-8")
+                with self.assertRaises(agent_dlp.AgentUnavailable):
+                    agent_dlp._agent_command("opencode")
+
     def test_installed_bash_launchers_preserve_exit_and_arguments(self) -> None:
         bash = which("bash")
         if bash is None:
@@ -493,7 +550,7 @@ class AgentCliTests(unittest.TestCase):
             version = self._check_bash_launcher(bash, root, ["wrapper bin/agent-dlp", "--version"], 0)
             self.assertEqual(version, ["-m", "agent_dlp", "--version"])
             args = ["--", "two words", "zażółć", ""]
-            for agent in ("codex", "claude"):
+            for agent in ("codex", "claude", "opencode"):
                 with self.subTest(agent=agent):
                     lines = self._check_bash_launcher(bash, root, [f"wrapper bin/safe-{agent}", *args], 27)
                     self.assertEqual(lines, ["-m", "agent_dlp", "run", "--legacy-wrapper", agent, "--", *args])
@@ -897,7 +954,8 @@ class RouteRegistryTests(unittest.TestCase):
             self.assertEqual(registry.agents[0].skill_args, ("--root", "{skill_root}", "--dir={skill_dir}", "{skill_file}"))
             registry = load_route_registry([first, second])
             self.assertEqual(registry.agents, (
-                AgentSpec("codex", ("--skill", "{skill_file}")), AgentSpec("claude"), AgentSpec("custom-cli"),
+                AgentSpec("codex", ("--skill", "{skill_file}")), AgentSpec("claude"), AgentSpec("opencode"),
+                AgentSpec("custom-cli"),
             ))
             with patch.dict(os.environ, {SNAPSHOT_ENV: replace(DEFAULT_CONFIG, routes=registry).snapshot()}):
                 self.assertEqual(child_runtime_config().routes, registry)
@@ -1583,10 +1641,10 @@ class LifecycleTests(unittest.TestCase):
             with patch.object(Path, "replace", side_effect=[PermissionError, None]), patch("agent_dlp.stack.state.time.sleep"):
                 write_state(state_file, StackState(config="ok"))
 
-            self.assertEqual(agent_dlp._npm_command(root / "missing.cmd"), [])
+            self.assertEqual(agent_dlp._npm_command(root / "missing.cmd", "codex"), [])
             bad_shim = root / "bad.cmd"
             bad_shim.write_text('"%_prog%" "%dp0%\\node_modules\\..\\evil.js" %*', encoding="utf-8")
-            self.assertEqual(agent_dlp._npm_command(bad_shim), [])
+            self.assertEqual(agent_dlp._npm_command(bad_shim, "codex"), [])
 
             with (
                 redirect_stdout(out := StringIO()),

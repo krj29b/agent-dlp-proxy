@@ -45,7 +45,7 @@ EOF
 }
 
 install_sh_wrapper agent-dlp "$stack_dir/agent-dlp.sh"
-for agent in codex claude; do
+for agent in codex claude opencode; do
     install_sh_wrapper "safe-$agent" "$stack_dir/agent-dlp.sh" run --legacy-wrapper "$agent" --
 done
 install_sh_wrapper safe-ai-stats "$stack_dir/stats.sh"
@@ -90,7 +90,7 @@ if command -v cygpath >/dev/null 2>&1 && command -v powershell.exe >/dev/null 2>
     win_bin="$(cygpath -aw "$bin_dir")"
 
     install_cmd_launcher agent-dlp
-    for agent in codex claude; do
+    for agent in codex claude opencode; do
         install_cmd_launcher "safe-$agent" run --legacy-wrapper "$agent" --
     done
     printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -m agent_dlp.stack.manager stats %%*\r\n' \
@@ -116,4 +116,4 @@ if command -v cygpath >/dev/null 2>&1 && command -v powershell.exe >/dev/null 2>
     fi
 fi
 
-printf 'Installed wrappers in %s: agent-dlp, safe-codex, safe-claude, safe-ai-stats, safe-ai-stop\n' "$bin_dir"
+printf 'Installed wrappers in %s: agent-dlp, safe-codex, safe-claude, safe-opencode, safe-ai-stats, safe-ai-stop\n' "$bin_dir"
