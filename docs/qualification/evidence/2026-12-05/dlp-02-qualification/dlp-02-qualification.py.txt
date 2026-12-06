@@ -22,6 +22,7 @@ RSS_LIMIT = 1536 * 1024**2
 MAX_SECONDS = 180
 WINDOW_SECONDS = 15
 WINDOWS = 3
+COMBINED_BATCH_PAUSE = 0.9
 NEAR_LIMIT = MAX_BODY - 4096
 ORIGINAL_POST = ProviderHandler.do_POST
 
@@ -181,7 +182,7 @@ def run(mode, pilot):
                         rows.extend(item.result() for item in pending)
                         batches += 1
                         if mode == Mode.COMBINED:
-                            stop.wait(0.9)
+                            stop.wait(COMBINED_BATCH_PAUSE)
                 results.append(verification(services, phase, rows, memory.get(phase)) | {
                     "seconds": time.monotonic() - window_start, "concurrency": concurrency,
                     "stats_before_close": BASE["read_stats"](services),

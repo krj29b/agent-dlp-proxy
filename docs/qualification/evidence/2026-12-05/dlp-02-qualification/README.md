@@ -50,3 +50,20 @@ New-Item -ItemType Directory -Force $output | Out-Null
 Copy-Item -LiteralPath "$evidence/dlp-02-qualification-summary.py.txt" -Destination $output
 .venvs/runtime/Scripts/python.exe "$output/dlp-02-qualification-summary.py.txt"
 ```
+
+## December 6 follow-up: production admission and large input
+
+The [follow-up harness](../../../../../benchmarks/dlp02.py) passed locally on Windows 10 build 19045 in DLP-only and combined mode, using application source at `40de6e17995fd736085f7937be88ec0838c9d561` and the working-tree harness. The installed dependency sets matched `constraints/dlp.txt` and `constraints/headroom.txt` at that revision. The runtime used Python 3.12.15 and mitmproxy 12.3.1; combined mode additionally used Python 3.11.17 and Headroom 0.45.0 in the offline fixture.
+
+- In each mode, five 7 MiB requests exercised the default 32 MiB pending-scan budget. The fixture held scans long enough to make them overlap. Four were admitted and restored, the fifth returned HTTP 503 without reaching the provider, and a protected follow-up succeeded. Pending scan bytes peaked at 28 MiB; admission, in-flight mapping, and restoration snapshot counters drained to zero.
+- In combined mode, requests with 256 KiB and 1 MiB of token-bearing JSON restored the synthetic marker and delivered sanitized content to the mock provider. The combined-mode 8 MiB transport boundary probe still uses whitespace padding.
+- The archived pilot was also rerun against that source. In each mode, declared-length and chunked near-limit probes restored their markers, and oversized probes returned HTTP 413.
+
+Run the short follow-up on Linux or macOS with the pinned environments installed:
+
+```sh
+.venvs/runtime/bin/python -m benchmarks.dlp02 --mode dlp-only --pressure --output .build/dlp-02/dlp-only.json
+.venvs/runtime/bin/python -m benchmarks.dlp02 --mode combined --pressure --output .build/dlp-02/combined.json
+```
+
+The [hosted qualification workflow](../../../../../.github/workflows/dlp-02-qualification.yml) runs these checks on macOS and Ubuntu and retains JSON results with the tested revision, constraint hashes, and Python versions. The [first macOS run](https://github.com/krj29b/agent-dlp-proxy/actions/runs/47631923043) passed in both modes. The Ubuntu job also runs the sustained-load harness with three 60-second windows in each of three trials per mode. The short pressure check exercises the default pending-byte rejection path; it does not measure sustained throughput or saturate the separate active-scan and queue limits.
