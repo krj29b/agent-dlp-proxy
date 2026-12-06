@@ -48,6 +48,39 @@ CANARY = "sk-test1234567890abcdefghij"
 OTHER_CANARY = "sk-test2345678901abcdefghij"
 PLACEHOLDER = re.compile(r"\[REDACTED_SECRET_\d+\]")
 
+
+def privacy_markers(original: str) -> tuple[bytes, ...]:
+    return tuple(original.encode(codec) for codec in ("utf-8", "utf-16-le", "utf-16-be"))
+
+
+def inspect_transient_artifact(
+    folder: Path, markers: tuple[bytes, ...], event: str, args: tuple[Any, ...],
+) -> None:
+    # Inspect unlinks and overwritten destinations while the old file still exists.
+    if event == "os.remove":
+        candidate, dir_fd = args
+    elif event == "os.rename":
+        _, candidate, _, dir_fd = args
+    else:
+        return
+    if dir_fd not in (-1, None):
+        return
+    folder = folder.resolve()
+    path = Path(os.fsdecode(candidate)).resolve()
+    if not path.is_relative_to(folder) or not path.is_file():
+        return
+    data = path.read_bytes()
+    if any(marker in data for marker in markers):
+        (folder / "transient-privacy-failure").touch()
+
+
+def install_privacy_check() -> None:
+    if original := os.environ.get("DLP_TEST_PRIVACY_CANARY"):
+        folder = Path(os.environ["DLP_TEST_PRIVACY_DIR"])
+        markers = privacy_markers(original)
+        sys.addaudithook(lambda event, args: inspect_transient_artifact(folder, markers, event, args))
+
+
 def restrict_network(event: str, args: tuple[Any, ...]) -> None:
     if event == "socket.connect" and isinstance(args[1], tuple):
         host = args[1][0]
@@ -66,8 +99,11 @@ def restrict_network(event: str, args: tuple[Any, ...]) -> None:
         raise OSError("Integration subprocess attempted non-loopback networking")
 
 
-HEADROOM_ENTRY = "from typing import Any\nfrom pathlib import Path\nimport json, os, sys\n" + getsource(restrict_network) + """
+HEADROOM_ENTRY = "from typing import Any\nfrom pathlib import Path\nimport json, os, sys\n" + "\n".join(map(getsource, (
+    restrict_network, privacy_markers, inspect_transient_artifact, install_privacy_check,
+))) + """
 sys.addaudithook(restrict_network)
+install_privacy_check()
 import httpx
 from headroom.cli.main import main
 
@@ -167,6 +203,7 @@ class IntegrationDLP(DLP):
 addons: list[IntegrationDLP] = []
 if os.environ.get("DLP_TEST_ADDON") == "1":
     sys.addaudithook(restrict_network)
+    install_privacy_check()
     addons.append(IntegrationDLP(Path(os.environ["DLP_TEST_FOLDER"])))
 
 
@@ -506,7 +543,7 @@ def running_stack(
     responder: Callable[[str, dict[str, Any]], tuple[str, bytes]] | None = None,
     extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
     scanner_failure: bool = False,
-    privacy_dir: Path | None = None,
+    privacy_dir: Path | None = None, privacy_canary: str = "",
 ) -> Iterator[RunningStack]:
     quiet = any((protocol_probe, token_fixture, responder is not None))
     with (
@@ -530,6 +567,8 @@ def running_stack(
                     folder, config, provider.server_port, upstream_timeout_seconds, policy_file=policy_file, host_map=host_map,
                 )
                 configure_fixture(env, invalid_policy=invalid_policy, protocol_probe=protocol_probe, privacy_dir=privacy_dir)
+                if privacy_canary:
+                    env["DLP_TEST_PRIVACY_CANARY"] = privacy_canary
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
                 env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
                 processes = stack.launch_services(
@@ -566,12 +605,33 @@ def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_pro
 
 
 class FullStackTests(unittest.TestCase):
+    def test_transient_artifact_detector_flags_discarded_canaries(self) -> None:
+        original = "AKIA" + secrets.token_hex(8).upper()
+        for event in ("os.remove", "os.rename"):
+            with self.subTest(event=event), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                aliased_folder = folder / ".." / folder.name
+                path = folder / "temporary-file"
+                args = (str(path), -1) if event == "os.remove" else ("replacement", str(path), -1, -1)
+                failure = folder / "transient-privacy-failure"
+                path.write_bytes(b"public fixture")
+                inspect_transient_artifact(aliased_folder, privacy_markers(original), event, args)
+                self.assertFalse(failure.exists())
+                path.write_bytes(original.encode("utf-16-le"))
+                inspect_transient_artifact(aliased_folder, privacy_markers(original), event, args)
+                self.assertTrue(failure.is_file())
+
     def test_diagnostic_artifacts_exclude_original_after_shutdown(self) -> None:
+        for mode in (Mode.DLP_ONLY, Mode.COMBINED):
+            with self.subTest(mode=mode):
+                self._check_diagnostic_artifacts(mode)
+
+    def _check_diagnostic_artifacts(self, mode: Mode) -> None:
         original = "AKIA" + secrets.token_hex(8).upper()
         case = provider_cases(original)[0]
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
-            with running_stack(privacy_dir=folder) as services:
+            with running_stack(mode=mode, privacy_dir=folder, privacy_canary=original) as services:
                 status, restored = services.request(case)
                 self.assertEqual(status, 200)
                 self.assertTrue(original.encode() in restored, "Expected local restoration")
@@ -583,7 +643,8 @@ class FullStackTests(unittest.TestCase):
             self.assertGreater((folder / "failure-trace.txt").stat().st_size, 0)
             for name in services.processes:
                 self.assertTrue((folder / "logs" / f"{name}.log").is_file())
-            markers = [original.encode(codec) for codec in ("utf-8", "utf-16-le", "utf-16-be")]
+            self.assertFalse((folder / "transient-privacy-failure").exists(), "Private marker in a discarded artifact")
+            markers = privacy_markers(original)
             for path in folder.rglob("*"):
                 if path.is_file():
                     data = path.read_bytes()
