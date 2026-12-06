@@ -6,15 +6,27 @@ on:
     paths:
       - .github/workflows/dlp-02-qualification.yml
       - benchmarks/dlp02.py
+      - docs/qualification/evidence/2026-12-05/dlp-02-qualification/*.py.txt
+      - docs/qualification/evidence/2026-12-05/dlp-02/dlp-02-loopback.py.txt
 
 permissions:
   contents: read
 
 jobs:
-  macos-functional:
-    name: DLP-02 functional checks (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 15
+  qualification:
+    name: DLP-02 ${{ matrix.check }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: functional checks (macOS)
+            os: macos-latest
+            timeout: 15
+          - check: sustained-load checks (Linux)
+            os: ubuntu-latest
+            timeout: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,6 +46,7 @@ jobs:
           mkdir -p .build/dlp-02
           git rev-parse HEAD > .build/dlp-02/revision.txt
           shasum -a 256 constraints/dlp.txt constraints/headroom.txt > .build/dlp-02/constraints-sha256.txt
+          uname -smr > .build/dlp-02/platform.txt
           .venvs/runtime/bin/python --version > .build/dlp-02/runtime-python.txt
           .venvs/headroom/bin/python --version > .build/dlp-02/headroom-python.txt
 
@@ -42,9 +55,34 @@ jobs:
           .venvs/runtime/bin/python -m benchmarks.dlp02 --mode dlp-only --pressure --output .build/dlp-02/dlp-only.json
           .venvs/runtime/bin/python -m benchmarks.dlp02 --mode combined --pressure --output .build/dlp-02/combined.json
 
+      - name: Measure and verify sustained loopback load
+        if: runner.os == 'Linux'
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          evidence=docs/qualification/evidence/2026-12-05/dlp-02-qualification
+          out=.build/dlp-02
+          python=.venvs/runtime/bin/python
+          for mode in dlp-only combined; do
+            "$python" - "$evidence/dlp-02-qualification.py.txt" \
+              --mode "$mode" --runs 3 --output "$out/dlp-02-qualification-$mode.json" <<'PY'
+          import runpy
+          import sys
+
+          script = sys.argv.pop(1)
+          main = runpy.run_path(script)["main"]
+          main.__globals__.update(WINDOW_SECONDS=60, MAX_SECONDS=300)
+          main()
+          PY
+          done
+          "$python" "$evidence/dlp-02-admission-check.py.txt" \
+            --output "$out/dlp-02-qualification-admission.json"
+          cp "$evidence/dlp-02-qualification-summary.py.txt" "$out/"
+          "$python" "$out/dlp-02-qualification-summary.py.txt"
+
       - name: Retain qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dlp-02-macos-${{ github.run_attempt }}
+          name: dlp-02-${{ runner.os }}-${{ github.run_attempt }}
           path: .build/dlp-02/
