@@ -71,7 +71,7 @@ jobs:
 
           script = sys.argv.pop(1)
           main = runpy.run_path(script)["main"]
-          main.__globals__.update(WINDOW_SECONDS=60, MAX_SECONDS=300)
+          main.__globals__.update(WINDOW_SECONDS=60, MAX_SECONDS=300, COMBINED_BATCH_PAUSE=2.5)
           main()
           PY
           done
