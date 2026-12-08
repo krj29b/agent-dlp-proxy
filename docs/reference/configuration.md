@@ -60,5 +60,16 @@ Routes match a normalized DNS host and the full request path before the query st
 
 If several rules share the highest priority, they must agree on backend, upstream override, original-path forwarding, Headroom path, and label settings. Equivalent rules are resolved by sorting their configured patterns lexicographically. Conflicting rules return HTTP 503 before forwarding in combined, compression-only, and DLP-only modes. Overlaps between distinct regular expressions are evaluated against the actual request path. Review any custom forwarding origins when approving a route pack.
 
-Run `agent-dlp --routes-files routes.toml config explain-route api.openai.com /v1/responses` to check a route locally. The JSON result lists matching configured definitions in precedence order and shows the selection, if any. An ambiguous result exits with status 2. The diagnostic outputs configured patterns and settings. It omits the supplied request host, path, and query as input fields. Use a representative path without credentials when running the command.
+## Route path patterns
+
+A `path_pattern` is a Python regular expression matched against the whole path. Configuration load accepts only patterns whose matching time stays linear in the path length:
+
+- Repeat (`*`, `+`, `{m,n}`) only a single character, character class, or `\d`, `\w`, `\s` escape. Follow it with a required literal character it cannot match, or end the pattern there. For example, `/deployments/[^/]+/chat` and `/v1/responses.*` are accepted, but `/.+/chat` and `/(a+)+` are not.
+- Make a group optional with `?`. Groups cannot be repeated.
+- Use plain, non-capturing (`(?:...)`), or named (`(?P<name>...)`) groups. Lookarounds, backreferences, inline flags, `^`, and escapes such as `\b` are rejected. `$` is allowed only as the final character.
+- Alternatives and optional parts are limited to 256 combinations per pattern.
+
+On a registered host, the proxy matches at most 2,048 path characters, excluding the query string. A longer path is rejected with HTTP 414 and reason `path_length` instead of being treated as unmapped.
+
+Run `agent-dlp --routes-files routes.toml config explain-route api.openai.com /v1/responses` to check a route locally. The JSON result lists matching configured definitions in precedence order and shows the selection, if any. An `ambiguous` or `path_too_long` result exits with status 2. The diagnostic outputs configured patterns and settings. It omits the supplied request host, path, and query as input fields. Use a representative path without credentials when running the command.
 

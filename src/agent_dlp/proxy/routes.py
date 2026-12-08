@@ -25,6 +25,8 @@ MAX_ROUTE_FILE_BYTES = 256 * 1024
 MAX_ROUTES = 64
 MAX_AGENTS = 32
 MAX_PATH_PATTERN_LEN = 256
+MAX_PATTERN_CHOICES = 256
+MAX_MATCH_PATH_LEN = 2048
 MAX_SKILL_ARGS = 16
 MAX_SKILL_ARG_LEN = 256
 
@@ -34,7 +36,10 @@ HOST_RE = re.compile(
 HEADROOM_PATH_RE = re.compile(r"^/[A-Za-z0-9_./:-]{1,128}$")
 AGENT_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 LABEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
-UNSAFE_REGEX_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?{]|([+*?])\1")
+_QUANTIFIER_RE = re.compile(r"(?:[*+?]|\{(?:\d+|\d*,\d*)\})\??")
+_EXACT_QUANTIFIER_RE = re.compile(r"\{\d+\}\??")
+_GROUP_OPEN_RE = re.compile(r"\((?:\?:|\?P<[A-Za-z_]\w*>)?")
+_CLASS_ESCAPES = frozenset("dDwWsS")
 _BUILTIN_FIXED_LABELS: dict[tuple[str, str], str] = {
     ("api.anthropic.com", "/v1/messages"): "api.anthropic.com/v1/messages",
     ("api.anthropic.com", "/v1/messages/count_tokens"): "api.anthropic.com/v1/messages/count_tokens",
@@ -107,13 +112,149 @@ class RouteError(ValueError):
     """External route or agent configuration is invalid."""
 
 
-class AmbiguousRouteError(RouteError):
+class RouteMatchError(RouteError):
+    """A request on a registered host cannot be routed safely."""
+
+
+class AmbiguousRouteError(RouteMatchError):
     """Matching route definitions disagree at the highest priority."""
+
+
+class RoutePathTooLongError(RouteMatchError):
+    """A request path on a registered host exceeds the matching length limit."""
 
 
 @lru_cache(maxsize=256)
 def _compile_pattern(pattern: str) -> re.Pattern[str]:
     return re.compile(pattern)
+
+
+type _TokenKind = Literal["atom", "open", "close", "alt", "quant", "end"]
+
+
+@dataclass(frozen=True)
+class _Token:
+    kind: _TokenKind
+    text: str
+    literal: str | None = None
+
+
+def _read_escape(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    char = pattern[pos + 1]
+    if char in _CLASS_ESCAPES:
+        return _Token("atom", pattern[pos:pos + 2]), pos + 2
+    if char.isalnum():
+        raise RouteError(f"{field} uses an unsupported escape; only \\d, \\w, \\s, their negations, and escaped punctuation are allowed.")
+    return _Token("atom", pattern[pos:pos + 2], char), pos + 2
+
+
+def _read_class(pattern: str, pos: int) -> tuple[_Token, int]:
+    end = pos + 1
+    end += pattern.startswith("^", end)
+    end += pattern.startswith("]", end)
+    while pattern[end] != "]":
+        end += 2 if pattern[end] == "\\" else 1
+    return _Token("atom", pattern[pos:end + 1]), end + 1
+
+
+def _read_group_open(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    opener = _GROUP_OPEN_RE.match(pattern, pos)
+    if opener is None or (pattern.startswith("(?", pos) and opener.end() == pos + 1):
+        raise RouteError(f"{field} may only use plain, non-capturing, or named groups.")
+    return _Token("open", opener[0]), opener.end()
+
+
+def _read_plain(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    char = pattern[pos]
+    if char == "$" and pos == len(pattern) - 1:
+        return _Token("end", char), pos + 1
+    if char in "^$":
+        raise RouteError(f"{field} may only use '$' as the final character and never '^'.")
+    kinds: dict[str, _TokenKind] = {"(": "open", ")": "close", "|": "alt"}
+    if char in kinds:
+        return _Token(kinds[char], char), pos + 1
+    return _Token("atom", char, None if char == "." else char), pos + 1
+
+
+def _next_token(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    char = pattern[pos]
+    if char == "\\":
+        return _read_escape(pattern, pos, field)
+    if char == "[":
+        return _read_class(pattern, pos)
+    if char == "(":
+        return _read_group_open(pattern, pos, field)
+    if (quantifier := _QUANTIFIER_RE.match(pattern, pos)) is not None:
+        if pattern.startswith("+", quantifier.end()):
+            raise RouteError(f"{field} must not use possessive or stacked quantifiers.")
+        return _Token("quant", quantifier[0]), quantifier.end()
+    return _read_plain(pattern, pos, field)
+
+
+def _tokenize_pattern(pattern: str, field: str) -> list[_Token]:
+    tokens: list[_Token] = []
+    pos = 0
+    while pos < len(pattern):
+        token, pos = _next_token(pattern, pos, field)
+        tokens.append(token)
+    return tokens
+
+
+def _follower_index(tokens: Sequence[_Token], start: int) -> int:
+    """Skip group closes, including optional groups, to the next required token."""
+    pos = start
+    while pos < len(tokens) and tokens[pos].kind == "close":
+        pos += 1
+        if pos < len(tokens) and tokens[pos].kind == "quant" and tokens[pos].text.startswith("?"):
+            pos += 1
+    return pos
+
+
+def _has_disjoint_follower(tokens: Sequence[_Token], start: int, atom: _Token) -> bool:
+    pos = _follower_index(tokens, start)
+    if pos == len(tokens) or tokens[pos].kind == "end":
+        return True
+    follower = tokens[pos]
+    if follower.kind != "atom" or follower.literal is None:
+        return False
+    if pos + 1 < len(tokens) and tokens[pos + 1].kind == "quant":
+        return False
+    return _compile_pattern(atom.text).fullmatch(follower.literal) is None
+
+
+def _quantifier_choices(tokens: Sequence[_Token], index: int, field: str) -> int:
+    target = tokens[index - 1] if index else None
+    if target is None or target.kind not in ("atom", "close"):
+        raise RouteError(f"{field} must not use possessive or stacked quantifiers.")
+    quantifier = tokens[index].text
+    if quantifier.startswith("?"):
+        return 2
+    if target.kind == "close":
+        raise RouteError(f"{field} may only make a group optional with '?', not repeat it.")
+    if _EXACT_QUANTIFIER_RE.fullmatch(quantifier) is None and not _has_disjoint_follower(tokens, index + 1, target):
+        raise RouteError(
+            f"{field} must follow each repeated element with a required literal character it cannot match, "
+            "or end the pattern there (for example '[^/]+/').",
+        )
+    return 1
+
+
+def _check_pattern_safety(pattern: str, field: str) -> None:
+    """Accept only patterns whose backtracking stays linear in the request path length."""
+    tokens = _tokenize_pattern(pattern, field)
+    branches = [1]
+    choices = 1
+    for index, token in enumerate(tokens):
+        if token.kind == "open":
+            branches.append(1)
+        elif token.kind == "alt":
+            branches[-1] += 1
+        elif token.kind == "close":
+            choices *= branches.pop()
+        elif token.kind == "quant":
+            choices *= _quantifier_choices(tokens, index, field)
+    if choices * branches[0] > MAX_PATTERN_CHOICES:
+        raise RouteError(f"{field} has more than {MAX_PATTERN_CHOICES} alternative or optional combinations.")
 
 
 def _is_ip_literal(host: str) -> bool:
@@ -138,12 +279,13 @@ def _validate_host(value: object, field: str) -> str:
 def _validate_path_pattern(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.startswith("/") or len(value) > MAX_PATH_PATTERN_LEN:
         raise RouteError(f"{field} must start with '/' and be at most {MAX_PATH_PATTERN_LEN} characters.")
-    if any(ch in value for ch in "\0\r\n") or UNSAFE_REGEX_RE.search(value):
-        raise RouteError(f"{field} contains disallowed characters or unsafe regex repetition.")
+    if any(ch in value for ch in "\0\r\n"):
+        raise RouteError(f"{field} contains disallowed characters.")
     try:
         _compile_pattern(value)
     except re.error:
         raise RouteError(f"{field} must be a valid regular expression.") from None
+    _check_pattern_safety(value, field)
     return value
 
 
@@ -261,15 +403,18 @@ class RouteRegistry:
     def _matches(self, host: str, path: str) -> list[RouteSpec]:
         normalized_host = host.lower().rstrip(".")
         clean_path = path.split("?", 1)[0]
-        matches = [
-            spec for spec in self.routes
-            if spec.host == normalized_host and spec.compiled().fullmatch(clean_path)
-        ]
+        candidates = [spec for spec in self.routes if spec.host == normalized_host]
+        if candidates and len(clean_path) > MAX_MATCH_PATH_LEN:
+            raise RoutePathTooLongError(f"Request path exceeds the {MAX_MATCH_PATH_LEN}-character route matching limit.")
+        matches = [spec for spec in candidates if spec.compiled().fullmatch(clean_path)]
         return sorted(matches, key=lambda spec: (-spec.priority, spec.path_pattern))
 
     def explain(self, host: str, path: str) -> dict[str, Any]:
         """Describe matching definitions without echoing any request values."""
-        matches = self._matches(host, path)
+        try:
+            matches = self._matches(host, path)
+        except RoutePathTooLongError:
+            return {"outcome": "path_too_long", "selected": None, "matches": []}
         try:
             selected = _select_route(matches)
         except AmbiguousRouteError:

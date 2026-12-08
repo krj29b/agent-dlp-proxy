@@ -377,7 +377,7 @@ def _inspect_config(args: argparse.Namespace, config: RuntimeConfig) -> int:
         return 0
     result = config.routes.explain(args.host, args.path)
     print(json.dumps({"schema_version": 1, "mode": config.mode, **result}, sort_keys=True))
-    return 2 if result["outcome"] == "ambiguous" else 0
+    return 2 if result["outcome"] in ("ambiguous", "path_too_long") else 0
 
 
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:

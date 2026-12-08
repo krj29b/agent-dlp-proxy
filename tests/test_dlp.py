@@ -81,8 +81,10 @@ from agent_dlp.proxy.addon import (
 from agent_dlp.proxy.routes import (
     DEFAULT_ROUTES,
     AgentSpec,
+    MAX_MATCH_PATH_LEN,
     AmbiguousRouteError,
     RouteError,
+    RoutePathTooLongError,
     RouteRegistry,
     RouteSpec,
     load_route_registry,
@@ -1056,6 +1058,90 @@ class RouteRegistryTests(unittest.TestCase):
                         expected_path = "/v1/chat/completions" if priority and mode.uses_headroom else "/v1/responses"
                         self.assertEqual((req.host, req.path), (expected_host, expected_path + "?token=private-query"))
                         addon.done()
+
+    def test_route_patterns_reject_backtracking_risks(self) -> None:
+        accepted = (
+            "/v1/responses.*",
+            "/v1/responses(?:/.*)?",
+            "/backend-api/(?:codex/)?responses(?:/compact)?",
+            "/openai/deployments/[^/]+/chat/completions",
+            "/v1/projects/[^/]+/locations/[^/]+/publishers/google/models/[^/:]+:generateContent",
+            "/v1/(?P<kind>chat|embed)/[0-9a-f]{8}",
+            "/v1/[a-z]+?/x",
+            "/v1/[^/]+$",
+            r"/v1/x\.json",
+            "/v1/{x}",
+        )
+        rejected = (
+            "/(a+)+", "/((a+))+", "/(a|aa)+$", "/(a|a)*$", r"/(\w|\d)+x", "/.*.*.*x", "/.+/chat",
+            "/a?a?a?a?a?a?a?a?a?", "/(?=a)x", r"/(a)\1", r"/\bx", "/(?i)x", "/(?>a+)", "/a++", "/^x", "/x$y",
+            "/(?:ab){2}", "/[a-z]+[0-9]+/", "/[^/]+/?x", "/(?:/[^/]+)?(?:/[^/]+)?",
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            pack = Path(folder) / "routes.toml"
+            for pattern, expect_ok in [*((p, True) for p in accepted), *((p, False) for p in rejected)]:
+                with self.subTest(pattern=pattern):
+                    pack.write_text(
+                        f'schema_version = 1\n[[routes]]\nhost = "gw.example.com"\n'
+                        f"path_pattern = {json.dumps(pattern)}\nbackend = \"openai\"\n",
+                        encoding="utf-8",
+                    )
+                    if expect_ok:
+                        self.assertEqual(load_route_registry([pack]).routes[-1].path_pattern, pattern)
+                    else:
+                        with self.assertRaises(RouteError):
+                            load_route_registry([pack])
+        self.assertEqual(RouteRegistry.from_dict(DEFAULT_ROUTES.to_dict()), DEFAULT_ROUTES)
+
+    def test_accepted_route_patterns_match_adversarial_paths_quickly(self) -> None:
+        specs = tuple(
+            RouteSpec("gw.example.com", pattern, "openai")
+            for pattern in (
+                "/v1/projects/[^/]+/locations/[^/]+/publishers/google/models/[^/:]+:generateContent",
+                "/v1/(?:a|b)?(?:c|d)?/[a-z]+?/x",
+                "/v1/responses(?:/.*)?",
+            )
+        )
+        registry = RouteRegistry(specs)
+        width = MAX_MATCH_PATH_LEN - 64
+        paths = ("/v1/projects/" + "a/" * (width // 2), "/v1/" + "a" * width + "!", "/v1/" + "/a" * (width // 2))
+        started = time.perf_counter()
+        for path in paths:
+            self.assertIsNone(registry.match("gw.example.com", path))
+        self.assertLess(time.perf_counter() - started, 0.5)
+
+    def test_overlong_route_paths_fail_closed_on_registered_hosts(self) -> None:
+        long_path = "/v1/responses/" + "a" * MAX_MATCH_PATH_LEN
+        with self.assertRaises(RoutePathTooLongError):
+            DEFAULT_ROUTES.match("api.openai.com", long_path)
+        self.assertIsNone(DEFAULT_ROUTES.match("unregistered.example", long_path))
+        self.assertEqual(DEFAULT_ROUTES.match("api.openai.com", "/v1/responses?" + "q" * 4096), DEFAULT_ROUTES.routes[1])
+        self.assertEqual(
+            DEFAULT_ROUTES.explain("api.openai.com", long_path),
+            {"outcome": "path_too_long", "selected": None, "matches": []},
+        )
+        with redirect_stdout(output := StringIO()):
+            status = agent_dlp.main(["config", "explain-route", "api.openai.com", long_path])
+        self.assertEqual(status, 2)
+        self.assertEqual(json.loads(output.getvalue())["outcome"], "path_too_long")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for mode in Mode:
+                with self.subTest(mode=mode):
+                    config = replace(DEFAULT_CONFIG, state_dir=root, mode=mode, route_policy=RoutePolicy.COMPATIBLE)
+                    addon = DLP(root / "dlp-stats.json")
+                    with patch.dict(os.environ, {SNAPSHOT_ENV: config.snapshot()}):
+                        addon.running()
+                    flow = FakeFlow(request=FakeRequest(path=long_path + "?token=private-query", content=b'{"input":"x"}'))
+                    addon.requestheaders(cast(HTTPFlow, flow))
+                    self.assertIsNone(flow.response)
+                    asyncio.run(addon.request(cast(HTTPFlow, flow)))
+                    self.assertEqual(flow.response.status_code, 414)
+                    self.assertNotIn(b"private-query", flow.response.content)
+                    self.assertEqual(flow.request.host, "api.openai.com")
+                    if mode.dlp_enabled:
+                        self.assertEqual(addon.stats.data["rejected_by_reason"], {"path_length": 1})
+                    addon.done()
 
     def test_default_registry_snapshot_and_pack_precedence(self) -> None:
         self.assertEqual(RouteRegistry.from_dict(DEFAULT_ROUTES.to_dict()), DEFAULT_ROUTES)
