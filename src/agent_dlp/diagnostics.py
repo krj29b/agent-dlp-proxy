@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse
 from importlib.util import find_spec
 import json
 from pathlib import Path
@@ -18,7 +18,8 @@ if TYPE_CHECKING:
     from tests.test_integration import ProviderCase, RunningStack
 
 
-type Transport = Literal["json", "sse"]
+type Transport = Literal["json", "sse", "sse_chunked_split"]
+PROBE_TRANSPORTS: tuple[Transport, ...] = ("json", "sse", "sse_chunked_split")
 ROUTE_LABEL = "openai.responses"
 SSE_MIME = "text/event-stream"
 JSON_MIME = "application/json"
@@ -104,18 +105,25 @@ def _stream_echo(body: bytes) -> tuple[str, str]:
     return text, value
 
 
+def _read_probe_body(response: HTTPResponse, transport: Transport) -> bytes | None:
+    expected_mime = SSE_MIME if transport in ("sse", "sse_chunked_split") else JSON_MIME
+    mime = (response.getheader("Content-Type") or "").partition(";")[0].strip().lower()
+    if response.status != 200 or mime != expected_mime:
+        return None
+    if transport == "sse_chunked_split" and not response.chunked:
+        return None
+    limit = 64 * 1024
+    body = response.read(limit + 1)
+    return None if len(body) > limit or response.length not in (0, None) else body
+
+
 def _response_echo(services: RunningStack, case: ProviderCase, transport: Transport) -> tuple[str, ...] | None:
-    expected_mime = SSE_MIME if transport == "sse" else JSON_MIME
     try:
         with services.response(case) as response:
-            mime = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
-            if response.status != 200 or mime != expected_mime:
-                return None
-            limit = 64 * 1024
-            body = response.read(limit + 1)
-            if len(body) > limit or response.length not in (0, None):
-                return None
-        if transport == "sse":
+            body = _read_probe_body(response, transport)
+        if body is None:
+            return None
+        if transport in ("sse", "sse_chunked_split"):
             return _stream_echo(body)
         text = json.loads(body)["output"][0]["content"][0]["text"]
         return (text,) if isinstance(text, str) else None
@@ -174,7 +182,10 @@ def _probe_sample(transport: Transport) -> ProviderCase:
     from tests.test_integration import CANARY, ProviderCase, provider_cases
 
     source = provider_cases(CANARY)[0]
-    body = {**source.body, "stream": transport == "sse", "metadata": {PROBE_KEY: True}}
+    metadata: dict[str, object] = {PROBE_KEY: True}
+    if transport == "sse_chunked_split":
+        metadata["scenario"] = "chunked_split"
+    body = {**source.body, "stream": transport in ("sse", "sse_chunked_split"), "metadata": metadata}
     return ProviderCase(source.host, f"{source.path}?probe={PROBE_QUERY}", body)
 
 
@@ -198,7 +209,7 @@ def _protocol_probe(config: RuntimeConfig) -> tuple[list[Diagnostic], list[Route
         from tests.test_integration import running_stack
 
         with running_stack(mode=config.mode, route_policy=config.route_policy, protocol_probe=True) as services:
-            for transport in ("json", "sse"):
+            for transport in PROBE_TRANSPORTS:
                 results.append(probe_route(services, _probe_sample(transport), transport, config.mode))
             if config.mode.dlp_enabled and config.route_policy == RoutePolicy.STRICT:
                 checks.append(_strict_route_probe(services))

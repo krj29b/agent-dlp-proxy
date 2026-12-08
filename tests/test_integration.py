@@ -868,7 +868,7 @@ class FullStackTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertEqual(report["mode"], mode)
         self.assertIs(report["dlp_enabled"], mode.dlp_enabled)
-        self.assertEqual([result["transport"] for result in report["routes"]], ["json", "sse"])
+        self.assertEqual([result["transport"] for result in report["routes"]], ["json", "sse", "sse_chunked_split"])
         for result in report["routes"]:
             self.assertEqual(result["route"], "openai.responses")
             stages = result["stages"]
@@ -1530,6 +1530,13 @@ class FullStackTests(unittest.TestCase):
             self.assertEqual(status, 200, response)
             self.assertIn(b"data: [DONE]", response)
             self._assert_stream(response, CANARY)
+            stats = json.loads((services.folder / "logs" / "dlp-stats.json").read_text(encoding="utf-8"))
+            self.assertEqual(stats["transport"], {
+                "client_http": {"HTTP/1.1": 1},
+                "response_framing": {"chunked": 1},
+                "flow_errors": 0,
+                "disconnect_before_terminal": 0,
+            })
 
 
 if __name__ == "__main__":

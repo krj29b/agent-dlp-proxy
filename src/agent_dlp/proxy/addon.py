@@ -192,6 +192,40 @@ class ScanAdmission:
 
 
 EMPTY_USAGE = UsageSnapshot()
+CLIENT_HTTP_VERSIONS = frozenset({"HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3"})
+
+
+@dataclass(frozen=True)
+class TransportOutcome:
+    response_framing: str = ""
+    flow_error: bool = False
+    disconnect_before_terminal: bool = False
+
+
+EMPTY_TRANSPORT = TransportOutcome()
+
+
+def _client_http_version(request: http.Request) -> str:
+    raw = getattr(request, "http_version", "")
+    if not isinstance(raw, str):
+        return "other"
+    version = raw.strip().upper()
+    if version == "HTTP/2":
+        return "HTTP/2.0"
+    return version if version in CLIENT_HTTP_VERSIONS else "other"
+
+
+def _response_framing(response: http.Response | None) -> str:
+    if response is None:
+        return ""
+    version = getattr(response, "http_version", "")
+    if isinstance(version, str) and version.strip().upper().startswith(("HTTP/2", "HTTP/3")):
+        return "h2"
+    if "chunked" in response.headers.get("transfer-encoding", "").lower():
+        return "chunked"
+    if "content-length" in response.headers:
+        return "content_length"
+    return "eof"
 
 
 @dataclass(frozen=True)
@@ -317,6 +351,12 @@ class DLPStats:
             },
             "resources": {},
             "policy": None,
+            "transport": {
+                "client_http": {},
+                "response_framing": {},
+                "flow_errors": 0,
+                "disconnect_before_terminal": 0,
+            },
             "upstream_usage": {"total": _empty_usage_bucket(), "by_model": {}, "by_session": {}},
             "recent": [],
         }
@@ -326,11 +366,16 @@ class DLPStats:
             self._warned = True
             LOG.warning("DLP could not update local statistics")
 
-    def _apply_request(self, mapping: Mapping[str, str], *, endpoint: str) -> None:
+    def _apply_request(self, mapping: Mapping[str, str], *, endpoint: str, client_http: str = "") -> None:
         counts = count_redactions(mapping)
         total = sum(counts.values())
         self.data["requests"] += 1
         self._apply_endpoint(endpoint, total)
+        if client_http:
+            versions: dict[str, int] = self.data.setdefault(
+                "transport", {"client_http": {}, "response_framing": {}, "flow_errors": 0, "disconnect_before_terminal": 0},
+            )["client_http"]
+            versions[client_http] = versions.get(client_http, 0) + 1
         if total:
             self.data["requests_with_redactions"] += 1
             self.data["redactions_total"] += total
@@ -461,16 +506,18 @@ class DLPStats:
         if staged:
             self._schedule_flush()
 
-    def record_request(self, mapping: Mapping[str, str], *, endpoint: str = "") -> None:
+    def record_request(self, mapping: Mapping[str, str], *, endpoint: str = "", client_http: str = "") -> None:
         with self.lock:
-            self._apply_request(mapping, endpoint=endpoint)
+            self._apply_request(mapping, endpoint=endpoint, client_http=client_http)
             staged = self._stage_snapshot()
         if staged:
             self._flush_pending()
 
-    async def record_request_async(self, mapping: Mapping[str, str], *, endpoint: str = "") -> None:
+    async def record_request_async(
+        self, mapping: Mapping[str, str], *, endpoint: str = "", client_http: str = "",
+    ) -> None:
         with self.lock:
-            self._apply_request(mapping, endpoint=endpoint)
+            self._apply_request(mapping, endpoint=endpoint, client_http=client_http)
             staged = self._stage_snapshot()
         if staged:
             await asyncio.to_thread(self._flush_pending)
@@ -512,7 +559,28 @@ class DLPStats:
         _add_usage_bucket(entry["total"], usage)
         _add_usage_bucket(entry["by_model"].setdefault(model_key, _empty_usage_bucket()), usage)
 
-    def _stage_terminal(self, mime: str, result: Restoration, *, scope: str | None = None) -> bool:
+    def _apply_transport_terminal(self, transport: TransportOutcome) -> None:
+        if not (transport.response_framing or transport.flow_error or transport.disconnect_before_terminal):
+            return
+        block: dict[str, Any] = self.data.setdefault(
+            "transport", {"client_http": {}, "response_framing": {}, "flow_errors": 0, "disconnect_before_terminal": 0},
+        )
+        if transport.response_framing:
+            framing: dict[str, int] = block["response_framing"]
+            framing[transport.response_framing] = framing.get(transport.response_framing, 0) + 1
+        if transport.flow_error:
+            block["flow_errors"] += 1
+        if transport.disconnect_before_terminal:
+            block["disconnect_before_terminal"] += 1
+
+    def _stage_terminal(
+        self,
+        mime: str,
+        result: Restoration,
+        *,
+        scope: str | None = None,
+        transport: TransportOutcome = EMPTY_TRANSPORT,
+    ) -> bool:
         with self.lock:
             if _is_restorable_mime(mime):
                 stats = self.data["restoration"]
@@ -524,12 +592,18 @@ class DLPStats:
                 stats["fallbacks"]["output_limit"] += int(result.output_limit)
                 stats["fallbacks"]["sse_abort"] += int(result.sse_abort)
             self._apply_usage(result.usage, scope=scope)
+            self._apply_transport_terminal(transport)
             return self._stage_snapshot()
 
     async def record_terminal_async(
-        self, mime: str = "", result: Restoration = Restoration(), *, scope: str | None = None,
+        self,
+        mime: str = "",
+        result: Restoration = Restoration(),
+        *,
+        scope: str | None = None,
+        transport: TransportOutcome = EMPTY_TRANSPORT,
     ) -> None:
-        if self._stage_terminal(mime, result, scope=scope):
+        if self._stage_terminal(mime, result, scope=scope, transport=transport):
             await asyncio.to_thread(self._flush_pending)
 
     async def _flush_background(self) -> None:
@@ -541,8 +615,10 @@ class DLPStats:
                 if self._generation == generation:
                     return
 
-    def record_terminal(self, mime: str, result: Restoration) -> None:
-        if self._stage_terminal(mime, result):
+    def record_terminal(
+        self, mime: str, result: Restoration, *, transport: TransportOutcome = EMPTY_TRANSPORT,
+    ) -> None:
+        if self._stage_terminal(mime, result, transport=transport):
             self._schedule_flush()
 
     def _schedule_flush(self) -> None:
@@ -904,11 +980,16 @@ class _SSEStream:
         return (output,) if output else ()
 
 
-def _finish_stream(response: http.Response | None) -> Restoration:
+def _unwrap_stream(response: http.Response | None) -> SSE | None:
     if response is None:
-        return Restoration()
+        return None
     stream = response.stream.inner if isinstance(response.stream, _SSEStream) else response.stream
-    if isinstance(stream, SSE):
+    return stream if isinstance(stream, SSE) else None
+
+
+def _finish_stream(response: http.Response | None) -> Restoration:
+    stream = _unwrap_stream(response)
+    if stream is not None:
         result = Restoration.from_stream(stream)
         stream.clear()
         return result
@@ -1188,7 +1269,7 @@ class DLP:
             mapping.clear()
             await self._fail_protected(flow, 422)
         else:
-            await self.stats.record_request_async(mapping, endpoint=endpoint)
+            await self.stats.record_request_async(mapping, endpoint=endpoint, client_http=_client_http_version(request))
 
     async def _reject(
         self, flow: http.HTTPFlow, outcome: RequestOutcome, status: int, message: bytes, *, reason: str | None = None,
@@ -1367,7 +1448,9 @@ class DLP:
                 flow_mapping.clear()
             if owned:
                 self.stats.end_flow()
-            await self.stats.record_terminal_async(mime, result, scope=flow_scope)
+            await self.stats.record_terminal_async(
+                mime, result, scope=flow_scope, transport=TransportOutcome(response_framing=_response_framing(response)),
+            )
 
     async def _response_result(
         self, response: http.Response, mime: str, mapping: dict[str, str] | None, *, scope: str | None, protocol: StreamProtocol,
@@ -1383,7 +1466,14 @@ class DLP:
         if self._discard_protection(flow) or tracked:
             response = flow.response
             mime = content_type(response) if tracked and response is not None else ""
-            self.stats.record_terminal(mime, _finish_stream(response))
+            stream = _unwrap_stream(response)
+            incomplete = bool(stream is not None and stream.require_terminal and not stream.terminal and not stream.aborted)
+            transport = TransportOutcome(
+                response_framing=_response_framing(response),
+                flow_error=True,
+                disconnect_before_terminal=incomplete,
+            )
+            self.stats.record_terminal(mime, _finish_stream(response), transport=transport)
 
 
 addons = [DLP()]
