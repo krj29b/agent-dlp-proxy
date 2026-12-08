@@ -502,7 +502,7 @@ DEFAULT_ROUTES = RouteRegistry(
         RouteSpec("api.openai.com", _OPENAI_PATH, "openai"),
         RouteSpec("generativelanguage.googleapis.com", _GEMINI_PATH, "google", label_mode="gemini_model"),
     ),
-    agents=(AgentSpec("codex"), AgentSpec("claude")),
+    agents=(AgentSpec("codex"), AgentSpec("claude"), AgentSpec("opencode")),
 )
 
 

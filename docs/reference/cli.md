@@ -9,13 +9,13 @@ Management commands return `0` on success, `1` for a stack or local I/O failure,
 The installer also provides the legacy `safe-*` wrappers. The agent wrappers auto-start the stack, print session statistics to stderr on exit, and leave the stack running:
 
 ```bash
-safe-codex                # or safe-claude from any directory
+safe-codex                # or safe-claude / safe-opencode from any directory
 safe-ai-stats             # session tokens, compression, saved $, DLP counts, and recent redacted tokens
 safe-ai-stats --watch     # live-refreshing dashboard (default 2s; pass e.g. --watch 1)
 safe-ai-stop
 ```
 
-After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed `safe-codex` and `safe-claude` launchers. For a direct PowerShell launch from the checkout, run `& .\.venvs\runtime\Scripts\python.exe -m agent_dlp run codex` or substitute `claude`.
+After updating an existing checkout, rerun `bash ./install-wrappers.sh` with your usual wrapper directory to refresh the installed launchers and add `safe-opencode`. For a direct PowerShell launch from the checkout, run `& .\.venvs\runtime\Scripts\python.exe -m agent_dlp run codex` or substitute `claude` or `opencode`.
 
 You can also use the unified CLI directly from the checkout:
 
@@ -37,6 +37,34 @@ Set-Location "$HOME\agent-dlp-proxy"
 .\.venvs\runtime\Scripts\python.exe -m agent_dlp stats
 .\.venvs\runtime\Scripts\python.exe -m agent_dlp stop
 ```
+
+## OpenCode V2
+
+Install [OpenCode V2](https://opencode.ai/docs/) on `PATH`. The launcher starts a private OpenCode server so model requests inherit the proxy and its CA bundle. Use the launcher for interactive, `mini`, or `run` sessions:
+
+```bash
+agent-dlp run opencode
+agent-dlp run opencode -- run --model openai/gpt-4o "Summarize this project"
+```
+
+Select a model that uses a registered HTTPS API route. The built-in routes cover the direct Anthropic, OpenAI, and Gemini APIs. OpenCode Go/Console, ChatGPT sign-in, and other gateways require their own route configuration. Unregistered hosts may pass through without scanning. For OpenAI, set `providers.openai.settings.transport` to `"http"` in `opencode.jsonc` so requests use the proxy's supported HTTP/SSE path.
+
+### OpenAPI
+
+For an [OpenCode API](https://opencode.ai/docs/api) client that makes multiple requests, keep the server running in the foreground:
+
+```bash
+agent-dlp run opencode -- serve --hostname 127.0.0.1 --port 4096
+```
+
+In another terminal, fetch the OpenAPI document or call the API directly. Use the password printed by `serve` when the client needs authentication; with `curl -u opencode`, curl prompts for it.
+
+```bash
+curl -u opencode http://127.0.0.1:4096/openapi.json
+curl -u opencode http://127.0.0.1:4096/api/info
+```
+
+The local API calls go directly to OpenCode. The server's outbound requests to mapped model endpoints go through the proxy for as long as the launcher is running. For a one-off call with a new private server, use `agent-dlp run opencode -- api get /api/info`.
 
 ## Lifecycle and status
 
@@ -123,6 +151,6 @@ Use `--save-report` before the agent name to write an optional JSON report when 
 agent-dlp run --save-report session-report.json codex
 ```
 
-An existing directory or a path ending with a directory separator selects a timestamped report filename. Otherwise the supplied path is the report filename. The report uses schema version 1 and includes the session metadata, proxy counter deltas, upstream usage and numeric token usage collected from local Codex or Claude JSONL logs during the launch window. Report writing errors are printed to stderr without changing the child's exit status.
+Pass an existing directory to generate a timestamped report filename. Runs that finish in the same second get separate files. An explicit filename is replaced on a successful write. The report uses schema version 1 and includes the session metadata, proxy counter deltas, upstream usage and numeric token usage collected from local Codex/Claude JSONL logs or OpenCode SQLite session records during the launch window. Only recognized public model labels are recorded individually: `_other` combines unrecognized names and `_unknown` denotes a missing name. Report writing errors are printed to stderr without changing the child's exit status.
 
 Proxy deltas and time-window log totals may include overlapping activity. Treat the report as local diagnostic data, review it before sharing, and do not interpret it as exact provider billing. See the [implementation](../../src/agent_dlp/stack/report.py).

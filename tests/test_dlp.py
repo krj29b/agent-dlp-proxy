@@ -338,7 +338,7 @@ class AgentCliTests(unittest.TestCase):
             with redirect_stdout(output := StringIO()):
                 self.assertEqual(agent_dlp.main(["--routes-files", str(pack), "config", "show", "--json"]), 0)
             self.assertEqual(json.loads(output.getvalue())["agents"], [
-                {"name": "codex", "skill_args": templates}, {"name": "claude"},
+                {"name": "codex", "skill_args": templates}, {"name": "claude"}, {"name": "opencode"},
             ])
 
     def test_run_skill_errors_before_preparing_stack(self) -> None:
@@ -448,6 +448,53 @@ class AgentCliTests(unittest.TestCase):
             (Path(folder) / "ca-bundle.pem").touch()
             self.assertEqual(agent_dlp.main(["--state-dir", folder, "run", "codex"]), -1073741510)
 
+    def test_opencode_uses_a_private_server(self) -> None:
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(agent_dlp, "_agent_command", return_value=["opencode"]),
+              patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
+              patch.object(stack, "format_stats_snapshot", return_value="session stats"),
+              redirect_stderr(StringIO()),
+              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=23)) as launch):
+            (Path(folder) / "ca-bundle.pem").touch()
+            options = ["--state-dir", folder, "run"]
+            forwarded = ["run", "--model", "openai/gpt-4o", "two words"]
+            for wrapper_flags in ([], ["--legacy-wrapper"]):
+                self.assertEqual(agent_dlp.main([*options, *wrapper_flags, "opencode", "--", *forwarded]), 23)
+                self.assertEqual(launch.call_args.args[0], ["opencode", "--standalone", *forwarded])
+                self.assertRegex(launch.call_args.kwargs["env"]["HTTPS_PROXY"], r"^http://dlp-[0-9a-f]{32}:")
+            for option in ("--server", "--server=http://localhost:4096", "--standalone=false", "--no-standalone"):
+                self.assertEqual(agent_dlp.main([*options, "opencode", "--", "run", option]), 2)
+            self.assertEqual(launch.call_count, 2)
+
+    def test_opencode_serve_as_an_option_value_still_uses_private_server(self) -> None:
+        for flag in ("--prompt", "-p", "--session", "-s"):
+            with self.subTest(flag=flag):
+                args = [flag, "serve"]
+                self.assertEqual(agent_dlp._opencode_args(args), ["--standalone", *args])
+
+    def test_opencode_api_uses_the_correct_server_mode(self) -> None:
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(agent_dlp, "_agent_command", return_value=["opencode"]),
+              patch.multiple(stack, stack_lock=nullcontext, ensure=Mock(side_effect=lambda _: print("stack ready"))),
+              patch.object(stack, "format_stats_snapshot", return_value="session stats"),
+              redirect_stdout(stdout := StringIO()), redirect_stderr(stderr := StringIO()),
+              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
+            (Path(folder) / "ca-bundle.pem").touch()
+            options = ["--state-dir", folder, "run"]
+            api = ["api", "get", "/openapi.json"]
+            for wrapper_flags in ([], ["--legacy-wrapper"]):
+                command = [*options, *wrapper_flags, "opencode", "--"]
+                self.assertEqual(agent_dlp.main([*command, *api]), 0)
+                self.assertEqual(launch.call_args.args[0], ["opencode", "--standalone", *api])
+                serve = ["--log-level", "warn", "serve", "--hostname", "127.0.0.1", "--port", "4096"]
+                self.assertEqual(agent_dlp.main([*command, *serve]), 0)
+                self.assertEqual(launch.call_args.args[0], ["opencode", *serve])
+                self.assertRegex(launch.call_args.kwargs["env"]["HTTPS_PROXY"], r"^http://dlp-[0-9a-f]{32}:")
+                self.assertEqual(agent_dlp.main([*command, *serve, "--service"]), 2)
+            self.assertEqual(launch.call_count, 4)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("stack ready", stderr.getvalue())
+
     def test_windows_npm_shim_uses_direct_node_invocation(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -477,6 +524,22 @@ class AgentCliTests(unittest.TestCase):
                 with self.assertRaises(agent_dlp.AgentUnavailable):
                     agent_dlp._agent_command("codex")
 
+    def test_windows_opencode_npm_shim_uses_native_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shim = root / "opencode.cmd"
+            target = root / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+            target.parent.mkdir(parents=True)
+            shim.write_text('"%dp0%\\node_modules\\@opencode\\cli\\bin\\opencode.exe"   %*\n', encoding="utf-8")
+            with patch.object(agent_dlp.sys, "platform", "win32"), patch.object(agent_dlp, "which", return_value=str(shim)):
+                with self.assertRaises(agent_dlp.AgentUnavailable):
+                    agent_dlp._agent_command("opencode")
+                target.touch()
+                self.assertEqual(agent_dlp._agent_command("opencode"), [str(target)])
+                shim.write_text('"%dp0%\\node_modules\\other\\opencode.exe" %*\n', encoding="utf-8")
+                with self.assertRaises(agent_dlp.AgentUnavailable):
+                    agent_dlp._agent_command("opencode")
+
     def test_installed_bash_launchers_preserve_exit_and_arguments(self) -> None:
         bash = which("bash")
         if bash is None:
@@ -493,7 +556,7 @@ class AgentCliTests(unittest.TestCase):
             version = self._check_bash_launcher(bash, root, ["wrapper bin/agent-dlp", "--version"], 0)
             self.assertEqual(version, ["-m", "agent_dlp", "--version"])
             args = ["--", "two words", "zażółć", ""]
-            for agent in ("codex", "claude"):
+            for agent in ("codex", "claude", "opencode"):
                 with self.subTest(agent=agent):
                     lines = self._check_bash_launcher(bash, root, [f"wrapper bin/safe-{agent}", *args], 27)
                     self.assertEqual(lines, ["-m", "agent_dlp", "run", "--legacy-wrapper", agent, "--", *args])
@@ -897,7 +960,8 @@ class RouteRegistryTests(unittest.TestCase):
             self.assertEqual(registry.agents[0].skill_args, ("--root", "{skill_root}", "--dir={skill_dir}", "{skill_file}"))
             registry = load_route_registry([first, second])
             self.assertEqual(registry.agents, (
-                AgentSpec("codex", ("--skill", "{skill_file}")), AgentSpec("claude"), AgentSpec("custom-cli"),
+                AgentSpec("codex", ("--skill", "{skill_file}")), AgentSpec("claude"), AgentSpec("opencode"),
+                AgentSpec("custom-cli"),
             ))
             with patch.dict(os.environ, {SNAPSHOT_ENV: replace(DEFAULT_CONFIG, routes=registry).snapshot()}):
                 self.assertEqual(child_runtime_config().routes, registry)
@@ -1583,10 +1647,10 @@ class LifecycleTests(unittest.TestCase):
             with patch.object(Path, "replace", side_effect=[PermissionError, None]), patch("agent_dlp.stack.state.time.sleep"):
                 write_state(state_file, StackState(config="ok"))
 
-            self.assertEqual(agent_dlp._npm_command(root / "missing.cmd"), [])
+            self.assertEqual(agent_dlp._npm_command(root / "missing.cmd", "codex"), [])
             bad_shim = root / "bad.cmd"
             bad_shim.write_text('"%_prog%" "%dp0%\\node_modules\\..\\evil.js" %*', encoding="utf-8")
-            self.assertEqual(agent_dlp._npm_command(bad_shim), [])
+            self.assertEqual(agent_dlp._npm_command(bad_shim, "codex"), [])
 
             with (
                 redirect_stdout(out := StringIO()),
@@ -3773,6 +3837,52 @@ class DlpHookTests(unittest.TestCase):
         self.assertGreaterEqual(metrics["overload_rejections"], 2)
         self.assertEqual(addon.stats.data["blocked_by_status"]["503"], 2)
 
+    def test_scan_admission_cancel_during_handoff(self) -> None:
+        async def scenario(cancel_before_release: bool) -> None:
+            admission = dlp_headroom_addon.ScanAdmission(max_active=1)
+            await admission.acquire(1)
+            first = asyncio.create_task(admission.acquire(2))
+            second = asyncio.create_task(admission.acquire(4))
+            third = asyncio.create_task(admission.acquire(8))
+            await asyncio.sleep(0)
+            if cancel_before_release:
+                first.cancel()
+                admission.release(1)
+            else:
+                admission.release(1)
+                first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            await second
+            self.assertEqual((admission.active, admission.queued, admission.pending_bytes), (1, 1, 12))
+            admission.release(4)
+            await third
+            admission.release(8)
+            self.assertEqual((admission.active, admission.pending_bytes), (0, 0))
+
+        for before in (True, False):
+            asyncio.run(scenario(before))
+
+    def test_optional_response_inspection_is_bounded_and_offloaded(self) -> None:
+        async def scenario() -> None:
+            config = dlp_headroom_addon
+            body = b'{"usage":{"output_tokens":5}}'
+            for encoding in ("identity", "gzip"):
+                for size in (127, 128, 129):
+                    padded = body.ljust(size)
+                    raw = gzip.compress(padded) if encoding == "gzip" else padded
+                    response = dlp_headroom_addon.http.Response.make(200, raw)
+                    response.headers["content-encoding"] = encoding
+                    with (patch.object(config, "MAX_BODY", 128), patch.object(config, "RESPONSE_OFFLOAD_BYTES", 128),
+                          patch.object(asyncio, "to_thread", wraps=asyncio.to_thread) as worker):
+                        result = await config._inspect_unmapped_response(response, frozenset())
+                    self.assertEqual(result.usage.output_tokens, 5 if size <= 128 else 0)
+                    self.assertEqual(worker.await_count, int(encoding == "gzip" or size == 128))
+                    self.assertEqual(response.raw_content, raw)
+                    self.assertEqual(response.headers["content-encoding"], encoding)
+
+        asyncio.run(scenario())
+
     def test_inflight_and_snapshot_budgets_enforce_limits_and_export_sanitized_stats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             stats_path = Path(tmp) / "dlp-stats.json"
@@ -5908,6 +6018,47 @@ class ProseNerTests(unittest.TestCase):
 
 
 class SessionReportTests(unittest.TestCase):
+    def test_private_models_are_grouped_in_stats_and_reports(self) -> None:
+        from datetime import UTC, datetime
+
+        from agent_dlp.dlp.usage import UsageSnapshot
+        from agent_dlp.proxy.addon import Restoration
+        from agent_dlp.stack.report import build_session_report, write_session_report
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            stats_path = root / "dlp-stats.json"
+            stats = DLPStats(stats_path)
+            scope = "b" * 32
+            now = datetime.now(UTC)
+            logs = root / ".claude" / "projects"
+            logs.mkdir(parents=True)
+            names = ("private-deployment-A", "gpt-4o-private-deployment-B")
+            with (logs / "session.jsonl").open("w", encoding="utf-8") as log:
+                for model in names:
+                    usage = UsageSnapshot(model=model, output_tokens=5)
+                    asyncio.run(stats.record_terminal_async("application/json", Restoration(usage=usage), scope=scope))
+                    print(json.dumps({"message": {"model": model, "usage": {"output_tokens": 5}}}), file=log)
+            stats_text = stats_path.read_text(encoding="utf-8")
+            for model in names:
+                self.assertNotIn(model, stats_text)
+            # A pre-upgrade snapshot may still have raw model names.
+            legacy = json.loads(stats_text)
+            upstream = legacy["upstream_usage"]
+            for block in (upstream, upstream["by_session"][scope]):
+                self.assertEqual(block["by_model"]["_other"]["output_tokens"], 10)
+                block["by_model"] = {model: {"calls": 1, "output_tokens": 5} for model in names}
+            after = {"dlp": stack._dlp_report(legacy, 0)}
+            for session in (scope, None):
+                report = build_session_report(agent="claude", mode="combined", scope_id=session, exit_code=0,
+                                              started_at=now, ended_at=now, before_stats=None, after_stats=after, home=root)
+                saved = write_session_report(root, report, agent="claude", ended_at=now).read_text(encoding="utf-8")
+                for model in names:
+                    self.assertNotIn(model, saved)
+                for block in (report["proxy"]["upstream_usage"], report["agent_log"]):
+                    self.assertEqual(block["by_model"]["_other"]["output_tokens"], 10)
+                    self.assertEqual(block["total"]["calls"], 2)
+
     def test_usage_extraction_normalizes_anthropic_openai_and_gemini(self) -> None:
         from agent_dlp.dlp.usage import UsageSnapshot, UsageTracker, extract_usage
 
@@ -6184,11 +6335,105 @@ class SessionReportTests(unittest.TestCase):
             written_dir = write_session_report(out_dir, report, agent="claude", ended_at=ended)
             self.assertEqual(written_dir.name, "claude_20261204_160200.json")
             self.assertEqual(json.loads(written_dir.read_text(encoding="utf-8"))["schema_version"], 1)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                paths = list(pool.map(lambda i: write_session_report(out_dir, {"run": i}, agent="claude", ended_at=ended), (1, 2)))
+            self.assertEqual([json.loads(path.read_text(encoding="utf-8")) for path in paths], [{"run": 1}, {"run": 2}])
+            self.assertEqual(json.loads(written_dir.read_text(encoding="utf-8")), report)
 
             explicit = home / "nested" / "custom.json"
             written_file = write_session_report(explicit, report, agent="claude", ended_at=ended)
             self.assertEqual(written_file, explicit)
             self.assertTrue(explicit.is_file())
+
+    def test_opencode_sqlite_log_usage_respects_window_privacy_and_fallbacks(self) -> None:
+        from datetime import UTC, datetime
+        import sqlite3
+
+        from agent_dlp.stack.report import collect_agent_log_usage
+
+        started = datetime(2026, 12, 4, 16, 0, 0, tzinfo=UTC)
+        ended = datetime(2026, 12, 4, 16, 2, 0, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            # Missing database degrades cleanly to unavailable.
+            missing = collect_agent_log_usage("opencode", started_at=started, ended_at=ended, home=home)
+            self.assertEqual(missing["source"], "unavailable")
+            self.assertEqual(missing["files_matched"], 0)
+            self.assertEqual(missing["total"]["calls"], 0)
+
+            db_path = home / ".local" / "share" / "opencode" / "opencode.db"
+            db_path.parent.mkdir(parents=True)
+            # Corrupt database degrades cleanly to unavailable.
+            db_path.write_text("not a sqlite database", encoding="utf-8")
+            corrupt = collect_agent_log_usage("opencode", started_at=started, ended_at=ended, home=home)
+            self.assertEqual(corrupt["source"], "unavailable")
+            db_path.unlink()
+
+            in_window_ms = int(datetime(2026, 12, 4, 16, 0, 30, tzinfo=UTC).timestamp() * 1000)
+            out_of_window_ms = int(datetime(2026, 12, 4, 15, 0, 0, tzinfo=UTC).timestamp() * 1000)
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("CREATE TABLE session_message (id TEXT PRIMARY KEY, type TEXT, time_created INTEGER, data TEXT)")
+                rows = [
+                    (
+                        "m-old", "assistant", out_of_window_ms,
+                        json.dumps({"model": {"id": "gpt-4o"}, "tokens": {"input": 999, "output": 99, "reasoning": 0, "cache": {"read": 0, "write": 0}}}),
+                    ),
+                    (
+                        "m-user", "user", in_window_ms,
+                        json.dumps({"text": "user prompt without tokens"}),
+                    ),
+                    (
+                        "m-bad-json", "assistant", in_window_ms,
+                        "{not valid json",
+                    ),
+                    (
+                        "m-non-dict", "assistant", in_window_ms,
+                        json.dumps(["unexpected", "list"]),
+                    ),
+                    (
+                        "m-assistant", "assistant", in_window_ms,
+                        json.dumps({
+                            "model": {"id": "gpt-4o", "providerID": "openai"},
+                            "tokens": {"input": 1500, "output": 60, "reasoning": 10, "cache": {"read": 8000, "write": 200}},
+                        }),
+                    ),
+                    (
+                        "m-compaction", "compaction", in_window_ms + 1000,
+                        json.dumps({
+                            "model": {"id": "private-deployment-internal", "providerID": "custom"},
+                            "tokens": {"input": 500, "output": 40, "reasoning": 0, "cache": {"read": 1000, "write": 0}},
+                        }),
+                    ),
+                ]
+                conn.executemany("INSERT INTO session_message VALUES (?, ?, ?, ?)", rows)
+                conn.commit()
+            finally:
+                conn.close()
+
+            usage = collect_agent_log_usage("opencode", started_at=started, ended_at=ended, home=home)
+            self.assertEqual(usage["source"], "opencode_sqlite")
+            self.assertEqual(usage["files_matched"], 1)
+            self.assertEqual(usage["total"]["calls"], 2)
+            self.assertEqual(usage["total"]["uncached_input_tokens"], 2000)
+            self.assertEqual(usage["total"]["cache_read_tokens"], 9000)
+            self.assertEqual(usage["total"]["cache_write_tokens"], 200)
+            self.assertEqual(usage["total"]["output_tokens"], 100)
+            self.assertEqual(usage["total"]["reasoning_tokens"], 10)
+            self.assertEqual(usage["by_model"]["gpt-4o"]["calls"], 1)
+            self.assertEqual(usage["by_model"]["gpt-4o"]["cache_read_tokens"], 8000)
+            self.assertEqual(usage["by_model"]["_other"]["calls"], 1)
+            self.assertNotIn("private-deployment-internal", json.dumps(usage))
+
+            # Respects XDG_DATA_HOME when home is not explicitly overridden.
+            xdg_dir = home / "xdg-data"
+            xdg_db = xdg_dir / "opencode" / "opencode.db"
+            xdg_db.parent.mkdir(parents=True)
+            xdg_db.write_bytes(db_path.read_bytes())
+            with patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg_dir)}):
+                xdg_usage = collect_agent_log_usage("opencode", started_at=started, ended_at=ended)
+            self.assertEqual(xdg_usage["source"], "opencode_sqlite")
+            self.assertEqual(xdg_usage["total"]["calls"], 2)
 
     def test_cli_run_save_report_writes_json_and_preserves_exit_code(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
