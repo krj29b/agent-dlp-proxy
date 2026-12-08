@@ -1,7 +1,7 @@
 """Local HTTP JSON and SSE DLP for explicitly mapped model endpoints."""
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -28,7 +28,7 @@ from agent_dlp.dlp.engine import (
 )
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, MalformedStream, OutputLimit, ReplacementCount, StreamProtocol, dump, output_budget, restoration_slot, restore_json
-from agent_dlp.dlp.usage import UsageSnapshot, extract_usage
+from agent_dlp.dlp.usage import USAGE_FIELDS, UsageSnapshot, extract_usage, telemetry_model
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec
 from agent_dlp.proxy.session import session_exists, verify_proxy_authorization
 
@@ -134,7 +134,7 @@ class ScanAdmission:
         self.pending_bytes = 0
         self.peak_pending_bytes = 0
         self.rejections = 0
-        self._waiters: deque[asyncio.Future[None]] = deque()
+        self._waiters: OrderedDict[asyncio.Future[None], int] = OrderedDict()
 
     @property
     def queued(self) -> int:
@@ -157,32 +157,32 @@ class ScanAdmission:
         self.pending_bytes += raw_bytes
         self.peak_pending_bytes = max(self.peak_pending_bytes, self.pending_bytes)
         waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._waiters.append(waiter)
+        self._waiters[waiter] = raw_bytes
         self.peak_queued = max(self.peak_queued, len(self._waiters))
         try:
             await waiter
         except BaseException:
-            if waiter in self._waiters:
-                self._waiters.remove(waiter)
-                self.pending_bytes = max(0, self.pending_bytes - raw_bytes)
-            else:
+            # Only a successfully resolved future has inherited an active slot.
+            if not waiter.cancelled():
                 self.release(raw_bytes)
+            else:
+                self.pending_bytes -= self._waiters.pop(waiter, 0)
             raise
 
     def release(self, size: int) -> None:
         self.pending_bytes = max(0, self.pending_bytes - max(0, size))
         while self._waiters:
-            waiter = self._waiters.popleft()
+            waiter, queued_bytes = self._waiters.popitem(last=False)
             if not waiter.done():
                 waiter.set_result(None)
                 return
+            self.pending_bytes -= queued_bytes
         self.active = max(0, self.active - 1)
 
     def reset(self) -> None:
-        while self._waiters:
-            waiter = self._waiters.popleft()
-            if not waiter.done():
-                waiter.cancel()
+        for waiter in self._waiters:
+            waiter.cancel()
+        self._waiters.clear()
         self.active = 0
         self.peak_active = 0
         self.peak_queued = 0
@@ -211,19 +211,11 @@ class Restoration:
         )
 
 
-MAX_USAGE_MODELS = 64
 MAX_USAGE_SESSIONS = 32
 
 
 def _empty_usage_bucket() -> dict[str, int]:
-    return {
-        "calls": 0,
-        "uncached_input_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-        "output_tokens": 0,
-        "reasoning_tokens": 0,
-    }
+    return dict.fromkeys(USAGE_FIELDS, 0)
 
 
 def _add_usage_bucket(bucket: dict[str, int], usage: UsageSnapshot) -> None:
@@ -233,14 +225,6 @@ def _add_usage_bucket(bucket: dict[str, int], usage: UsageSnapshot) -> None:
     bucket["cache_write_tokens"] += usage.cache_write_tokens
     bucket["output_tokens"] += usage.output_tokens
     bucket["reasoning_tokens"] += usage.reasoning_tokens
-
-
-def _bounded_model_key(models: dict[str, Any], model: str) -> str:
-    if not model:
-        return "_unknown"
-    if model in models or len(models) < MAX_USAGE_MODELS - int("_other" not in models):
-        return model
-    return "_other"
 
 
 def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
@@ -517,7 +501,7 @@ class DLPStats:
             return
         block = self.data.setdefault("upstream_usage", {"total": _empty_usage_bucket(), "by_model": {}, "by_session": {}})
         _add_usage_bucket(block["total"], usage)
-        model_key = _bounded_model_key(block["by_model"], usage.model)
+        model_key = telemetry_model(usage.model)
         _add_usage_bucket(block["by_model"].setdefault(model_key, _empty_usage_bucket()), usage)
         if not scope or scope == DEFAULT_SCOPE:
             return
@@ -526,8 +510,7 @@ class DLPStats:
             sessions.pop(next(iter(sessions)))
         entry = sessions.setdefault(scope, {"total": _empty_usage_bucket(), "by_model": {}})
         _add_usage_bucket(entry["total"], usage)
-        sess_model = _bounded_model_key(entry["by_model"], usage.model)
-        _add_usage_bucket(entry["by_model"].setdefault(sess_model, _empty_usage_bucket()), usage)
+        _add_usage_bucket(entry["by_model"].setdefault(model_key, _empty_usage_bucket()), usage)
 
     def _stage_terminal(self, mime: str, result: Restoration, *, scope: str | None = None) -> bool:
         with self.lock:
@@ -877,7 +860,12 @@ def _restore_response_body(
     return restored, Restoration(placeholders=count.total, usage=usage, expected_mapping_misses=count.missing)
 
 
-def _inspect_json(body: bytes, expected_missing: frozenset[str]) -> Restoration:
+def _inspect_json(raw: bytes, encoding: str, expected_missing: frozenset[str]) -> Restoration:
+    try:
+        body = _checked_body(raw, encoding)
+    except RequestTooLarge:
+        # Usage inspection is optional when no placeholders need restoring.
+        return Restoration()
     try:
         parsed = json.loads(body)
         count = ReplacementCount(expected_missing=expected_missing)
@@ -891,13 +879,12 @@ async def _inspect_unmapped_response(
     response: http.Response, expected_missing: frozenset[str],
 ) -> Restoration:
     encoding = message_encoding(response)
-    if encoding != "identity":
-        body = await asyncio.to_thread(_checked_body, response.raw_content, encoding)
-    else:
-        body = response.raw_content or b""
-    if expected_missing and len(body) >= RESPONSE_OFFLOAD_BYTES:
-        return await asyncio.to_thread(_inspect_json, body, expected_missing)
-    return _inspect_json(body, expected_missing)
+    raw = response.raw_content or b""
+    if len(raw) > MAX_BODY:
+        return Restoration()
+    if _should_offload_response(raw, encoding):
+        return await asyncio.to_thread(_inspect_json, raw, encoding, expected_missing)
+    return _inspect_json(raw, encoding, expected_missing)
 
 
 def _finish_stream(response: http.Response | None) -> Restoration:

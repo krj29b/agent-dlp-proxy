@@ -151,6 +151,6 @@ Use `--save-report` before the agent name to write an optional JSON report when 
 agent-dlp run --save-report session-report.json codex
 ```
 
-An existing directory or a path ending with a directory separator selects a timestamped report filename. Otherwise the supplied path is the report filename. The report uses schema version 1 and includes the session metadata, proxy counter deltas, upstream usage and numeric token usage collected from local Codex or Claude JSONL logs during the launch window. Report writing errors are printed to stderr without changing the child's exit status.
+Pass an existing directory to generate a timestamped report filename. Runs that finish in the same second get separate files. An explicit filename is replaced on a successful write. The report uses schema version 1 and includes the session metadata, proxy counter deltas, upstream usage and numeric token usage collected from local Codex/Claude JSONL logs or OpenCode SQLite session records during the launch window. Only recognized public model labels are recorded individually: `_other` combines unrecognized names and `_unknown` denotes a missing name. Report writing errors are printed to stderr without changing the child's exit status.
 
 Proxy deltas and time-window log totals may include overlapping activity. Treat the report as local diagnostic data, review it before sharing, and do not interpret it as exact provider billing. See the [implementation](../../src/agent_dlp/stack/report.py).

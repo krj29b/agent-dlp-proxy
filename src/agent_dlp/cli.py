@@ -257,22 +257,28 @@ def _resolve_skill_args(
     return [argument.format_map(paths) for argument in spec.skill_args]
 
 
+def _opencode_foreground_serve(options: Sequence[str]) -> bool:
+    # Only global flags can precede this subcommand. Interactive flags such as
+    # --prompt and -p select the root command even when their value is "serve".
+    flags = iter(options)
+    for argument in flags:
+        option, equals, _ = argument.partition("=")
+        if option in {"--log-level", "--completions"}:
+            if not equals:
+                next(flags, None)
+        elif argument not in {"--help", "-h", "--version", "-v", "--wizard", "--print-logs"}:
+            return argument == "serve"
+    return False
+
+
 def _opencode_args(arguments: list[str]) -> list[str]:
     # A shared or remote service would run outside this launch's proxy session.
-    command = None
-    flags = iter(arguments)
-    for argument in flags:
-        if argument == "--":
-            break
-        option, equals, _ = argument.partition("=")
+    options = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    for argument in options:
+        option = argument.partition("=")[0]
         if option in {"--server", "--standalone", "--no-standalone", "--service"}:
             raise ConfigError(f"agent-dlp manages the OpenCode server; omit {option}.")
-        if command is None and not argument.startswith("-"):
-            command = argument
-        elif command is None and not equals and option in {"--log-level", "--completions"}:
-            next(flags, None)
-    if command == "serve":
-        # serve already owns its foreground server and does not accept --standalone.
+    if _opencode_foreground_serve(options):
         return arguments
     return ["--standalone", *arguments]
 

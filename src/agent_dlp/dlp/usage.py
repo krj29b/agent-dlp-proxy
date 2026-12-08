@@ -5,8 +5,40 @@ from dataclasses import dataclass
 from typing import Any
 
 
+USAGE_FIELDS = (
+    "calls", "uncached_input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens",
+)
+# Exact labels only: custom deployment names can contain confidential identifiers.
+_PUBLIC_MODELS = frozenset({
+    "claude-opus-5-5", "gemini-2.5-flash", "gemini-2.5-pro", "gpt-4o", "gpt-4o-mini", "gpt-6.2-sol",
+})
+
+
+def telemetry_model(model: str) -> str:
+    if not model or model == "_unknown":
+        return "_unknown"
+    return model if model in _PUBLIC_MODELS else "_other"
+
+
 def _nonneg_int(value: Any) -> int:
     return value if type(value) is int and value >= 0 else 0
+
+
+def usage_counts(bucket: object) -> dict[str, int]:
+    fields = bucket if isinstance(bucket, Mapping) else {}
+    return {field: _nonneg_int(fields.get(field)) for field in USAGE_FIELDS}
+
+
+def usage_by_model(models: object) -> dict[str, dict[str, int]]:
+    """Project legacy and current snapshot keys before exposing model breakdowns."""
+    grouped: dict[str, dict[str, int]] = {}
+    if isinstance(models, Mapping):
+        for model, bucket in models.items():
+            if isinstance(model, str) and isinstance(bucket, Mapping):
+                counts = grouped.setdefault(telemetry_model(model), dict.fromkeys(USAGE_FIELDS, 0))
+                for field, value in usage_counts(bucket).items():
+                    counts[field] += value
+    return grouped
 
 
 def _nested_int(mapping: Mapping[str, Any], parent: str, key: str) -> int:

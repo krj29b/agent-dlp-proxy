@@ -22,8 +22,9 @@ from urllib.request import ProxyHandler, build_opener
 
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
+from agent_dlp.dlp.usage import usage_by_model, usage_counts
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
-from agent_dlp.proxy.session import clear_sessions
+from agent_dlp.proxy.session import SCOPE_ID_RE, clear_sessions
 from agent_dlp.stack.ca import protect_ca_directory
 from agent_dlp.stack.state import Phase, StackState, StateError, read_state, write_state
 
@@ -860,6 +861,20 @@ def _project_optional_ints(source: Mapping[str, Any], target: dict[str, Any], ke
             target[key] = _project_stat(source[key], int)
 
 
+def _usage_breakdown(entry: Mapping[str, Any]) -> dict[str, Any]:
+    return {"total": usage_counts(entry.get("total")), "by_model": usage_by_model(entry.get("by_model"))}
+
+
+def _project_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
+    sessions = usage.get("by_session")
+    by_session = {
+        scope: _usage_breakdown(entry)
+        for scope, entry in sessions.items()
+        if isinstance(scope, str) and SCOPE_ID_RE.fullmatch(scope) and isinstance(entry, Mapping)
+    } if isinstance(sessions, Mapping) else {}
+    return {**_usage_breakdown(usage), "by_session": by_session}
+
+
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
     if out["restoration"] is not None:
         count = data["restoration"]["fallbacks"].get("output_limit", 0)
@@ -871,6 +886,8 @@ def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> Non
         _project_optional_ints(data["performance"]["span_cache"], out["performance"]["span_cache"], BYTE_BUDGET_FIELDS)
     resources = data.get("resources")
     out["resources"] = _project_stat(resources, RESOURCE_FIELDS) if resources else None
+    if isinstance(usage := data.get("upstream_usage"), Mapping):
+        out["upstream_usage"] = _project_usage(usage)
 
 
 def _dlp_extensions(data: dict[str, Any]) -> dict[str, Any]:

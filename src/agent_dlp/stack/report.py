@@ -1,25 +1,20 @@
 """Per-session proxy delta reporting and local agent usage log cross-checks."""
 
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
+import os
 from pathlib import Path
+import sqlite3
 from tempfile import NamedTemporaryFile
 from typing import Any
 
-from agent_dlp.dlp.usage import UsageSnapshot, extract_usage
+from agent_dlp.dlp.usage import USAGE_FIELDS, UsageSnapshot, extract_usage, telemetry_model, usage_by_model
 
 
 REPORT_SCHEMA_VERSION = 1
 MAX_SCAN_LOG_FILES = 32
-USAGE_FIELDS = (
-    "calls",
-    "uncached_input_tokens",
-    "cache_read_tokens",
-    "cache_write_tokens",
-    "output_tokens",
-    "reasoning_tokens",
-)
 
 
 def _as_int(value: Any) -> int:
@@ -179,12 +174,11 @@ def _session_upstream_usage(curr: Mapping[str, Any] | None, scope_id: str | None
     entry = sessions.get(scope_id)
     if not isinstance(entry, Mapping):
         return None
-    raw_models = entry.get("by_model", {})
+    raw_models = usage_by_model(entry.get("by_model"))
     by_model = {
         str(model): _enrich_bucket(bucket)
         for model, bucket in sorted(raw_models.items())
-        if isinstance(bucket, Mapping)
-    } if isinstance(raw_models, Mapping) else {}
+    }
     raw_total = entry.get("total")
     return {
         "scope": "session",
@@ -194,16 +188,11 @@ def _session_upstream_usage(curr: Mapping[str, Any] | None, scope_id: str | None
 
 
 def _delta_model_usage(prev: Mapping[str, Any] | None, curr: Mapping[str, Any] | None) -> dict[str, dict[str, int | float]]:
-    curr_models = curr.get("by_model") if isinstance(curr, Mapping) else None
-    if not isinstance(curr_models, Mapping):
-        return {}
-    prev_models = prev.get("by_model") if isinstance(prev, Mapping) else None
+    curr_models = usage_by_model(curr.get("by_model")) if isinstance(curr, Mapping) else {}
+    prev_models = usage_by_model(prev.get("by_model")) if isinstance(prev, Mapping) else {}
     by_model: dict[str, dict[str, int | float]] = {}
     for model, bucket in sorted(curr_models.items()):
-        if not isinstance(bucket, Mapping):
-            continue
-        prev_bucket = prev_models.get(model) if isinstance(prev_models, Mapping) else None
-        diff = _diff_bucket(prev_bucket, bucket)
+        diff = _diff_bucket(prev_models.get(model), bucket)
         if diff["calls"]:
             by_model[str(model)] = diff
     return by_model
@@ -287,7 +276,7 @@ def _aggregate_snapshots(snapshots: Iterable[UsageSnapshot]) -> tuple[dict[str, 
         if not snap.has_tokens:
             continue
         _add_snapshot(total, snap)
-        model_key = snap.model or "_unknown"
+        model_key = telemetry_model(snap.model)
         _add_snapshot(by_model_raw.setdefault(model_key, _empty_bucket()), snap)
     by_model = {model: _enrich_bucket(bucket) for model, bucket in sorted(by_model_raw.items())}
     return _enrich_bucket(total), by_model
@@ -406,15 +395,88 @@ def _collect_codex_log_usage(home: Path, *, started_at: datetime, ended_at: date
     }
 
 
+def _opencode_db_path(home: Path | None) -> Path:
+    if home is not None:
+        return home / ".local" / "share" / "opencode" / "opencode.db"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    data_root = Path(xdg_data).expanduser() if xdg_data else Path.home() / ".local" / "share"
+    return data_root / "opencode" / "opencode.db"
+
+
+def _opencode_record_usage(record: Mapping[str, Any]) -> UsageSnapshot:
+    tokens = record.get("tokens")
+    if not isinstance(tokens, Mapping):
+        return UsageSnapshot()
+    cache = tokens.get("cache")
+    cache_map = cache if isinstance(cache, Mapping) else {}
+    raw_model = record.get("model")
+    model_id = raw_model.get("id") if isinstance(raw_model, Mapping) else raw_model
+    model = model_id if isinstance(model_id, str) else ""
+    return UsageSnapshot(
+        model=model,
+        uncached_input_tokens=max(0, _as_int(tokens.get("input", 0))),
+        cache_read_tokens=max(0, _as_int(cache_map.get("read", 0))),
+        cache_write_tokens=max(0, _as_int(cache_map.get("write", 0))),
+        output_tokens=max(0, _as_int(tokens.get("output", 0))),
+        reasoning_tokens=max(0, _as_int(tokens.get("reasoning", 0))),
+    )
+
+
+def _parse_opencode_row(raw_data: Any) -> UsageSnapshot | None:
+    if not isinstance(raw_data, str) or not raw_data:
+        return None
+    try:
+        record = json.loads(raw_data)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(record, Mapping):
+        return None
+    snap = _opencode_record_usage(record)
+    return snap if snap.has_tokens else None
+
+
+def _opencode_db_snapshots(db_path: Path, *, started_at: datetime, ended_at: datetime) -> list[UsageSnapshot]:
+    if not db_path.is_file():
+        return []
+    start_ms = int((started_at - timedelta(seconds=2)).timestamp() * 1000)
+    end_ms = int((ended_at + timedelta(seconds=5)).timestamp() * 1000)
+    snapshots: list[UsageSnapshot] = []
+    try:
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
+            rows = conn.execute(
+                "SELECT data FROM session_message WHERE time_created BETWEEN ? AND ?",
+                (start_ms, end_ms),
+            )
+            for (raw_data,) in rows:
+                if (snap := _parse_opencode_row(raw_data)) is not None:
+                    snapshots.append(snap)
+    except (OSError, sqlite3.Error):
+        return []
+    return snapshots
+
+
+def _collect_opencode_log_usage(db_path: Path, *, started_at: datetime, ended_at: datetime) -> dict[str, Any]:
+    snapshots = _opencode_db_snapshots(db_path, started_at=started_at, ended_at=ended_at)
+    total, by_model = _aggregate_snapshots(snapshots)
+    return {
+        "source": "opencode_sqlite" if snapshots else "unavailable",
+        "files_matched": 1 if snapshots else 0,
+        "total": total,
+        "by_model": by_model,
+    }
+
+
 def collect_agent_log_usage(
     agent: str, *, started_at: datetime, ended_at: datetime, home: Path | None = None,
 ) -> dict[str, Any]:
-    """Read numeric token usage from local agent JSONL logs for the session window."""
+    """Read numeric token usage from local agent logs or databases for the session window."""
     base_home = home if home is not None else Path.home()
     if agent == "claude":
         return _collect_claude_log_usage(base_home, started_at=started_at, ended_at=ended_at)
     if agent == "codex":
         return _collect_codex_log_usage(base_home, started_at=started_at, ended_at=ended_at)
+    if agent == "opencode":
+        return _collect_opencode_log_usage(_opencode_db_path(home), started_at=started_at, ended_at=ended_at)
     return {
         "source": "unsupported",
         "files_matched": 0,
@@ -461,29 +523,42 @@ def build_session_report(
     }
 
 
-def resolve_report_path(target: Path, *, agent: str, ended_at: datetime) -> Path:
-    """Resolve a target file or directory path into the final JSON report file path."""
-    if target.is_dir() or str(target).endswith(("/", "\\")):
-        stamp = ended_at.astimezone(UTC).strftime("%Y%m%d_%H%M%S")
-        return target / f"{agent}_{stamp}.json"
-    return target
+def _publish_directory_report(temporary: Path, directory: Path, stem: str) -> Path:
+    index = 0
+    while True:
+        name = f"{stem}_{index}.json" if index else f"{stem}.json"
+        index += 1
+        destination = directory / name
+        reservation = directory / f".{name}.lock"
+        try:
+            reservation.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            continue
+        try:
+            if not destination.exists():
+                return temporary.replace(destination)
+        finally:
+            reservation.unlink()
 
 
 def write_session_report(target: Path, report: Mapping[str, Any], *, agent: str, ended_at: datetime) -> Path:
     """Atomically persist a session report to disk and return the written path."""
-    destination = resolve_report_path(target, agent=agent, ended_at=ended_at)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    directory_target = target.is_dir()
+    directory = target if directory_target else target.parent
+    directory.mkdir(parents=True, exist_ok=True)
     body = json.dumps(report, indent=2, sort_keys=True) + "\n"
     temporary: Path | None = None
     try:
         with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=destination.parent,
-            prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+            mode="w", encoding="utf-8", dir=directory,
+            prefix=".report.", suffix=".tmp", delete=False,
         ) as handle:
             temporary = Path(handle.name)
             handle.write(body)
-        temporary.replace(destination)
+        if directory_target:
+            stamp = ended_at.astimezone(UTC).strftime("%Y%m%d_%H%M%S")
+            return _publish_directory_report(temporary, directory, f"{agent}_{stamp}")
+        return temporary.replace(target)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    return destination
