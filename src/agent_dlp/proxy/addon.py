@@ -29,7 +29,7 @@ from agent_dlp.dlp.engine import (
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, MalformedStream, OutputLimit, ReplacementCount, StreamProtocol, dump, output_budget, restoration_slot, restore_json
 from agent_dlp.dlp.usage import USAGE_FIELDS, UsageSnapshot, extract_usage, telemetry_model
-from agent_dlp.proxy.routes import DEFAULT_ROUTES, AmbiguousRouteError, RouteRegistry, RouteSpec
+from agent_dlp.proxy.routes import DEFAULT_ROUTES, RouteMatchError, RoutePathTooLongError, RouteRegistry, RouteSpec
 from agent_dlp.proxy.session import session_exists, verify_proxy_authorization
 
 
@@ -1066,8 +1066,8 @@ class DLP:
         request = flow.request
         try:
             port = route(request.host, request.path, self.config, self.routes)
-        except AmbiguousRouteError:
-            return  # The request hook reports the routing conflict.
+        except RouteMatchError:
+            return  # The request hook rejects requests that cannot be routed safely.
         if port is None:
             if _unmapped_outcome(request.host, self.config, self.routes) == RequestOutcome.UNMAPPED_BLOCKED:
                 self._handle_unmapped(flow, RequestOutcome.UNMAPPED_BLOCKED)
@@ -1093,7 +1093,13 @@ class DLP:
         request = flow.request
         try:
             spec = self.routes.match(request.host, request.path)
-        except AmbiguousRouteError:
+        except RoutePathTooLongError:
+            await self._reject(
+                flow, RequestOutcome.REJECTED, 414, b"Proxy request path exceeds the route length limit",
+                reason="path_length",
+            )
+            return
+        except RouteMatchError:
             await self._reject(
                 flow, RequestOutcome.FAILED, 503, b"Proxy route configuration is ambiguous",
             )

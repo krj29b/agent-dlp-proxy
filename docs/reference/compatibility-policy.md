@@ -62,7 +62,7 @@ The project does not pin or test specific `codex` or `claude` CLI versions. Supp
 **The project owns:**
 
 - The built-in routes in `src/agent_dlp/proxy/routes.py` (`DEFAULT_ROUTES`) for the documented commercial API-key endpoints listed above, and the default agent allowlist (`codex`, `claude`, `opencode`).
-- The route pack schema (`schema_version = 1`), its validation rules, and its safety limits: DNS host names only, no IP literals or `localhost`, HTTPS on port 443, at most 64 routes and 32 agents, path patterns of at most 256 characters, and files of at most 256 KiB.
+- The route pack schema (`schema_version = 1`), its validation rules, and its safety limits: DNS host names only, no IP literals or `localhost`, HTTPS on port 443, at most 64 routes and 32 agents, path patterns of at most 256 characters that meet the [linear-time pattern rules](configuration.md#route-path-patterns), and files of at most 256 KiB.
 - The SSE and JSON envelopes that `src/agent_dlp/dlp/sse.py` can restore. A provider whose stream framing differs from these envelopes needs a core parser change.
 
 **The operator owns:**
@@ -75,7 +75,7 @@ A route pack does not move an endpoint into the supported tier. Bugs in a core p
 
 ## Upstream protocol changes
 
-Mapped routes accept HTTPS `POST` requests with JSON bodies and `identity`, `gzip`, `deflate`, or `zstd` content encoding, within the bounded decompression limit. The proxy rejects any other request on a mapped route with HTTP 415 and a fixed reason category (`websocket_upgrade`, `method`, `transport`, `content_type`, `content_encoding`, `trailers`). It does not forward the request unscanned. Traffic to unmapped hosts and paths is outside DLP coverage, as the [threat model](../security/threat-model.md) states.
+Mapped routes accept HTTPS `POST` requests with JSON bodies and `identity`, `gzip`, `deflate`, or `zstd` content encoding, within the bounded decompression limit. The proxy rejects any other request on a mapped route with HTTP 415 and a fixed reason category (`websocket_upgrade`, `method`, `transport`, `content_type`, `content_encoding`, `trailers`). It rejects a path longer than 2,048 characters on a registered host with HTTP 414 and reason `path_length`. It does not forward the request unscanned. Traffic to unmapped hosts and paths is outside DLP coverage, as the [threat model](../security/threat-model.md) states.
 
 When a provider or agent changes its protocol, for example by moving to WebSocket, HTTP/2-only transport, a new compression scheme, or a new SSE event shape:
 
