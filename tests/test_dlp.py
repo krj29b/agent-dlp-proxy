@@ -1811,6 +1811,7 @@ class FakeMessage:
         self.content = content
         self.headers = dict(headers or {})
         self.stream: Any = None
+        self.http_version: Any = "HTTP/1.1"
 
     @property
     def raw_content(self) -> bytes | None:
@@ -3051,6 +3052,61 @@ class DlpHookTests(unittest.TestCase):
             addon.error(cast(HTTPFlow, flow))
             self.assertNotIn("f-sse", addon.mappings)
             self.assertFalse(mapping)
+
+    def test_passive_transport_diagnostics_record_protocol_framing_and_incomplete_disconnects(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            req = FakeRequest(content=b'{"input":"clean"}')
+            req.http_version = "HTTP/1.1"
+            flow = FakeFlow(flow_id="f-disc", request=req)
+            asyncio.run(addon.request(cast(HTTPFlow, flow)))
+            resp = FakeMessage(headers={"content-type": "text/event-stream", "transfer-encoding": "chunked"})
+            resp.http_version = "HTTP/1.1"
+            flow.response = resp
+            addon.responseheaders(cast(HTTPFlow, flow))
+            self.assertEqual(resp.stream(b'event: response.created\ndata: {"type":"response.created"}\n\n'),
+                             (b'event: response.created\ndata: {"type":"response.created"}\n\n',))
+            addon.error(cast(HTTPFlow, flow))
+
+            h2_req = FakeRequest(content=b'{"input":"clean"}')
+            h2_req.http_version = "HTTP/2"
+            h2_flow = FakeFlow(flow_id="f-h2", request=h2_req)
+            asyncio.run(addon.request(cast(HTTPFlow, h2_flow)))
+            h2_resp = FakeMessage(content=b'{"output":"ok"}', headers={"content-type": "application/json"})
+            h2_resp.http_version = "HTTP/2.0"
+            h2_flow.response = h2_resp
+            asyncio.run(addon.response(cast(HTTPFlow, h2_flow)))
+
+            other_req = FakeRequest(content=b'{"input":"clean"}')
+            other_req.http_version = "WEIRD/9"
+            other_flow = FakeFlow(flow_id="f-other", request=other_req)
+            asyncio.run(addon.request(cast(HTTPFlow, other_flow)))
+            other_resp = FakeMessage(content=b'{"output":"ok"}', headers={"content-type": "application/json", "content-length": "15"})
+            other_resp.http_version = "HTTP/1.1"
+            other_flow.response = other_resp
+            asyncio.run(addon.response(cast(HTTPFlow, other_flow)))
+
+            eof_req = FakeRequest(content=b'{"input":"clean"}')
+            eof_req.http_version = 123
+            eof_flow = FakeFlow(flow_id="f-eof", request=eof_req)
+            asyncio.run(addon.request(cast(HTTPFlow, eof_flow)))
+            eof_resp = FakeMessage(content=b'{"output":"ok"}', headers={"content-type": "application/json"})
+            eof_flow.response = eof_resp
+            asyncio.run(addon.response(cast(HTTPFlow, eof_flow)))
+
+            persisted = json.loads(addon.stats.path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["transport"], {
+                "client_http": {"HTTP/1.1": 1, "HTTP/2.0": 1, "other": 2},
+                "response_framing": {"chunked": 1, "h2": 1, "content_length": 1, "eof": 1},
+                "flow_errors": 1,
+                "disconnect_before_terminal": 1,
+            })
+            rendered = stack.format_stats_snapshot(
+                config=replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=Path(folder)),
+            )
+            self.assertIn("Transport: client HTTP/1.1=1, HTTP/2.0=1, other=2", rendered)
+            self.assertIn("framing chunked=1, content_length=1, eof=1, h2=1", rendered)
+            self.assertIn("errors 1 (1 before terminal)", rendered)
 
     def test_compress_mode_limits_and_buffered_sse_response_handling(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

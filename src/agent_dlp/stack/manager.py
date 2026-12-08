@@ -875,6 +875,15 @@ def _project_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
     return {**_usage_breakdown(usage), "by_session": by_session}
 
 
+def _project_transport(transport: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "client_http": _counter_map(transport.get("client_http", {})),
+        "response_framing": _counter_map(transport.get("response_framing", {})),
+        "flow_errors": _project_stat(transport.get("flow_errors", 0), int),
+        "disconnect_before_terminal": _project_stat(transport.get("disconnect_before_terminal", 0), int),
+    }
+
+
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
     if out["restoration"] is not None:
         count = data["restoration"]["fallbacks"].get("output_limit", 0)
@@ -886,6 +895,8 @@ def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> Non
         _project_optional_ints(data["performance"]["span_cache"], out["performance"]["span_cache"], BYTE_BUDGET_FIELDS)
     resources = data.get("resources")
     out["resources"] = _project_stat(resources, RESOURCE_FIELDS) if resources else None
+    if isinstance(transport := data.get("transport"), Mapping):
+        out["transport"] = _project_transport(transport)
     if isinstance(usage := data.get("upstream_usage"), Mapping):
         out["upstream_usage"] = _project_usage(usage)
 
@@ -918,6 +929,19 @@ def _dlp_summary(data: dict[str, Any]) -> str:
             f"{policy['internal_domains_count']} domains, {policy['allow_terms_count']} allow"
         )
     return f"DLP ({' | '.join(fields)})" if fields else "DLP"
+
+
+def _format_transport(transport: Mapping[str, Any]) -> str | None:
+    parts: list[str] = []
+    if client := _format_counts(transport.get("client_http", {})):
+        parts.append(f"client {client}")
+    if framing := _format_counts(transport.get("response_framing", {})):
+        parts.append(f"framing {framing}")
+    errors = transport.get("flow_errors", 0)
+    incomplete = transport.get("disconnect_before_terminal", 0)
+    if errors or incomplete:
+        parts.append(f"errors {errors} ({incomplete} before terminal)")
+    return f"Transport: {' | '.join(parts)}" if parts else None
 
 
 def _dlp_details(data: dict[str, Any]) -> list[str]:
@@ -961,6 +985,8 @@ def _dlp_details(data: dict[str, Any]) -> list[str]:
             f"snapshots {resources['restoration_snapshot_bytes']:,}/{resources['restoration_snapshot_limit_bytes']:,} "
             f"(peak {resources['restoration_snapshot_peak_bytes']:,})"
         )
+    if (transport := data.get("transport")) and (line := _format_transport(transport)):
+        lines.append(line)
     return lines
 
 
