@@ -49,7 +49,7 @@ Each release supports only the exact dependency versions in its constraint files
 | `codex` with an OpenAI API key | `api.openai.com` Responses and Chat Completions | Supported (offline transcripts) |
 | `claude` with an Anthropic API key | `api.anthropic.com` Messages and token counting | Supported (offline transcripts) |
 | `opencode` with a direct Anthropic, OpenAI, or Gemini API key | Direct built-in routes (`opencode.jsonc` OpenAI transport `"http"`) | Best effort (launcher & report parsing unit-tested) |
-| Gemini Developer API callers | `generativelanguage.googleapis.com` generation and token counting | Supported (offline transcripts). No built-in agent launcher. |
+| Gemini Developer API callers | `generativelanguage.googleapis.com` generation and token counting | Supported (offline transcripts). No built-in agent launcher; see [other clients](../guides/user-guide.md#using-the-proxy-with-other-clients). |
 | Other agents and gateways | Registered in an operator route pack | Operator-owned |
 | ChatGPT subscription OAuth (`chatgpt.com/backend-api/`), Antigravity / Cloud Code Assist (`v1internal`) | None | Excluded |
 
