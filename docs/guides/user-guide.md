@@ -76,6 +76,55 @@ The last declaration with `skill_args` wins for each agent. A name-only
 declaration preserves any earlier template. The `agents` array in
 `config show --json` lists the effective templates.
 
+## Using the proxy with other clients
+
+`agent-dlp run` is the recommended way to launch a coding agent. Other clients can also send requests through a running stack, for example a script that uses a provider SDK or a Gemini Developer API caller, which has no built-in launcher. Only requests to [registered routes](../reference/configuration.md#route-precedence) are inspected. Requests to other hosts and paths pass through without scanning.
+
+Start the stack, then give the client the proxy address and the local CA bundle. These are the same variables that `agent-dlp run` sets for its child process. The CA bundle is `ca-bundle.pem` in the checkout root, or in your state directory if you set a custom `state_dir`. The default proxy port is `8080`.
+
+```bash
+agent-dlp start
+export HTTPS_PROXY=http://127.0.0.1:8080
+export NO_PROXY=localhost,127.0.0.1
+export SSL_CERT_FILE="$HOME/agent-dlp-proxy/ca-bundle.pem"
+export REQUESTS_CA_BUNDLE="$SSL_CERT_FILE" NODE_EXTRA_CA_CERTS="$SSL_CERT_FILE"
+python my_script.py
+```
+
+From PowerShell:
+
+```powershell
+agent-dlp start
+$env:HTTPS_PROXY = "http://127.0.0.1:8080"
+$env:NO_PROXY = "localhost,127.0.0.1"
+$env:SSL_CERT_FILE = "$HOME\agent-dlp-proxy\ca-bundle.pem"
+$env:REQUESTS_CA_BUNDLE = $env:SSL_CERT_FILE
+$env:NODE_EXTRA_CA_CERTS = $env:SSL_CERT_FILE
+python my_script.py
+```
+
+Not every HTTP library reads these variables. To confirm that a client goes through the proxy, send a request with synthetic data and check that it appears in `agent-dlp stats`. This Gemini token-count request contains a synthetic email address and does not generate content:
+
+```bash
+curl -sS --proxy http://127.0.0.1:8080 --cacert "$SSL_CERT_FILE" \
+  -H "x-goog-api-key: $GEMINI_API_KEY" -H "content-type: application/json" \
+  -d '{"contents":[{"parts":[{"text":"Contact dev\u0040example.invalid"}]}]}' \
+  https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:countTokens
+agent-dlp stats
+```
+
+Pass the API key in a header rather than in the URL. The proxy matches routes on the path without the query string, but a key in a URL can end up in shell history and client logs.
+
+### Placeholder scope for other clients
+
+With the default `vault_scope = "session"`, `agent-dlp run` registers a local session token and passes it to the child as proxy credentials. A client you configure yourself has no session token, so the proxy gives each of its requests a separate, single-request scope:
+
+- Detected values are masked, and placeholders are restored in the response to the same request.
+- The same value can receive a different placeholder in each request, which reduces provider prompt-cache reuse.
+- A placeholder that returns in a later response is not restored. This can happen with protocols that keep earlier turns on the server, such as OpenAI `previous_response_id` or Anthropic message threads. The client then sees the `[REDACTED_...]` placeholder instead of the original value.
+
+Stateless clients that send their full history with every request work in session scope. For a stateful client, set `vault_scope = "shared"` in `agent-dlp.toml`, or use `agent-dlp --vault-scope shared restart`. All clients of the stack then share one vault for the lifetime of the stack. Placeholders stay stable and restore across requests, but they are no longer isolated between clients or launcher sessions. Use shared scope only when every local client of the stack belongs to you. See the [threat model](../security/threat-model.md) for the security boundary.
+
 
 ## Review a session
 

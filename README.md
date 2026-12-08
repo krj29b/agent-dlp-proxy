@@ -55,7 +55,7 @@ The installer provisions the selected runtimes, installs wrappers and starts the
 | --- | --- |
 | Codex using an OpenAI API key | Responses and Chat Completions |
 | Claude Code using an Anthropic API key | Messages and token counting |
-| Gemini Developer API callers | Generation and token counting; no built-in launcher |
+| Gemini Developer API callers | Generation and token counting; no built-in launcher ([manual client setup](docs/guides/user-guide.md#using-the-proxy-with-other-clients)) |
 | Other agents and gateways | Operator-owned route packs |
 | ChatGPT subscription OAuth and Antigravity / Cloud Code Assist | Excluded from built-in support |
 
