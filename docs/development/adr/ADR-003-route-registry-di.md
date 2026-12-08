@@ -32,7 +32,7 @@ Two requirements conflicted under that hardcoded model:
 
 - **Positive:**
   - Zero arbitrary code execution enters the proxy TCB; stdlib-only core startup remains instant.
-  - Invalid, missing, or SSRF-prone route packs fail closed before protected readiness (`INV-02`), and regex bounds prevent ReDoS on hot request paths (`INV-08`).
+  - Invalid, missing, or SSRF-prone route packs fail closed before protected readiness (`INV-02`), and linear-time path pattern rules plus a 2,048-character match limit prevent ReDoS on hot request paths (`INV-08`). An earlier single-level repetition heuristic missed nested groups and quantified alternation and was replaced.
   - Unit and integration tests can inject isolated `RouteRegistry` fixtures without mutating module globals.
 - **Trade-offs / Deferred:**
   - Providers with non-standard JSON/SSE envelopes not yet supported by `dlp/sse.py` still require a core parser addition (or a future opt-in Phase 2 plugin protocol).
