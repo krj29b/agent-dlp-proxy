@@ -887,10 +887,30 @@ async def _inspect_unmapped_response(
     return _inspect_json(raw, encoding, expected_missing)
 
 
+class _SSEStream:
+    """Adapt SSE to mitmproxy's response.stream iterable contract.
+
+    mitmproxy wraps a ``bytes`` return from ``response.stream(chunk)`` as
+    ``[chunk]`` without filtering ``b""``, which emits a premature ``0\\r\\n\\r\\n``
+    chunked terminator on HTTP/1.1 responses whenever a partial SSE frame is
+    buffered. Returning ``()`` omits empty ResponseData events.
+    """
+
+    def __init__(self, inner: SSE) -> None:
+        self.inner = inner
+
+    def __call__(self, chunk: bytes) -> tuple[bytes, ...]:
+        output = self.inner(chunk)
+        return (output,) if output else ()
+
+
 def _finish_stream(response: http.Response | None) -> Restoration:
-    if response is not None and isinstance(response.stream, SSE):
-        result = Restoration.from_stream(response.stream)
-        response.stream.clear()
+    if response is None:
+        return Restoration()
+    stream = response.stream.inner if isinstance(response.stream, _SSEStream) else response.stream
+    if isinstance(stream, SSE):
+        result = Restoration.from_stream(stream)
+        stream.clear()
         return result
     return Restoration()
 
@@ -1271,10 +1291,10 @@ class DLP:
             self._stream_snapshot_bytes[flow.id] = snap_bytes
             flow.response.headers.pop("content-length", None)
             protocol = flow.metadata.get(STREAM_PROTOCOL, StreamProtocol.GENERIC)
-            flow.response.stream = SSE(
+            flow.response.stream = _SSEStream(SSE(
                 mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys,
                 max_key_len=max_key_len, expected_missing=frozenset(lost),
-            )
+            ))
 
     async def _restore_buffered(
         self,

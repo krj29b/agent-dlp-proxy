@@ -2437,16 +2437,16 @@ class DlpHookTests(unittest.TestCase):
             addon.responseheaders(cast(HTTPFlow, first))
             stream = first.response.stream
             cut = len(token) // 2
-            self.assertNotIn(token[:cut].encode(), stream(self._stats_delta(token[:cut])))
-            output = stream(self._stats_delta(token[cut:], extra=token))
+            self.assertNotIn(token[:cut].encode(), b"".join(stream(self._stats_delta(token[:cut]))))
+            output = b"".join(stream(self._stats_delta(token[cut:], extra=token)))
             self.assertEqual(output.count(b"synthetic fixture"), 2)
             malformed = f"data: {{ {token}\n\n".encode()
-            self.assertIn(b"event: error", stream(malformed))
+            self.assertIn(b"event: error", b"".join(stream(malformed)))
             addon.error(cast(HTTPFlow, first))
             addon.error(cast(HTTPFlow, first))
             await addon.response(cast(HTTPFlow, first))
             self.assertEqual(addon.stats.data["in_flight"], 1)
-            self.assertEqual(stream.mapping, {})
+            self.assertEqual(stream.inner.mapping, {})
             second.response = FakeMessage(content=b'{"output":"clean"}', headers={"content-type": "application/json"})
             await addon.response(cast(HTTPFlow, second))
             self.assertEqual(second.response.content, b'{"output":"clean"}')
@@ -3045,7 +3045,8 @@ class DlpHookTests(unittest.TestCase):
             sse_resp = FakeMessage(headers={"content-type": "text/event-stream", "content-length": "99"})
             flow = FakeFlow(flow_id="f-sse", response=sse_resp)
             addon.responseheaders(cast(HTTPFlow, flow))
-            self.assertIsInstance(sse_resp.stream, SSE)
+            self.assertIsInstance(sse_resp.stream.inner, SSE)
+            self.assertEqual(sse_resp.stream(b"data: {\"partial\":"), ())
             self.assertNotIn("content-length", sse_resp.headers)
             addon.error(cast(HTTPFlow, flow))
             self.assertNotIn("f-sse", addon.mappings)
@@ -3152,7 +3153,8 @@ class DlpHookTests(unittest.TestCase):
                     response=FakeMessage(headers={"content-type": "text/event-stream", "content-encoding": enc}),
                 )
                 dlp_addon.responseheaders(cast(HTTPFlow, enc_flow))
-                self.assertIsInstance(enc_flow.response.stream, SSE)
+                self.assertIsInstance(enc_flow.response.stream.inner, SSE)
+                self.assertEqual(enc_flow.response.stream(b"event: response.in_progress\ndata: {\"type\":"), ())
 
     def test_dlp_stats_retries_windows_permission_error_and_resets_warning_on_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -3190,7 +3192,7 @@ class DlpHookTests(unittest.TestCase):
         flow.response = FakeMessage(headers={"content-type": "text/event-stream"})
         addon.responseheaders(cast(HTTPFlow, flow))
         stream = flow.response.stream
-        self.assertIsInstance(stream, SSE)
+        self.assertIsInstance(stream.inner, SSE)
         cut = len(placeholder) // 2
         arg_json = f'{{"new_string":"project = \\"{placeholder}\\""}}'
         arg_cut = arg_json.index(placeholder) + cut
@@ -3207,7 +3209,10 @@ class DlpHookTests(unittest.TestCase):
             ("content_block_stop", {"type": "content_block_stop", "index": 1}),
         ]
         wire = CrossEventSseTests._encode_sse(events)
-        parsed = CrossEventSseTests._parse_sse_events(stream(wire[:37]) + stream(wire[37:]) + stream(b""))
+        first_chunks = stream(wire[:37])
+        self.assertEqual(first_chunks, ())
+        rest_chunks = (*first_chunks, *stream(wire[37:]), *stream(b""))
+        parsed = CrossEventSseTests._parse_sse_events(b"".join(rest_chunks))
         asyncio.run(addon.response(cast(HTTPFlow, flow)))
         self.assertNotIn(flow.id, addon.mappings)
         rebuilt_text = "".join(

@@ -315,11 +315,7 @@ class ProviderHandler(BaseHTTPRequestHandler):
             (canary for canary in (CANARY, OTHER_CANARY) if canary in payload), "Clean synthetic fixture",
         )
         scenario = body.get("metadata", {}).get("scenario")
-        if scenario == "stall":
-            self._provider.release_stalled_request.wait(timeout=30)
-            return
-        if scenario == "disconnect":
-            self._hold_stream(value)
+        if self._handle_stream_scenario(scenario, value):
             return
         if self._provider.responder is not None:
             content_type, content = self._provider.responder(path, body)
@@ -338,6 +334,18 @@ class ProviderHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _handle_stream_scenario(self, scenario: object, value: str) -> bool:
+        if scenario == "stall":
+            self._provider.release_stalled_request.wait(timeout=30)
+            return True
+        if scenario == "disconnect":
+            self._hold_stream(value)
+            return True
+        if scenario == "chunked_split":
+            self._send_chunked_split_sse(value)
+            return True
+        return False
+
     def _hold_stream(self, value: str) -> None:
         first = b": fixture connected\n\n" + fixture_sse(value).split(b"\n\n", 1)[0] + b"\n\n"
         rest = fixture_sse(value) * 1024
@@ -354,6 +362,22 @@ class ProviderHandler(BaseHTTPRequestHandler):
             return
         finally:
             self._provider.stream_finished.set()
+
+    def _send_chunked_split_sse(self, value: str) -> None:
+        stream = fixture_sse(value)
+        parts = (stream[:25], stream[25:])
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for index, part in enumerate(parts):
+            self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+            self.wfile.flush()
+            if index == 0:
+                time.sleep(0.05)
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
 
 
 def enable_provider_tls(provider: MockProvider, folder: Path, hosts: Sequence[str] = tuple(ENDPOINTS)) -> Path:
@@ -1494,6 +1518,18 @@ class FullStackTests(unittest.TestCase):
                     finally:
                         override_provider.shutdown()
                         ov_thread.join()
+
+    def test_chunked_http1_split_sse_frame_does_not_terminate_stream(self) -> None:
+        case = ProviderCase(
+            "api.openai.com",
+            "/v1/responses",
+            {"model": "gpt-4o", "input": f"token={CANARY}", "stream": True, "metadata": {"scenario": "chunked_split"}},
+        )
+        with running_stack(mode=Mode.DLP_ONLY) as services:
+            status, response = services.request(case)
+            self.assertEqual(status, 200, response)
+            self.assertIn(b"data: [DONE]", response)
+            self._assert_stream(response, CANARY)
 
 
 if __name__ == "__main__":
