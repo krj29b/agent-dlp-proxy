@@ -1,6 +1,6 @@
 # Compatibility, support, and deprecation policy
 
-This policy applies to `agent-dlp-proxy` 0.6.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
+This policy applies to `agent-dlp-proxy` 0.7.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
 ## Support levels
 
@@ -48,6 +48,7 @@ Each release supports only the exact dependency versions in its constraint files
 | --- | --- | --- |
 | `codex` with an OpenAI API key | `api.openai.com` Responses and Chat Completions | Supported (offline transcripts) |
 | `claude` with an Anthropic API key | `api.anthropic.com` Messages and token counting | Supported (offline transcripts) |
+| `opencode` with a direct Anthropic, OpenAI, or Gemini API key | Direct built-in routes (`opencode.jsonc` OpenAI transport `"http"`) | Best effort (launcher & report parsing unit-tested) |
 | Gemini Developer API callers | `generativelanguage.googleapis.com` generation and token counting | Supported (offline transcripts). No built-in agent launcher. |
 | Other agents and gateways | Registered in an operator route pack | Operator-owned |
 | ChatGPT subscription OAuth (`chatgpt.com/backend-api/`), Antigravity / Cloud Code Assist (`v1internal`) | None | Excluded |
@@ -60,7 +61,7 @@ The project does not pin or test specific `codex` or `claude` CLI versions. Supp
 
 **The project owns:**
 
-- The built-in routes in `src/agent_dlp/proxy/routes.py` (`DEFAULT_ROUTES`) for the documented commercial API-key endpoints listed above, and the default agent allowlist (`codex`, `claude`).
+- The built-in routes in `src/agent_dlp/proxy/routes.py` (`DEFAULT_ROUTES`) for the documented commercial API-key endpoints listed above, and the default agent allowlist (`codex`, `claude`, `opencode`).
 - The route pack schema (`schema_version = 1`), its validation rules, and its safety limits: DNS host names only, no IP literals or `localhost`, HTTPS on port 443, at most 64 routes and 32 agents, path patterns of at most 256 characters, and files of at most 256 KiB.
 - The SSE and JSON envelopes that `src/agent_dlp/dlp/sse.py` can restore. A provider whose stream framing differs from these envelopes needs a core parser change.
 
