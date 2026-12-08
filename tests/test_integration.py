@@ -855,7 +855,7 @@ class FullStackTests(unittest.TestCase):
         health = report["functional_health"]
         self.assertEqual((health["status"], health["scope"]), ("pass", "isolated_synthetic"))
         self.assertEqual((health["mode"], health["route_policy"]), (Mode.COMBINED, RoutePolicy.STRICT))
-        self.assertEqual([result["transport"] for result in health["routes"]], ["json", "sse"])
+        self.assertEqual([result["transport"] for result in health["routes"]], ["json", "sse", "sse_chunked_split"])
         self._assert_strict_probe(health["diagnostics"], RoutePolicy.STRICT)
         self._assert_private_probe_output(output.getvalue())
 
