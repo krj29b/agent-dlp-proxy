@@ -17,7 +17,7 @@ You can override the default prose NER models with any HuggingFace token-classif
 Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.
 
 1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start` or `agent-dlp --routes-files PATH start`.
-2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ROUTE_POLICY`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
+2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ROUTE_POLICY`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_EVENT_LOG`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
 3. The selected TOML file. `--config-file` takes precedence over `DLP_CONFIG_FILE`.
 4. Built-in defaults shown below. You can specify only the settings you want to change.
 
@@ -38,6 +38,9 @@ google_port = 8783
 [lifecycle]
 startup_timeout_seconds = 120
 shutdown_timeout_seconds = 11
+
+[observability]
+event_log = false
 
 [paths]
 state_dir = "logs"
