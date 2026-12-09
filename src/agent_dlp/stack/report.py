@@ -4,12 +4,17 @@ from collections.abc import Iterable, Mapping
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 from tempfile import NamedTemporaryFile
+import tomllib
 from typing import Any
 
+from agent_dlp.config import ROOT
 from agent_dlp.dlp.usage import USAGE_FIELDS, UsageSnapshot, extract_usage, telemetry_model, usage_by_model
 
 
@@ -61,13 +66,58 @@ def _diff_bucket(before: Mapping[str, Any] | None, after: Mapping[str, Any] | No
     return _enrich_bucket(raw)
 
 
+def _opt_delta_int(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> int | None:
+    val = after.get(key)
+    if type(val) is not int:
+        return None
+    p_val = prev.get(key)
+    return max(0, val - (p_val if type(p_val) is int else 0))
+
+
+def _opt_delta_float(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> float | None:
+    val = after.get(key)
+    if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+        return None
+    p_val = prev.get(key)
+    base = float(p_val) if isinstance(p_val, (int, float)) and not isinstance(p_val, bool) and math.isfinite(p_val) else 0.0
+    return round(max(0.0, float(val) - base), 6)
+
+
+def _diff_headroom_cache(prev: Mapping[str, Any], after: Mapping[str, Any], tokens_saved: int) -> dict[str, Any]:
+    new_input = _opt_delta_int(prev, after, "new_input_tokens")
+    cache_read = _opt_delta_int(prev, after, "cache_read_tokens")
+    cache_busts = _opt_delta_int(prev, after, "cache_busts")
+    cache_savings_usd = _opt_delta_float(prev, after, "cache_savings_usd")
+    hit_denom = (cache_read + new_input) if (cache_read is not None and new_input is not None) else 0
+    cache_hit_rate = round(cache_read * 100.0 / hit_denom, 2) if (cache_read is not None and hit_denom > 0) else None
+    comp_denom = (new_input + tokens_saved) if new_input is not None else 0
+    new_input_savings = round(tokens_saved * 100.0 / comp_denom, 2) if comp_denom > 0 else None
+    return {
+        "new_input_tokens": new_input,
+        "new_input_savings_pct": new_input_savings,
+        "cache_read_tokens": cache_read,
+        "cache_hit_rate_pct": cache_hit_rate,
+        "cache_busts": cache_busts,
+        "cache_savings_usd": cache_savings_usd,
+    }
+
+
+def _pricing_outcome(tokens_saved: int, raw_saved_usd: float) -> tuple[float | None, str]:
+    if tokens_saved == 0:
+        return 0.0, "no_savings"
+    if raw_saved_usd > 0.0:
+        return raw_saved_usd, "priced"
+    return None, "unpriced"
+
+
 def _diff_headroom_row(before: Mapping[str, Any] | None, after: Mapping[str, Any]) -> dict[str, Any]:
     prev = before if isinstance(before, Mapping) else {}
     requests = max(0, _as_int(after.get("requests", 0)) - _as_int(prev.get("requests", 0)))
     compressed = max(0, _as_int(after.get("compressed", 0)) - _as_int(prev.get("compressed", 0)))
     tokens_before = max(0, _as_int(after.get("tokens_before", 0)) - _as_int(prev.get("tokens_before", 0)))
     tokens_saved = max(0, _as_int(after.get("tokens_saved", 0)) - _as_int(prev.get("tokens_saved", 0)))
-    saved_usd = round(max(0.0, float(after.get("saved_usd") or 0.0) - float(prev.get("saved_usd") or 0.0)), 6)
+    raw_saved_usd = round(max(0.0, float(after.get("saved_usd") or 0.0) - float(prev.get("saved_usd") or 0.0)), 6)
+    saved_usd, pricing_status = _pricing_outcome(tokens_saved, raw_saved_usd)
     return {
         "source": after.get("source", ""),
         "requests": requests,
@@ -76,6 +126,8 @@ def _diff_headroom_row(before: Mapping[str, Any] | None, after: Mapping[str, Any
         "tokens_saved": tokens_saved,
         "compression_pct": round(tokens_saved * 100.0 / tokens_before, 2) if tokens_before else 0.0,
         "saved_usd": saved_usd,
+        "pricing_status": pricing_status,
+        **_diff_headroom_cache(prev, after, tokens_saved),
     }
 
 
@@ -485,6 +537,43 @@ def collect_agent_log_usage(
     }
 
 
+def _project_version(root: Path) -> str | None:
+    try:
+        metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        version = metadata["project"]["version"]
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
+        return None
+    return version if isinstance(version, str) and version else None
+
+
+def _git_output(root: Path, *args: str) -> str | None:
+    git_bin = shutil.which("git")
+    git_entry = root / ".git"
+    if not git_bin or not (git_entry.exists() or git_entry.is_symlink()):
+        return None
+    try:
+        result = subprocess.run(  # noqa: S603
+            [git_bin, "-C", str(root), *args],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=2.0, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def collect_provenance(*, route_profile: str = "built-in", root: Path | None = None) -> dict[str, Any]:
+    """Collect non-sensitive runtime provenance (version, Git HEAD, dirty status, route profile)."""
+    repo_root = root if root is not None else ROOT
+    sha = _git_output(repo_root, "rev-parse", "--short=12", "HEAD")
+    porcelain = _git_output(repo_root, "status", "--porcelain")
+    return {
+        "agent_dlp_version": _project_version(repo_root),
+        "git_commit": sha.strip() if sha and sha.strip() else None,
+        "git_dirty": bool(porcelain.strip()) if porcelain is not None else None,
+        "route_profile": route_profile,
+    }
+
+
 def build_session_report(
     *,
     agent: str,
@@ -496,6 +585,8 @@ def build_session_report(
     before_stats: Mapping[str, Any] | None,
     after_stats: Mapping[str, Any] | None,
     home: Path | None = None,
+    route_profile: str = "built-in",
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build a JSON-serializable session evaluation report combining proxy deltas and agent logs."""
     before_headroom = before_stats.get("headroom") if isinstance(before_stats, Mapping) else None
@@ -505,6 +596,7 @@ def build_session_report(
     duration_seconds = round(max(0.0, (ended_at - started_at).total_seconds()), 2)
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
+        "provenance": collect_provenance(route_profile=route_profile, root=repo_root),
         "session": {
             "agent": agent,
             "mode": mode,

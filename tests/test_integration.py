@@ -560,6 +560,10 @@ def fixture_directory(privacy_dir: Path | None) -> nullcontext[str] | tempfile.T
     return nullcontext(str(privacy_dir))
 
 
+def _stats_disabled(stats_unavailable: bool, quiet: bool, capture_stats: bool) -> bool:
+    return stats_unavailable or (quiet and not capture_stats)
+
+
 @contextmanager
 def running_stack(
     *, stats_unavailable: bool = False, invalid_policy: bool = False, upstream_timeout_seconds: int | None = None,
@@ -571,7 +575,7 @@ def running_stack(
     extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
     scanner_failure: bool = False,
     privacy_dir: Path | None = None, privacy_canary: str = "",
-    event_log: bool = False,
+    event_log: bool = False, capture_stats: bool = False,
 ) -> Iterator[RunningStack]:
     quiet = any((protocol_probe, token_fixture, responder is not None))
     with (
@@ -580,7 +584,10 @@ def running_stack(
     ):
         folder = Path(temp)
         config = replace(
-            fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file, event_log=event_log),
+            fixture_config(
+                folder, mode, _stats_disabled(stats_unavailable, quiet, capture_stats),
+                routes_file=routes_file, event_log=event_log,
+            ),
             route_policy=route_policy,
         )
         host_map = dict.fromkeys(extra_provider[1], extra_provider[0].server_port) if extra_provider else None
@@ -1070,6 +1077,91 @@ class FullStackTests(unittest.TestCase):
                 self._assert_exported_snapshot(export_path, saved["redactions_total"], markers)
                 stack.write_state(stack.STATE, replace(stack.read_state(stack.STATE), phase=Phase.READY, operator=None))
             self._assert_exported_snapshot(logs_dir / "last-run-stats.json", saved["redactions_total"], markers)
+
+    def _usage_sse_responder(self, path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+        if path == "/v1/responses":
+            frames = [
+                ("response.created", {"type": "response.created", "response": {"id": "r1", "status": "in_progress"}}),
+                ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "m1", "delta": "ok"}),
+                (
+                    "response.completed",
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "r1",
+                            "status": "completed",
+                            "model": "gpt-6.2-sol",
+                            "usage": {
+                                "input_tokens": 1000,
+                                "input_tokens_details": {"cached_tokens": 800},
+                                "output_tokens": 60,
+                                "output_tokens_details": {"reasoning_tokens": 15},
+                            },
+                        },
+                    },
+                ),
+            ]
+            return "text/event-stream", encode_stream(frames)
+        frames = [
+            (
+                "message_start",
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-opus-5-5",
+                        "usage": {"input_tokens": 120, "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 200},
+                    },
+                },
+            ),
+            ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 90}}),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+        return "text/event-stream", encode_stream(frames)
+
+    def test_upstream_usage_sse_reconciliation_for_openai_and_anthropic(self) -> None:
+        from datetime import UTC, datetime
+
+        from agent_dlp.stack.report import build_session_report
+
+        started = datetime.now(UTC)
+        with tempfile.TemporaryDirectory() as temp:
+            temp_dir = Path(temp)
+            policy = temp_dir / "policy.toml"
+            policy.write_text("", encoding="utf-8")
+            with running_stack(
+                mode=Mode.DLP_ONLY, policy_file=policy, responder=self._usage_sse_responder, capture_stats=True,
+            ) as services:
+                self.assertIsNotNone(services.session)
+                scope_id = services.session.scope_id if services.session is not None else ""
+                openai_case = ProviderCase("api.openai.com", "/v1/responses", {"input": CANARY, "stream": True})
+                anthropic_case = ProviderCase("api.anthropic.com", "/v1/messages", {"messages": [{"role": "user", "content": CANARY}], "stream": True})
+                for case in (openai_case, anthropic_case):
+                    status, _ = services.request(case)
+                    self.assertEqual(status, 200)
+                stats_path = services.folder / "logs" / "dlp-stats.json"
+                raw, _ = self._await_stats_snapshot(stats_path)
+                self.assertNotIn(CANARY, raw)
+                cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=services.folder / "logs")
+                after = stack.stats_report(config=cfg)
+                report = build_session_report(
+                    agent="codex", mode="dlp-only", scope_id=scope_id, exit_code=0,
+                    started_at=started, ended_at=datetime.now(UTC), before_stats=None, after_stats=after, home=temp_dir,
+                )
+                upstream = report["proxy"]["upstream_usage"]
+                self.assertEqual(upstream["scope"], "session")
+                self.assertEqual(upstream["total"]["calls"], 2)
+                self.assertEqual(upstream["total"]["uncached_input_tokens"], 320)
+                self.assertEqual(upstream["total"]["cache_read_tokens"], 3800)
+                self.assertEqual(upstream["total"]["cache_write_tokens"], 200)
+                self.assertEqual(upstream["total"]["output_tokens"], 150)
+                self.assertEqual(upstream["total"]["reasoning_tokens"], 15)
+                self.assertEqual(upstream["by_model"]["gpt-6.2-sol"]["reasoning_tokens"], 15)
+                self.assertEqual(upstream["by_model"]["claude-opus-5-5"]["cache_read_tokens"], 3000)
+                self.assertEqual(report["provenance"]["route_profile"], "built-in")
 
     def _assert_stateful_multi_turn_restoration(self, services: RunningStack, expected_placeholder: str) -> None:
         turn1 = provider_cases(CANARY)[0]

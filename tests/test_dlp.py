@@ -6582,6 +6582,28 @@ class SessionReportTests(unittest.TestCase):
         })
         self.assertEqual((chat_resp.uncached_input_tokens, chat_resp.cache_read_tokens, chat_resp.output_tokens), (300, 200, 40))
 
+        codex_flat = extract_usage({
+            "model": "gpt-6.2-sol",
+            "usage": {
+                "input_tokens": 1200,
+                "cached_input_tokens": 900,
+                "cache_write_input_tokens": 100,
+                "output_tokens": 80,
+                "reasoning_output_tokens": 30,
+            },
+        })
+        self.assertEqual(
+            codex_flat,
+            UsageSnapshot(
+                model="gpt-6.2-sol",
+                uncached_input_tokens=200,
+                cache_read_tokens=900,
+                cache_write_tokens=100,
+                output_tokens=80,
+                reasoning_tokens=30,
+            ),
+        )
+
         gemini = extract_usage({
             "modelVersion": "gemini-2.5-pro",
             "response": {
@@ -6789,6 +6811,30 @@ class SessionReportTests(unittest.TestCase):
             self.assertEqual(paired["by_model"]["gpt-6.2-sol"]["calls"], 2)
             self.assertEqual(paired["total"]["cache_read_tokens"], 2400)
 
+            flat_codex = home / ".codex" / "sessions" / "2026" / "12" / "04" / "rollout-flat.jsonl"
+            flat_codex.write_text(
+                "\n".join([
+                    json.dumps({"timestamp": "2026-12-04T16:00:05Z", "payload": {"type": "turn_context", "model": "gpt-6.2-sol"}}),
+                    json.dumps({
+                        "timestamp": "2026-12-04T16:00:15Z",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {"last_token_usage": {
+                                "input_tokens": 2000, "cached_input_tokens": 1500, "cache_write_input_tokens": 100,
+                                "output_tokens": 75, "reasoning_output_tokens": 25,
+                            }},
+                        },
+                    }),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(flat_codex, (ended.timestamp(), ended.timestamp()))
+            flat_usage = collect_agent_log_usage("codex", started_at=started, ended_at=ended, home=home)
+            self.assertEqual(flat_usage["total"]["cache_read_tokens"], 3900)
+            self.assertEqual(flat_usage["total"]["cache_write_tokens"], 100)
+            self.assertEqual(flat_usage["total"]["reasoning_tokens"], 55)
+            self.assertGreater(flat_usage["total"]["cache_hit_rate_pct"], 0.0)
+
             out_dir = home / "reports"
             out_dir.mkdir()
             written_dir = write_session_report(out_dir, report, agent="claude", ended_at=ended)
@@ -6933,6 +6979,102 @@ class SessionReportTests(unittest.TestCase):
                 rc_fail = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=report_path)
             self.assertEqual(rc_fail, 3)
             self.assertIn("could not save session report", fail_err.getvalue())
+
+    def test_session_report_provenance_unpriced_deltas_and_error_scope(self) -> None:
+        from datetime import UTC, datetime
+
+        from agent_dlp.dlp.sse import SSE, StreamProtocol
+        from agent_dlp.stack.report import _diff_headroom_row, build_session_report, collect_provenance
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            non_git = collect_provenance(route_profile="built-in", root=root)
+            self.assertEqual(non_git, {
+                "agent_dlp_version": None, "git_commit": None, "git_dirty": None, "route_profile": "built-in",
+            })
+
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "pyproject.toml").write_text('[project]\nname = "agent-dlp-proxy"\nversion = "9.8.7"\n', encoding="utf-8")
+            RepositoryToolTests._fixture_git(repo, "init")
+            RepositoryToolTests._fixture_git(repo, "config", "user.email", "test@example.invalid")
+            RepositoryToolTests._fixture_git(repo, "config", "user.name", "Test")
+            RepositoryToolTests._fixture_git(repo, "add", "pyproject.toml")
+            RepositoryToolTests._fixture_git(repo, "commit", "-m", "init")
+
+            clean_prov = collect_provenance(route_profile="operator-route-pack", root=repo)
+            self.assertEqual(clean_prov["agent_dlp_version"], "9.8.7")
+            self.assertIsNotNone(clean_prov["git_commit"])
+            self.assertFalse(clean_prov["git_dirty"])
+            self.assertEqual(clean_prov["route_profile"], "operator-route-pack")
+
+            (repo / "pyproject.toml").write_text('[project]\nname = "agent-dlp-proxy"\nversion = "9.8.7"\n# dirty\n', encoding="utf-8")
+            dirty_prov = collect_provenance(root=repo)
+            self.assertTrue(dirty_prov["git_dirty"])
+
+            now = datetime(2026, 12, 9, 1, 0, 0, tzinfo=UTC)
+            unpriced = _diff_headroom_row(
+                {"requests": 1, "compressed": 1, "tokens_before": 1000, "tokens_saved": 100, "saved_usd": 0.0,
+                 "new_input_tokens": 500, "cache_read_tokens": 1000, "cache_busts": 0, "cache_savings_usd": 0.05},
+                {"source": "live", "requests": 3, "compressed": 3, "tokens_before": 5000, "tokens_saved": 600, "saved_usd": 0.0,
+                 "new_input_tokens": 2000, "cache_read_tokens": 9000, "cache_busts": 1, "cache_savings_usd": 0.25},
+            )
+            self.assertIsNone(unpriced["saved_usd"])
+            self.assertEqual(unpriced["pricing_status"], "unpriced")
+            self.assertEqual((unpriced["new_input_tokens"], unpriced["cache_read_tokens"], unpriced["cache_busts"]), (1500, 8000, 1))
+            self.assertEqual(unpriced["cache_hit_rate_pct"], 84.21)
+            self.assertEqual(unpriced["new_input_savings_pct"], 25.0)
+            self.assertEqual(unpriced["cache_savings_usd"], 0.2)
+
+            no_savings = _diff_headroom_row(None, {"source": "live", "requests": 1, "compressed": 0, "tokens_before": 100, "tokens_saved": 0, "saved_usd": 0.0})
+            self.assertEqual((no_savings["saved_usd"], no_savings["pricing_status"]), (0.0, "no_savings"))
+            self.assertIsNone(no_savings["cache_hit_rate_pct"])
+
+            report = build_session_report(
+                agent="codex", mode="combined", scope_id=None, exit_code=0,
+                started_at=now, ended_at=now, before_stats=None, after_stats=None, home=root,
+                route_profile="operator-route-pack", repo_root=repo,
+            )
+            self.assertEqual(report["provenance"], dirty_prov | {"route_profile": "operator-route-pack"})
+
+            # CLI _persist_session_report selects operator-route-pack when routes_files is configured.
+            cfg = runtime_config.RuntimeConfig(
+                mode=runtime_config.Mode.COMBINED,
+                state_dir=root / "state",
+                routes_files=(root / "custom.toml",),
+            )
+            with (
+                patch.object(stack, "stats_report", return_value=None),
+                redirect_stderr(StringIO()),
+            ):
+                agent_dlp._persist_session_report(
+                    root / "cli-report.json",
+                    agent="codex", config=cfg, scope_id=None, exit_code=0, started_at=now, before_stats=None,
+                )
+            cli_payload = json.loads((root / "cli-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(cli_payload["provenance"]["route_profile"], "operator-route-pack")
+
+            # DLP.error() retains session scope for upstream_usage recorded before disconnect.
+            addon = DLP(root / "err-stats.json")
+            addon.scanner = Scanner(Policy())
+            addon.stats.reset(policy=Policy(), scanner=addon.scanner)
+            flow = FakeFlow("err-usage", FakeRequest(content=b"{}"))
+            scope = "c" * 32
+            flow.metadata[dlp_headroom_addon.PROTECTED_FLOW] = True
+            addon._flow_scopes[flow.id] = scope
+            addon.mappings[flow.id] = {}
+            stream = SSE({}, require_terminal=True, protocol=StreamProtocol.ANTHROPIC)
+            stream.transform(
+                b'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5",'
+                b'"usage":{"input_tokens":40,"cache_read_input_tokens":500,"output_tokens":12}}}\n\n',
+                final=False,
+            )
+            flow.response = FakeMessage(headers={"content-type": "text/event-stream"})
+            flow.response.stream = stream
+            addon.error(cast(HTTPFlow, flow))
+            session_usage = addon.stats.data["upstream_usage"]["by_session"][scope]
+            self.assertEqual(session_usage["total"]["cache_read_tokens"], 500)
+            self.assertEqual(session_usage["by_model"]["claude-sonnet-4-5"]["output_tokens"], 12)
 
 
 class EvalReportTests(unittest.TestCase):
