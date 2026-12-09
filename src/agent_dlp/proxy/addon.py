@@ -319,6 +319,15 @@ def _event_mime(mime: str) -> str | None:
 
 
 @dataclass(frozen=True)
+class DiscardedFlow:
+    """Per-flow state released by ``DLP._discard_protection``."""
+
+    owned: bool
+    scope: str | None
+    meta: Mapping[str, Any] | None
+
+
+@dataclass(frozen=True)
 class FlowEvent:
     outcome: str
     endpoint: str = ""
@@ -1362,11 +1371,11 @@ class DLP:
         try:
             await self._forward_protected(flow, port, scanner, spec)
         except asyncio.CancelledError:
-            meta = flow.metadata.pop(FLOW_EVENT_META, None)
-            if self._discard_protection(flow):
+            discarded = self._discard_protection(flow)
+            if discarded.owned:
                 endpoint = (
-                    str(meta.get("endpoint", ""))
-                    if isinstance(meta, Mapping)
+                    str(discarded.meta.get("endpoint", ""))
+                    if discarded.meta is not None
                     else endpoint_label(flow.request, spec, self.routes)
                 )
                 event = FlowEvent(outcome=RequestOutcome.FAILED.value, endpoint=endpoint, status=0, reason="cancelled")
@@ -1429,17 +1438,17 @@ class DLP:
         self._inflight_budget.release(self._flow_mapping_bytes.pop(flow_id, 0))
         self._snapshot_budget.release(self._stream_snapshot_bytes.pop(flow_id, 0))
 
-    def _discard_protection(self, flow: http.HTTPFlow) -> bool:
-        self._flow_scopes.pop(flow.id, None)
-        flow.metadata.pop(FLOW_EVENT_META, None)
+    def _discard_protection(self, flow: http.HTTPFlow) -> DiscardedFlow:
+        scope = self._flow_scopes.pop(flow.id, None)
+        meta = flow.metadata.pop(FLOW_EVENT_META, None)
         self._release_flow_budgets(flow.id)
         mapping = self.mappings.pop(flow.id, None)
         if mapping is not None:
             mapping.clear()
-        if flow.metadata.pop(PROTECTED_FLOW, False):
+        owned = bool(flow.metadata.pop(PROTECTED_FLOW, False))
+        if owned:
             self.stats.end_flow()
-            return True
-        return False
+        return DiscardedFlow(owned=owned, scope=scope, meta=meta if isinstance(meta, Mapping) else None)
 
     async def _fail_protected(
         self,
@@ -1452,7 +1461,7 @@ class DLP:
         request_bytes: int = 0,
         scan_ms: float = 0.0,
     ) -> None:
-        if not self._discard_protection(flow):
+        if not self._discard_protection(flow).owned:
             return
         if message is not None:
             await self._reject(
@@ -1750,10 +1759,8 @@ class DLP:
 
     def error(self, flow: http.HTTPFlow) -> None:
         tracked = flow.id in self.mappings
-        flow_scope = self._flow_scopes.get(flow.id)
-        meta = flow.metadata.pop(FLOW_EVENT_META, None)
-        owned = self._discard_protection(flow)
-        if owned or tracked:
+        discarded = self._discard_protection(flow)
+        if discarded.owned or tracked:
             response = flow.response
             mime = content_type(response) if tracked and response is not None else ""
             stream = _unwrap_stream(response)
@@ -1764,8 +1771,10 @@ class DLP:
                 disconnect_before_terminal=incomplete,
             )
             restoration = _finish_stream(response)
-            event = self._terminal_event(owned, meta, response=response, mime=mime, result=restoration, reason="flow_error")
-            self.stats.record_terminal(mime, restoration, scope=flow_scope, transport=transport, event=event)
+            event = self._terminal_event(
+                discarded.owned, discarded.meta, response=response, mime=mime, result=restoration, reason="flow_error",
+            )
+            self.stats.record_terminal(mime, restoration, scope=discarded.scope, transport=transport, event=event)
 
 
 addons = [DLP()]
