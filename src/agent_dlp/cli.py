@@ -204,7 +204,7 @@ def _persist_session_report(
     started_at: datetime,
     before_stats: Mapping[str, Any] | None,
 ) -> None:
-    from agent_dlp.stack.report import build_session_report, write_session_report
+    from agent_dlp.stack.report import build_session_report, collect_provenance, route_profile_for, write_session_report
 
     ended_at = datetime.now(UTC)
     after_stats = _capture_stats_safe(config)
@@ -218,7 +218,7 @@ def _persist_session_report(
             ended_at=ended_at,
             before_stats=before_stats,
             after_stats=after_stats,
-            route_profile="operator-route-pack" if config.routes_files else "built-in",
+            provenance=collect_provenance(route_profile=route_profile_for(config.routes_files)),
         )
         written = write_session_report(target, report, agent=agent, ended_at=ended_at)
         print(f"agent-dlp: saved session report to {written}", file=sys.stderr)

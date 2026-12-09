@@ -1150,6 +1150,7 @@ class FullStackTests(unittest.TestCase):
                 report = build_session_report(
                     agent="codex", mode="dlp-only", scope_id=scope_id, exit_code=0,
                     started_at=started, ended_at=datetime.now(UTC), before_stats=None, after_stats=after, home=temp_dir,
+                    provenance={},
                 )
                 upstream = report["proxy"]["upstream_usage"]
                 self.assertEqual(upstream["scope"], "session")
@@ -1161,7 +1162,6 @@ class FullStackTests(unittest.TestCase):
                 self.assertEqual(upstream["total"]["reasoning_tokens"], 15)
                 self.assertEqual(upstream["by_model"]["gpt-6.2-sol"]["reasoning_tokens"], 15)
                 self.assertEqual(upstream["by_model"]["claude-opus-5-5"]["cache_read_tokens"], 3000)
-                self.assertEqual(report["provenance"]["route_profile"], "built-in")
 
     def _assert_stateful_multi_turn_restoration(self, services: RunningStack, expected_placeholder: str) -> None:
         turn1 = provider_cases(CANARY)[0]

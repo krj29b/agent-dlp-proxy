@@ -6510,7 +6510,8 @@ class SessionReportTests(unittest.TestCase):
             after = {"dlp": stack._dlp_report(legacy, 0)}
             for session in (scope, None):
                 report = build_session_report(agent="claude", mode="combined", scope_id=session, exit_code=0,
-                                              started_at=now, ended_at=now, before_stats=None, after_stats=after, home=root)
+                                              started_at=now, ended_at=now, before_stats=None, after_stats=after, home=root,
+                                              provenance={})
                 saved = write_session_report(root, report, agent="claude", ended_at=now).read_text(encoding="utf-8")
                 for model in names:
                     self.assertNotIn(model, saved)
@@ -6752,7 +6753,7 @@ class SessionReportTests(unittest.TestCase):
 
             report = build_session_report(
                 agent="claude", mode="combined", scope_id=scope, exit_code=0,
-                started_at=started, ended_at=ended, before_stats=before, after_stats=after, home=home,
+                started_at=started, ended_at=ended, before_stats=before, after_stats=after, home=home, provenance={},
             )
             self.assertEqual(report["proxy"]["headroom"]["totals"]["tokens_saved"], 400)
             self.assertEqual(report["proxy"]["headroom"]["totals"]["compression_pct"], 20.0)
@@ -6766,7 +6767,7 @@ class SessionReportTests(unittest.TestCase):
 
             fallback_report = build_session_report(
                 agent="other", mode="combined", scope_id=None, exit_code=0,
-                started_at=started, ended_at=ended, before_stats=before, after_stats=after, home=home,
+                started_at=started, ended_at=ended, before_stats=before, after_stats=after, home=home, provenance={},
             )
             self.assertEqual(fallback_report["proxy"]["upstream_usage"]["scope"], "stack_delta")
             self.assertEqual(fallback_report["proxy"]["upstream_usage"]["total"]["calls"], 5)
@@ -6984,7 +6985,7 @@ class SessionReportTests(unittest.TestCase):
         from datetime import UTC, datetime
 
         from agent_dlp.dlp.sse import SSE, StreamProtocol
-        from agent_dlp.stack.report import _diff_headroom_row, build_session_report, collect_provenance
+        from agent_dlp.stack.report import _diff_headroom_row, build_session_report, collect_provenance, route_profile_for
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -7009,7 +7010,7 @@ class SessionReportTests(unittest.TestCase):
             self.assertEqual(clean_prov["route_profile"], "operator-route-pack")
 
             (repo / "pyproject.toml").write_text('[project]\nname = "agent-dlp-proxy"\nversion = "9.8.7"\n# dirty\n', encoding="utf-8")
-            dirty_prov = collect_provenance(root=repo)
+            dirty_prov = collect_provenance(route_profile="operator-route-pack", root=repo)
             self.assertTrue(dirty_prov["git_dirty"])
 
             now = datetime(2026, 12, 9, 1, 0, 0, tzinfo=UTC)
@@ -7033,9 +7034,12 @@ class SessionReportTests(unittest.TestCase):
             report = build_session_report(
                 agent="codex", mode="combined", scope_id=None, exit_code=0,
                 started_at=now, ended_at=now, before_stats=None, after_stats=None, home=root,
-                route_profile="operator-route-pack", repo_root=repo,
+                provenance=dirty_prov,
             )
-            self.assertEqual(report["provenance"], dirty_prov | {"route_profile": "operator-route-pack"})
+            self.assertEqual(report["provenance"], dirty_prov)
+            self.assertIsNot(report["provenance"], dirty_prov)
+            self.assertEqual(route_profile_for(()), "built-in")
+            self.assertEqual(route_profile_for((root / "custom.toml",)), "operator-route-pack")
 
             # CLI _persist_session_report selects operator-route-pack when routes_files is configured.
             cfg = runtime_config.RuntimeConfig(

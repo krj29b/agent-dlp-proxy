@@ -1,6 +1,6 @@
 """Per-session proxy delta reporting and local agent usage log cross-checks."""
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
@@ -12,13 +12,14 @@ import sqlite3
 import subprocess
 from tempfile import NamedTemporaryFile
 import tomllib
-from typing import Any
+from typing import Any, Literal
 
 from agent_dlp.config import ROOT
 from agent_dlp.dlp.usage import USAGE_FIELDS, UsageSnapshot, extract_usage, telemetry_model, usage_by_model
 
 
 REPORT_SCHEMA_VERSION = 1
+type RouteProfile = Literal["built-in", "operator-route-pack"]
 MAX_SCAN_LOG_FILES = 32
 
 
@@ -66,21 +67,35 @@ def _diff_bucket(before: Mapping[str, Any] | None, after: Mapping[str, Any] | No
     return _enrich_bucket(raw)
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
 def _opt_delta_int(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> int | None:
     val = after.get(key)
     if type(val) is not int:
         return None
-    p_val = prev.get(key)
-    return max(0, val - (p_val if type(p_val) is int else 0))
+    return max(0, val - _as_int(prev.get(key)))
+
+
+def _delta_int(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> int:
+    return _opt_delta_int(prev, after, key) or 0
 
 
 def _opt_delta_float(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> float | None:
-    val = after.get(key)
-    if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+    val = _finite_number(after.get(key))
+    if val is None:
         return None
-    p_val = prev.get(key)
-    base = float(p_val) if isinstance(p_val, (int, float)) and not isinstance(p_val, bool) and math.isfinite(p_val) else 0.0
-    return round(max(0.0, float(val) - base), 6)
+    return round(max(0.0, val - (_finite_number(prev.get(key)) or 0.0)), 6)
+
+
+def _pct(part: int | None, rest: int | None) -> float | None:
+    """Return ``part`` as a percentage of ``part + rest``; ``None`` when either is unknown or the sum is zero."""
+    if part is None or rest is None or part + rest <= 0:
+        return None
+    return round(part * 100.0 / (part + rest), 2)
 
 
 def _diff_headroom_cache(prev: Mapping[str, Any], after: Mapping[str, Any], tokens_saved: int) -> dict[str, Any]:
@@ -88,15 +103,11 @@ def _diff_headroom_cache(prev: Mapping[str, Any], after: Mapping[str, Any], toke
     cache_read = _opt_delta_int(prev, after, "cache_read_tokens")
     cache_busts = _opt_delta_int(prev, after, "cache_busts")
     cache_savings_usd = _opt_delta_float(prev, after, "cache_savings_usd")
-    hit_denom = (cache_read + new_input) if (cache_read is not None and new_input is not None) else 0
-    cache_hit_rate = round(cache_read * 100.0 / hit_denom, 2) if (cache_read is not None and hit_denom > 0) else None
-    comp_denom = (new_input + tokens_saved) if new_input is not None else 0
-    new_input_savings = round(tokens_saved * 100.0 / comp_denom, 2) if comp_denom > 0 else None
     return {
         "new_input_tokens": new_input,
-        "new_input_savings_pct": new_input_savings,
+        "new_input_savings_pct": _pct(tokens_saved, new_input),
         "cache_read_tokens": cache_read,
-        "cache_hit_rate_pct": cache_hit_rate,
+        "cache_hit_rate_pct": _pct(cache_read, new_input),
         "cache_busts": cache_busts,
         "cache_savings_usd": cache_savings_usd,
     }
@@ -112,16 +123,14 @@ def _pricing_outcome(tokens_saved: int, raw_saved_usd: float) -> tuple[float | N
 
 def _diff_headroom_row(before: Mapping[str, Any] | None, after: Mapping[str, Any]) -> dict[str, Any]:
     prev = before if isinstance(before, Mapping) else {}
-    requests = max(0, _as_int(after.get("requests", 0)) - _as_int(prev.get("requests", 0)))
-    compressed = max(0, _as_int(after.get("compressed", 0)) - _as_int(prev.get("compressed", 0)))
-    tokens_before = max(0, _as_int(after.get("tokens_before", 0)) - _as_int(prev.get("tokens_before", 0)))
-    tokens_saved = max(0, _as_int(after.get("tokens_saved", 0)) - _as_int(prev.get("tokens_saved", 0)))
-    raw_saved_usd = round(max(0.0, float(after.get("saved_usd") or 0.0) - float(prev.get("saved_usd") or 0.0)), 6)
+    tokens_before = _delta_int(prev, after, "tokens_before")
+    tokens_saved = _delta_int(prev, after, "tokens_saved")
+    raw_saved_usd = _opt_delta_float(prev, after, "saved_usd") or 0.0
     saved_usd, pricing_status = _pricing_outcome(tokens_saved, raw_saved_usd)
     return {
         "source": after.get("source", ""),
-        "requests": requests,
-        "compressed": compressed,
+        "requests": _delta_int(prev, after, "requests"),
+        "compressed": _delta_int(prev, after, "compressed"),
         "tokens_before": tokens_before,
         "tokens_saved": tokens_saved,
         "compression_pct": round(tokens_saved * 100.0 / tokens_before, 2) if tokens_before else 0.0,
@@ -561,7 +570,12 @@ def _git_output(root: Path, *args: str) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
-def collect_provenance(*, route_profile: str = "built-in", root: Path | None = None) -> dict[str, Any]:
+def route_profile_for(routes_files: Sequence[Path]) -> RouteProfile:
+    """Label the active route set without exposing operator route-pack paths."""
+    return "operator-route-pack" if routes_files else "built-in"
+
+
+def collect_provenance(*, route_profile: RouteProfile, root: Path | None = None) -> dict[str, Any]:
     """Collect non-sensitive runtime provenance (version, Git HEAD, dirty status, route profile)."""
     repo_root = root if root is not None else ROOT
     sha = _git_output(repo_root, "rev-parse", "--short=12", "HEAD")
@@ -584,11 +598,13 @@ def build_session_report(
     ended_at: datetime,
     before_stats: Mapping[str, Any] | None,
     after_stats: Mapping[str, Any] | None,
+    provenance: Mapping[str, Any],
     home: Path | None = None,
-    route_profile: str = "built-in",
-    repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Build a JSON-serializable session evaluation report combining proxy deltas and agent logs."""
+    """Build a JSON-serializable session evaluation report combining proxy deltas and agent logs.
+
+    Callers supply ``provenance`` (see ``collect_provenance``) so report assembly does not run Git.
+    """
     before_headroom = before_stats.get("headroom") if isinstance(before_stats, Mapping) else None
     after_headroom = after_stats.get("headroom") if isinstance(after_stats, Mapping) else None
     before_dlp = before_stats.get("dlp") if isinstance(before_stats, Mapping) else None
@@ -596,7 +612,7 @@ def build_session_report(
     duration_seconds = round(max(0.0, (ended_at - started_at).total_seconds()), 2)
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
-        "provenance": collect_provenance(route_profile=route_profile, root=repo_root),
+        "provenance": dict(provenance),
         "session": {
             "agent": agent,
             "mode": mode,
