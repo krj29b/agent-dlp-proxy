@@ -757,10 +757,11 @@ class DLPStats:
         mime: str,
         result: Restoration,
         *,
+        scope: str | None = None,
         transport: TransportOutcome = EMPTY_TRANSPORT,
         event: FlowEvent | None = None,
     ) -> None:
-        if self._stage_terminal(mime, result, transport=transport, event=event):
+        if self._stage_terminal(mime, result, scope=scope, transport=transport, event=event):
             self._schedule_flush()
 
     def _schedule_flush(self) -> None:
@@ -1749,6 +1750,7 @@ class DLP:
 
     def error(self, flow: http.HTTPFlow) -> None:
         tracked = flow.id in self.mappings
+        flow_scope = self._flow_scopes.get(flow.id)
         meta = flow.metadata.pop(FLOW_EVENT_META, None)
         owned = self._discard_protection(flow)
         if owned or tracked:
@@ -1763,7 +1765,7 @@ class DLP:
             )
             restoration = _finish_stream(response)
             event = self._terminal_event(owned, meta, response=response, mime=mime, result=restoration, reason="flow_error")
-            self.stats.record_terminal(mime, restoration, transport=transport, event=event)
+            self.stats.record_terminal(mime, restoration, scope=flow_scope, transport=transport, event=event)
 
 
 addons = [DLP()]

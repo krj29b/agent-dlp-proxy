@@ -10,7 +10,7 @@ USAGE_FIELDS = (
 )
 # Exact labels only: custom deployment names can contain confidential identifiers.
 _PUBLIC_MODELS = frozenset({
-    "claude-opus-5-5", "gemini-2.5-flash", "gemini-2.5-pro", "gpt-4o", "gpt-4o-mini", "gpt-6.2-sol",
+    "claude-opus-5-5", "claude-sonnet-4-5", "gemini-2.5-flash", "gemini-2.5-pro", "gpt-4o", "gpt-4o-mini", "gpt-6.2-sol",
 })
 
 
@@ -161,15 +161,19 @@ class UsageTracker:
         cached = (
             _nested_int(usage, "input_tokens_details", "cached_tokens")
             or _nested_int(usage, "prompt_tokens_details", "cached_tokens")
+            or _nonneg_int(usage.get("cached_input_tokens"))
         )
-        uncached = max(0, total_in - cached)
+        cache_write = _nonneg_int(usage.get("cache_write_input_tokens"))
+        uncached = max(0, total_in - cached - cache_write)
         output = _nonneg_int(usage.get("output_tokens")) or _nonneg_int(usage.get("completion_tokens"))
         reasoning = (
             _nested_int(usage, "output_tokens_details", "reasoning_tokens")
             or _nested_int(usage, "completion_tokens_details", "reasoning_tokens")
+            or _nonneg_int(usage.get("reasoning_output_tokens"))
         )
         self._uncached_input = max(self._uncached_input, uncached)
         self._cache_read = max(self._cache_read, cached)
+        self._cache_write = max(self._cache_write, cache_write)
         self._output = max(self._output, output)
         self._reasoning = max(self._reasoning, reasoning)
 

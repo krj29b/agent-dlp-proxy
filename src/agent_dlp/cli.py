@@ -218,6 +218,7 @@ def _persist_session_report(
             ended_at=ended_at,
             before_stats=before_stats,
             after_stats=after_stats,
+            route_profile="operator-route-pack" if config.routes_files else "built-in",
         )
         written = write_session_report(target, report, agent=agent, ended_at=ended_at)
         print(f"agent-dlp: saved session report to {written}", file=sys.stderr)
