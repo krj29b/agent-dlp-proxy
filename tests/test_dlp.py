@@ -96,7 +96,7 @@ from agent_dlp.stack import manager as stack
 from agent_dlp.stack import runner as service_runner
 from agent_dlp.stack.manager import format_dlp_stats, format_headroom_stats
 from agent_dlp.stack.state import Phase, StackState, read_state, write_state
-from benchmarks import accuracy
+from benchmarks import accuracy, eval_report
 from benchmarks.corpus import build_corpus, corpus_manifest
 from benchmarks.coding_fidelity import parse_tool, run_task, summarize
 from benchmarks.coding_tasks import TASKS, grade, respond
@@ -204,12 +204,25 @@ class AgentCliTests(unittest.TestCase):
             self.assertEqual(agent_dlp.main(["stats", "--watch", "--recent", "0"]), 0)
             config = load_runtime_config()
             cast(Mock, stack.start).assert_called_once_with(config)
-            cast(Mock, stack.stop).assert_called_once_with(config, warn=True)
-            cast(Mock, stack.stats).assert_called_once_with(watch=2.0, recent=0, config=config, json_output=False)
+            cast(Mock, stack.stop).assert_called_once_with(config, warn=True, save_stats=None)
+            cast(Mock, stack.stats).assert_called_once_with(
+                watch=2.0, recent=0, config=config, json_output=False, export_path=None,
+            )
             self.assertEqual(lock.call_count, 2)
+            cast(Mock, stack.stop).reset_mock()
+            cast(Mock, stack.stats).reset_mock()
+            self.assertEqual(agent_dlp.main(["stats", "--export", "snap.json"]), 0)
+            self.assertEqual(agent_dlp.main(["stop", "--save-stats", "final.json"]), 0)
+            cast(Mock, stack.stats).assert_called_once_with(
+                watch=None, recent=8, config=config, json_output=False, export_path=Path("snap.json"),
+            )
+            cast(Mock, stack.stop).assert_called_once_with(config, warn=True, save_stats=Path("final.json"))
 
     def test_invalid_stats_options_are_usage_errors(self) -> None:
-        for args in (["--watch", "nan"], ["--watch", "0"], ["--recent", "-1"], ["--json", "--watch"]):
+        for args in (
+            ["--watch", "nan"], ["--watch", "0"], ["--recent", "-1"], ["--json", "--watch"],
+            ["--export", "out.json", "--watch"],
+        ):
             with self.subTest(args=args), redirect_stderr(StringIO()), patch.object(stack, "stats") as stats:
                 self.assertEqual(agent_dlp.main(["stats", *args]), 2)
                 stats.assert_not_called()
@@ -897,6 +910,33 @@ class RuntimeConfigTests(unittest.TestCase):
         data = json.loads(output.getvalue())
         self.assertEqual(data["schema_version"], 1)
         self.assertEqual(data["proxy_port"], 18000)
+
+    def test_event_log_config_env_cli_and_validation(self) -> None:
+        self.assertFalse(DEFAULT_CONFIG.event_log)
+        self.assertEqual(DEFAULT_CONFIG.event_log_file, DEFAULT_CONFIG.state_dir / "dlp-events.jsonl")
+        with tempfile.TemporaryDirectory() as folder:
+            config_file = Path(folder) / "settings.toml"
+            config_file.write_text("[observability]\nevent_log = true\n", encoding="utf-8")
+            from_file = load_runtime_config(config_file=str(config_file), environ={})
+            self.assertTrue(from_file.event_log)
+            self.assertEqual(from_file.event_log_file, from_file.state_dir / "dlp-events.jsonl")
+            for raw, expected in (("0", False), ("false", False), ("off", False), ("1", True), ("yes", True), ("on", True)):
+                cfg = load_runtime_config(config_file=str(config_file), environ={"DLP_EVENT_LOG": raw})
+                self.assertIs(cfg.event_log, expected)
+            with redirect_stdout(out := StringIO()), patch.dict(os.environ, {"DLP_EVENT_LOG": "0"}):
+                self.assertEqual(agent_dlp.main(["--event-log", "config", "show", "--json"]), 0)
+            self.assertTrue(json.loads(out.getvalue())["event_log"])
+            with redirect_stdout(out2 := StringIO()), patch.dict(os.environ, {"DLP_EVENT_LOG": "1"}):
+                self.assertEqual(agent_dlp.main(["--no-event-log", "config", "show", "--json"]), 0)
+            self.assertFalse(json.loads(out2.getvalue())["event_log"])
+            with patch.dict(os.environ, {SNAPSHOT_ENV: from_file.snapshot()}):
+                self.assertEqual(child_runtime_config(), from_file)
+            for invalid in ("maybe", "2", ""):
+                with self.assertRaisesRegex(ConfigError, "boolean"):
+                    load_runtime_config(environ={"DLP_EVENT_LOG": invalid})
+            config_file.write_text('[observability]\nevent_log = "true"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "boolean"):
+                load_runtime_config(config_file=str(config_file), environ={})
 
     def test_active_config_change_requires_restart(self) -> None:
         config = replace(DEFAULT_CONFIG, proxy_port=18000)
@@ -2388,6 +2428,159 @@ class TransportTests(unittest.TestCase):
         assert live_invalid is not None
         self.assertEqual((live_invalid["tokens_before"], live_invalid["tokens_saved"]), (100, 20))
 
+    def test_headroom_live_stats_enriched_and_aggregation(self) -> None:
+        full_payload = json.dumps({
+            "summary": {
+                "mode": "token",
+                "api_requests": 12,
+                "compression": {"requests_compressed": 10, "total_tokens_before": 100000, "total_tokens_saved_all_layers": 12000},
+                "cost": {"total_saved_usd": 0.30},
+            },
+            "tokens": {"new_input_tokens": 80000, "new_input_savings_percent": 13.04},
+            "prefix_cache": {
+                "totals": {"cache_read_tokens": 1200000, "hit_rate": 93.75, "bust_count": 0, "net_savings_usd": 0.21},
+            },
+        }).encode("utf-8")
+        second_payload = json.dumps({
+            "summary": {
+                "mode": "token",
+                "api_requests": 4,
+                "compression": {"requests_compressed": 4, "total_tokens_before": 20000, "total_tokens_saved_all_layers": 2500},
+                "cost": {"total_saved_usd": 0.05},
+            },
+            "tokens": {"new_input_tokens": 18239, "new_input_savings_percent": 12.05},
+            "prefix_cache": {
+                "totals": {"cache_read_tokens": 250752, "hit_rate": 93.22, "bust_count": 1, "net_savings_usd": 0.0511},
+            },
+        }).encode("utf-8")
+        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: full_payload))))):
+            live = stack.headroom_live_stats(8782)
+        assert live is not None
+        self.assertEqual(live["mode"], "token")
+        self.assertEqual((live["new_input_tokens"], live["cache_read_tokens"], live["cache_busts"]), (80000, 1200000, 0))
+        self.assertAlmostEqual(live["new_input_savings_pct"], 13.04)
+        self.assertAlmostEqual(live["cache_hit_rate_pct"], 93.75)
+        self.assertAlmostEqual(live["cache_savings_usd"], 0.21)
+
+        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: second_payload))))):
+            live2 = stack.headroom_live_stats(8781)
+        assert live2 is not None
+        report = stack._headroom_report([("anthropic", 8781, live2), ("openai", 8782, live), ("google", 8783, None)])
+        totals = report["totals"]
+        self.assertEqual((totals["cache_read_tokens"], totals["new_input_tokens"], totals["cache_busts"]), (1450752, 98239, 1))
+        self.assertAlmostEqual(totals["cache_hit_rate_pct"], 1450752 * 100.0 / (1450752 + 98239), places=4)
+        self.assertAlmostEqual(totals["new_input_savings_pct"], 14500 * 100.0 / (98239 + 14500), places=4)
+        self.assertAlmostEqual(totals["cache_savings_usd"], 0.2611, places=4)
+        rendered = "\n".join(stack._render_headroom(report))
+        self.assertIn("Prefix cache: 93.7% hit (1,450,752 cached / 98,239 new) | 1 busts | New-input compression: 12.9% | Cache saved: $0.2611", rendered)
+
+        # Partial/invalid types and zero denominators stay None and render cleanly.
+        bad_payload = json.dumps({
+            "summary": {"api_requests": 1, "mode": 123},
+            "tokens": {"new_input_tokens": 0, "new_input_savings_percent": -1.0},
+            "prefix_cache": {"totals": {"cache_read_tokens": 0, "hit_rate": float("nan") if False else "bad", "bust_count": True, "net_savings_usd": "nope"}},
+        }).encode("utf-8")
+        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: bad_payload))))):
+            zero_live = stack.headroom_live_stats(8782)
+        assert zero_live is not None
+        self.assertIsNone(zero_live["mode"])
+        self.assertIsNone(zero_live["cache_busts"])
+        zero_report = stack._headroom_report([("openai", 8782, zero_live)])
+        self.assertIsNone(zero_report["totals"]["cache_hit_rate_pct"])
+        self.assertIsNone(zero_report["totals"]["new_input_savings_pct"])
+        zero_rendered = "\n".join(stack._render_headroom(zero_report))
+        self.assertIn("Prefix cache: 0 cached", zero_rendered)
+
+        offline_rendered = "\n".join(format_headroom_stats([("openai", 8782, None)]))
+        self.assertNotIn("Prefix cache:", offline_rendered)
+        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: b"[]"))))):
+            self.assertIsNone(stack.headroom_live_stats(8782))
+
+    def test_stats_export_and_pre_stop_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg = runtime_config.RuntimeConfig(mode=Mode.DLP_ONLY, state_dir=root)
+            dlp_stats = DLPStats(cfg.stats_file)
+            dlp_stats.reset()
+            dlp_stats.record_request({"[REDACTED_SECRET_1]": "synthetic fixture"}, endpoint="api.openai.com/v1/responses")
+            export_path = root / "exports" / "run-01.json"
+
+            with redirect_stdout(out := StringIO()):
+                self.assertEqual(agent_dlp.main(["--mode", "dlp-only", "--state-dir", str(root), "stats", "--export", str(export_path)]), 0)
+            self.assertIn("DLP", out.getvalue())
+            exported = json.loads(export_path.read_text(encoding="utf-8"))
+            self.assertIn("collected_at", exported)
+            self.assertEqual(exported["dlp"]["requests"], 1)
+            self.assertEqual([p.name for p in export_path.parent.iterdir()], ["run-01.json"])
+
+            with redirect_stdout(json_out := StringIO()):
+                stack.stats(recent=0, config=cfg, json_output=True, export_path=export_path)
+            self.assertEqual(json.loads(json_out.getvalue())["dlp"]["requests"], 1)
+
+            # Invalid CLI combinations on stack/manager.py entry point.
+            for bad_argv in (["--export", str(export_path)], ["--save-stats", str(export_path)]):
+                with (
+                    patch.object(sys, "argv", [str(ROOT / "src" / "agent_dlp" / "stack" / "manager.py"), "start", *bad_argv]),
+                    redirect_stderr(StringIO()),
+                    self.assertRaises(SystemExit) as exc,
+                ):
+                    run_path(sys.argv[0], run_name="__main__")
+                self.assertEqual(exc.exception.code, 2)
+
+            # Pre-stop automatic capture when owned processes are running.
+            state_path = root / "processes.json"
+            write_state(state_path, StackState(
+                config=cfg.fingerprint(), mode=Mode.DLP_ONLY, phase=Phase.READY,
+                processes=[{"pid": 42, "created": 100.0, "name": "mitmdump", "port": cfg.proxy_port}],
+            ))
+            events_order: list[str] = []
+
+            def fake_terminate(owners: object, stop_cfg: object) -> None:
+                events_order.append("terminate")
+                self.assertTrue((root / "last-run-stats.json").is_file())
+
+            with (
+                patch.object(stack, "STATE", state_path),
+                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
+                patch.object(stack, "_terminate", side_effect=fake_terminate),
+            ):
+                stack.stop(cfg)
+            self.assertEqual(events_order, ["terminate"])
+            captured = json.loads((root / "last-run-stats.json").read_text(encoding="utf-8"))
+            self.assertIn("collected_at", captured)
+            self.assertEqual(captured["dlp"]["requests"], 1)
+
+            # Repeated stop when already stopped does not overwrite last-run-stats.json.
+            (root / "last-run-stats.json").write_text('{"marker": "keep"}', encoding="utf-8")
+            with patch.object(stack, "STATE", state_path), patch.object(stack, "_owned_processes", return_value={}):
+                stack.stop(cfg)
+            self.assertEqual(json.loads((root / "last-run-stats.json").read_text(encoding="utf-8")), {"marker": "keep"})
+
+            # --save-stats writes to explicit path and fails open if probe raises.
+            custom_save = root / "custom-stop.json"
+            write_state(state_path, StackState(
+                config=cfg.fingerprint(), mode=Mode.DLP_ONLY, phase=Phase.READY,
+                processes=[{"pid": 42, "created": 100.0, "name": "mitmdump", "port": cfg.proxy_port}],
+            ))
+            with (
+                patch.object(stack, "STATE", state_path),
+                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
+                patch.object(stack, "_terminate") as term_mock,
+            ):
+                stack.stop(cfg, save_stats=custom_save)
+            term_mock.assert_called_once()
+            self.assertTrue(custom_save.is_file())
+
+            with (
+                patch.object(stack, "STATE", state_path),
+                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
+                patch.object(stack, "_collect_stats", side_effect=OSError("probe failed")),
+                patch.object(stack, "_terminate") as term_fail_open,
+            ):
+                stack.stop(cfg, save_stats=root / "missing.json")
+            term_fail_open.assert_called_once()
+            self.assertFalse((root / "missing.json").exists())
+
     def test_read_dlp_report_retries_transient_permission_error(self) -> None:
         body = json.dumps({"schema_version": 2, "requests": 3})
         calls = 0
@@ -3083,6 +3276,125 @@ class DlpHookTests(unittest.TestCase):
                 first.result(timeout=5)
                 second.result(timeout=5)
             self.assertEqual(json.loads(stats.path.read_bytes())["requests"], 2)
+
+    def test_event_log_disabled_by_default_and_enabled_lifecycle(self) -> None:
+        secret = "sk-test1234567890abcdefghij"
+        query_marker = "private-query-value"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Disabled by default: zero event log file created.
+            default_addon = self._make_addon(folder)
+            req = FakeRequest(path=f"/v1/responses?k={query_marker}", content=json.dumps({"input": secret}).encode())
+            flow = FakeFlow("f-default", req)
+            asyncio.run(default_addon.request(cast(HTTPFlow, flow)))
+            flow.response = FakeMessage(content=json.dumps({"output": next(iter(default_addon.mappings[flow.id]))}).encode(), headers={"content-type": "application/json"})
+            asyncio.run(default_addon.response(cast(HTTPFlow, flow)))
+            self.assertFalse((root / "dlp-events.jsonl").exists())
+
+            # Enabled via event_log_file.
+            events_path = root / "enabled" / "dlp-events.jsonl"
+            addon = DLP(root / "enabled" / "dlp-stats.json", event_log_file=events_path)
+            addon.scanner = Scanner(Policy())
+            addon.stats.reset(policy=Policy(), scanner=addon.scanner, resources=addon.resource_metrics)
+
+            # 1. Protected JSON flow.
+            json_flow = FakeFlow("f-json", FakeRequest(path=f"/v1/responses?secret={query_marker}", content=json.dumps({"input": secret}).encode()))
+            asyncio.run(addon.request(cast(HTTPFlow, json_flow)))
+            token = next(iter(addon.mappings[json_flow.id]))
+            json_flow.response = FakeMessage(content=json.dumps({"output": token}).encode(), headers={"content-type": "application/json"})
+            json_flow.response.status_code = 200
+            asyncio.run(addon.response(cast(HTTPFlow, json_flow)))
+            # Duplicate error hook after response does not double-emit.
+            addon.error(cast(HTTPFlow, json_flow))
+
+            # 2. Protected SSE flow.
+            sse_flow = FakeFlow("f-sse", FakeRequest(content=json.dumps({"input": secret}).encode()))
+            asyncio.run(addon.request(cast(HTTPFlow, sse_flow)))
+            sse_token = next(iter(addon.mappings[sse_flow.id]))
+            sse_flow.response = FakeMessage(headers={"content-type": "text/event-stream"})
+            sse_flow.response.status_code = 200
+            addon.responseheaders(cast(HTTPFlow, sse_flow))
+            b"".join(sse_flow.response.stream(self._stats_delta(sse_token)))
+            b"".join(sse_flow.response.stream(b"data: [DONE]\n\n"))
+            asyncio.run(addon.response(cast(HTTPFlow, sse_flow)))
+
+            # 3. Error terminal flow followed by duplicate response hook emits once.
+            err_flow = FakeFlow("f-err", FakeRequest(content=json.dumps({"input": secret}).encode()))
+            asyncio.run(addon.request(cast(HTTPFlow, err_flow)))
+            err_flow.response = FakeMessage(headers={"content-type": "text/event-stream"})
+            addon.responseheaders(cast(HTTPFlow, err_flow))
+            addon.error(cast(HTTPFlow, err_flow))
+            asyncio.run(addon.response(cast(HTTPFlow, err_flow)))
+
+            # 4. Rejected 415, 414 path_length, 413 oversize headers, 422 bad encoding, 503 scanner unavailable.
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow("f-415", FakeRequest(method="GET")))))
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow("f-414", FakeRequest(path="/v1/responses/" + ("a" * 2100))))))
+            oversize_headers = FakeFlow("f-413h", FakeRequest(headers={"content-type": "application/json", "content-length": str(MAX_BODY + 1)}))
+            addon.requestheaders(cast(HTTPFlow, oversize_headers))
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow("f-422", FakeRequest(content=b"not-gzip", headers={"content-type": "application/json", "content-encoding": "gzip"})))))
+            saved_scanner = addon.scanner
+            addon.scanner = None
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow("f-503", FakeRequest(content=b"{}")))))
+            addon.scanner = saved_scanner
+
+            # 5. Compression-only mode emits zero DLP events.
+            addon.config = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY)
+            asyncio.run(addon.request(cast(HTTPFlow, FakeFlow("f-comp", FakeRequest(content=b"{}")))))
+            addon.config = DEFAULT_CONFIG
+
+            raw = events_path.read_text(encoding="utf-8")
+            self.assertNotIn(secret, raw)
+            self.assertNotIn(query_marker, raw)
+            records = [json.loads(line) for line in raw.splitlines()]
+            self.assertEqual(len(records), 8)
+            self.assertEqual([r["outcome"] for r in records], [
+                "protected", "protected", "protected", "rejected", "rejected", "blocked", "blocked", "blocked",
+            ])
+            self.assertEqual(records[0]["schema_version"], 1)
+            self.assertEqual((records[0]["status"], records[0]["response_mime"], records[0]["placeholders_restored"]), (200, "json", 1))
+            self.assertEqual((records[0]["redactions_total"], records[0]["by_kind"]), (1, {"SECRET": 1}))
+            self.assertEqual((records[1]["response_mime"], records[1]["placeholders_restored"]), ("sse", 1))
+            self.assertEqual(records[2]["reason"], "flow_error")
+            self.assertEqual((records[3]["status"], records[3]["reason"]), (415, "method"))
+            self.assertEqual((records[4]["status"], records[4]["reason"]), (414, "path_length"))
+            self.assertEqual((records[5]["status"], records[5]["reason"]), (413, "request_too_large"))
+            self.assertEqual((records[6]["status"], records[6]["reason"]), (422, "body_encoding"))
+            self.assertEqual((records[7]["status"], records[7]["reason"]), (503, "scanner_unavailable"))
+
+    def test_event_log_rotation_and_fail_open(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            events_path = root / "dlp-events.jsonl"
+            stats = DLPStats(root / "dlp-stats.json", event_log=events_path, max_event_log_bytes=600)
+            stats.reset()
+            for idx in range(5):
+                event = dlp_headroom_addon.FlowEvent(
+                    outcome="protected", endpoint=f"api.openai.com/v1/responses-{idx}", status=200,
+                    request_bytes=128, scan_ms=1.2, redactions_total=1, by_kind={"SECRET": 1},
+                    response_mime="json", placeholders_restored=1,
+                )
+                stats.record_outcome("requests", event=event)
+            backup = root / "dlp-events.jsonl.1"
+            self.assertTrue(events_path.is_file())
+            self.assertTrue(backup.is_file())
+            all_lines = backup.read_text(encoding="utf-8").splitlines() + events_path.read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(all_lines), 2)
+            self.assertLessEqual(events_path.stat().st_size, 600)
+
+            # Fail-open when event log parent is a file: warns once, preserves stats, recovers.
+            blocker = root / "blocked-dir"
+            blocker.write_text("file", encoding="utf-8")
+            fail_stats = DLPStats(root / "stats2.json", event_log=blocker / "dlp-events.jsonl")
+            fail_stats.reset()
+            sample_event = dlp_headroom_addon.FlowEvent(outcome="rejected", endpoint="api.openai.com/v1/responses", status=415, reason="method")
+            with self.assertLogs("ai-dlp") as logs:
+                fail_stats.record_outcome("rejected", reason="method", status=415, event=sample_event)
+                fail_stats.record_outcome("rejected", reason="method", status=415, event=sample_event)
+            self.assertEqual(logs.output, ["WARNING:ai-dlp:DLP could not update local event log"])
+            self.assertEqual(json.loads((root / "stats2.json").read_text(encoding="utf-8"))["rejected"], 2)
+            blocker.unlink()
+            fail_stats.record_outcome("rejected", reason="method", status=415, event=sample_event)
+            self.assertTrue((blocker / "dlp-events.jsonl").is_file())
 
     def test_request_routes_openai_sanitizes_and_restores_json_response(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -6623,6 +6935,69 @@ class SessionReportTests(unittest.TestCase):
             self.assertIn("could not save session report", fail_err.getvalue())
 
 
+class EvalReportTests(unittest.TestCase):
+    def test_eval_report_buckets_percentiles_headroom_and_comparison(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            events_file = root / "dlp-events.jsonl"
+            rows = [
+                {"outcome": "protected", "endpoint": "api.openai.com/v1/responses", "request_bytes": 500, "scan_ms": 2.0, "redactions_total": 2, "by_kind": {"SECRET": 2}, "response_mime": "json", "placeholders_restored": 2, "decode_errors": 0, "sse_abort": False},
+                {"outcome": "protected", "endpoint": "api.openai.com/v1/responses", "request_bytes": 50_000, "scan_ms": 12.5, "redactions_total": 1, "by_kind": {"EMAIL_ADDRESS": 1}, "response_mime": "sse", "placeholders_restored": 1, "decode_errors": 0, "sse_abort": False},
+                {"outcome": "protected", "endpoint": "api.anthropic.com/v1/messages", "request_bytes": 250_000, "scan_ms": 40.0, "redactions_total": 0, "by_kind": {}, "response_mime": "sse", "placeholders_restored": 0, "decode_errors": 0, "sse_abort": True},
+                {"outcome": "protected", "endpoint": "api.openai.com/v1/responses", "request_bytes": 2_000_000, "scan_ms": 80.0, "redactions_total": 3, "by_kind": {"SECRET": 3}, "response_mime": "other", "placeholders_restored": 0, "decode_errors": 1, "sse_abort": False},
+                {"outcome": "rejected", "endpoint": "api.openai.com/v1/responses", "request_bytes": 0, "scan_ms": 0.0, "redactions_total": 0, "by_kind": {}, "response_mime": None, "placeholders_restored": 0, "decode_errors": 0, "sse_abort": False},
+            ]
+            events_file.write_text(
+                "\n".join([*(json.dumps(r) for r in rows), "corrupt-json", "[1,2,3]", ""]) + "\n",
+                encoding="utf-8",
+            )
+            stats_file = root / "stats.json"
+            stats_file.write_text(json.dumps({
+                "headroom": {"totals": {
+                    "requests": 10, "compressed": 8, "tokens_before": 10000, "tokens_saved": 1500,
+                    "compression_pct": 15.0, "cache_hit_rate_pct": 90.0, "cache_read_tokens": 9000,
+                    "new_input_tokens": 1000, "new_input_savings_pct": 12.0, "cache_busts": 0,
+                    "saved_usd": 0.12, "cache_savings_usd": 0.08,
+                }},
+            }), encoding="utf-8")
+            baseline_file = root / "baseline.json"
+            baseline_file.write_text(json.dumps({
+                "latency": {"overall": {"avg": 30.0, "p95": 70.0, "max": 75.0}},
+                "redactions": {"total": 4},
+                "restoration": {"placeholders_restored_total": 2, "fallback_events": 1},
+                "headroom": {"totals": {"requests": 8, "tokens_saved": 1000, "cache_hit_rate_pct": 85.0}},
+            }), encoding="utf-8")
+
+            with redirect_stdout(json_out := StringIO()):
+                rc = eval_report.main([str(events_file), "--stats", str(stats_file), "--compare", str(baseline_file), "--json"])
+            self.assertEqual(rc, 0)
+            report = json.loads(json_out.getvalue())
+            self.assertEqual((report["events_total"], report["skipped_lines"]), (5, 2))
+            self.assertEqual(report["outcomes"], {"protected": 4, "rejected": 1})
+            self.assertEqual(report["redactions"]["total"], 6)
+            self.assertEqual(report["redactions"]["by_kind"], {"EMAIL_ADDRESS": 1, "SECRET": 5})
+            self.assertEqual(report["latency"]["overall"]["count"], 4)
+            self.assertEqual(report["latency"]["overall"]["max"], 80.0)
+            self.assertEqual(report["latency"]["by_size"]["<10KB"]["count"], 1)
+            self.assertEqual(report["latency"]["by_size"]["10-100KB"]["count"], 1)
+            self.assertEqual(report["latency"]["by_size"]["100KB-1MB"]["count"], 1)
+            self.assertEqual(report["latency"]["by_size"][">1MB"]["count"], 1)
+            self.assertEqual((report["restoration"]["placeholders_restored_total"], report["restoration"]["fallback_events"]), (3, 2))
+            self.assertEqual(report["comparison"]["redactions_total"], {"baseline": 4, "current": 6, "delta": 2})
+            self.assertEqual(report["comparison"]["headroom_cache_hit_rate_pct"]["delta"], 5.0)
+
+            with redirect_stdout(text_out := StringIO()):
+                self.assertEqual(eval_report.main([str(events_file), "--stats", str(stats_file), "--compare", str(baseline_file)]), 0)
+            rendered = text_out.getvalue()
+            self.assertIn("Events: 5 (skipped malformed: 2)", rendered)
+            self.assertIn("Comparison vs baseline", rendered)
+            self.assertIn("prefix_cache=90.0%", rendered)
+
+            with redirect_stderr(err_out := StringIO()):
+                self.assertEqual(eval_report.main([str(root / "missing.jsonl")]), 2)
+            self.assertIn("eval_report:", err_out.getvalue())
+
+
 def _selected_suite(
     classes: Sequence[type[unittest.TestCase]], selectors: Sequence[str], parser: argparse.ArgumentParser,
 ) -> unittest.TestSuite:
@@ -6661,7 +7036,7 @@ def main(argv: list[str] | None = None) -> int:
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
             TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
-            SessionReportTests, SkillPackageTests,
+            SessionReportTests, SkillPackageTests, EvalReportTests,
         ))
     if args.with_prose_ner:
         classes.append(ProseNerTests)

@@ -509,7 +509,9 @@ class RunningStack:
         raise AssertionError("Flow did not produce a terminal cleanup event")
 
 
-def fixture_config(folder: Path, mode: Mode, stats_unavailable: bool, routes_file: Path | None = None) -> RuntimeConfig:
+def fixture_config(
+    folder: Path, mode: Mode, stats_unavailable: bool, routes_file: Path | None = None, *, event_log: bool = False,
+) -> RuntimeConfig:
     if stats_unavailable:
         (folder / "statistics").touch()
     anthropic, openai, google, proxy = free_ports(4)
@@ -518,6 +520,7 @@ def fixture_config(folder: Path, mode: Mode, stats_unavailable: bool, routes_fil
         DEFAULT_CONFIG, mode=mode, anthropic_port=anthropic, openai_port=openai, google_port=google,
         proxy_port=proxy, ca_dir=folder / "ca", state_dir=folder / "logs",
         routes_files=(routes_file,) if routes_file is not None else (), routes=routes,
+        event_log=event_log,
     )
 
 
@@ -568,6 +571,7 @@ def running_stack(
     extra_provider: tuple[MockProvider, Sequence[str]] | None = None,
     scanner_failure: bool = False,
     privacy_dir: Path | None = None, privacy_canary: str = "",
+    event_log: bool = False,
 ) -> Iterator[RunningStack]:
     quiet = any((protocol_probe, token_fixture, responder is not None))
     with (
@@ -576,7 +580,7 @@ def running_stack(
     ):
         folder = Path(temp)
         config = replace(
-            fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file),
+            fixture_config(folder, mode, stats_unavailable or quiet, routes_file=routes_file, event_log=event_log),
             route_policy=route_policy,
         )
         host_map = dict.fromkeys(extra_provider[1], extra_provider[0].server_port) if extra_provider else None
@@ -1008,6 +1012,64 @@ class FullStackTests(unittest.TestCase):
                 return raw, snapshot
             time.sleep(0.05)
         raise AssertionError("DLP statistics did not record terminal cleanup")
+
+    def _await_event_lines(self, path: Path, expected: int) -> list[str]:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if path.is_file():
+                lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if len(lines) == expected:
+                    return lines
+            time.sleep(0.05)
+        raise AssertionError(f"Expected {expected} lines in {path}")
+
+    def _assert_no_private_markers(self, text: str, markers: Sequence[str]) -> None:
+        for private in markers:
+            self.assertNotIn(private, text)
+
+    def _assert_exported_snapshot(self, path: Path, expected_redactions: int, markers: Sequence[str]) -> None:
+        self.assertTrue(path.is_file())
+        raw = path.read_text(encoding="utf-8")
+        self._assert_no_private_markers(raw, markers)
+        data = json.loads(raw)
+        self.assertIn("collected_at", data)
+        self.assertEqual(data["dlp"]["redactions_total"], expected_redactions)
+
+    def test_event_log_and_stats_export_from_loopback(self) -> None:
+        literal = "synthetic-project-literal"
+        model = "synthetic-private-model"
+        query = "synthetic-private-query"
+        markers = (CANARY, literal, model, query)
+        with tempfile.TemporaryDirectory() as temp:
+            temp_dir = Path(temp)
+            policy = temp_dir / "policy.toml"
+            policy.write_text(f'[deny_terms]\nPROJECT = ["{literal}"]\n', encoding="utf-8")
+            export_path = temp_dir / "exported-stats.json"
+            stack_dir = temp_dir / "stack"
+            stack_dir.mkdir()
+            with running_stack(mode=Mode.DLP_ONLY, policy_file=policy, event_log=True, privacy_dir=stack_dir) as services:
+                self._send_stats_fixtures(services, literal, model, query)
+                rejected_case = ProviderCase("api.openai.com", "/v1/responses", {})
+                with services.response(rejected_case, b"", method="GET") as resp:
+                    self.assertEqual(resp.status, 415)
+                    resp.read()
+                logs_dir = services.folder / "logs"
+                _, saved = self._await_stats_snapshot(logs_dir / "dlp-stats.json")
+                events_path = logs_dir / "dlp-events.jsonl"
+                lines = self._await_event_lines(events_path, 3)
+                self._assert_no_private_markers(events_path.read_text(encoding="utf-8"), markers)
+                events = [json.loads(line) for line in lines]
+                self.assertEqual(sorted(e["outcome"] for e in events), ["protected", "protected", "rejected"])
+                self.assertEqual(sorted(str(e["response_mime"]) for e in events), ["None", "json", "sse"])
+                self.assertEqual(sum(e["redactions_total"] for e in events), saved["redactions_total"])
+                self.assertEqual(sum(e["placeholders_restored"] for e in events), saved["restoration"]["placeholders_restored_total"])
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(agent_dlp.main([
+                        "--mode", "dlp-only", "--state-dir", str(logs_dir), "stats", "--export", str(export_path),
+                    ]), 0)
+                self._assert_exported_snapshot(export_path, saved["redactions_total"], markers)
+                stack.write_state(stack.STATE, replace(stack.read_state(stack.STATE), phase=Phase.READY, operator=None))
+            self._assert_exported_snapshot(logs_dir / "last-run-stats.json", saved["redactions_total"], markers)
 
     def _assert_stateful_multi_turn_restoration(self, services: RunningStack, expected_placeholder: str) -> None:
         turn1 = provider_cases(CANARY)[0]

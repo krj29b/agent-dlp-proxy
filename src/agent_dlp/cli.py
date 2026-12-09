@@ -22,7 +22,10 @@ from agent_dlp.dlp.local import (
     sanitize_text_input, scan_text_input,
 )
 from agent_dlp.dlp.policy import PolicyError, load_policy
-from agent_dlp.config import ENV_KEYS, LOOPBACK, ROOT, ConfigError, RoutePolicy, RuntimeConfig, VaultScope, load_runtime_config, local_policy_path
+from agent_dlp.config import (
+    BOOL_KEYS, ENV_KEYS, LOOPBACK, ROOT, ConfigError, RoutePolicy, RuntimeConfig, VaultScope, load_runtime_config,
+    local_policy_path,
+)
 from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session
 
 
@@ -64,7 +67,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-file", help="Select the runtime configuration TOML file")
     parser.add_argument("--dlp-policy-file", help="Select the policy TOML file for scan or sanitize")
     for key, variable in ENV_KEYS.items():
-        parser.add_argument("--" + key.replace("_", "-"), help=f"Override {variable} and the configuration file")
+        flag = "--" + key.replace("_", "-")
+        if key in BOOL_KEYS:
+            parser.add_argument(
+                flag, action=argparse.BooleanOptionalAction, default=None,
+                help=f"Override {variable} and the configuration file",
+            )
+        else:
+            parser.add_argument(flag, help=f"Override {variable} and the configuration file")
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
     run = commands.add_parser("run", help="Start the selected mode and run a coding agent")
     run.add_argument("--legacy-wrapper", action="store_true", help=argparse.SUPPRESS)
@@ -77,7 +87,11 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("agent", help="Agent CLI name (built in: codex, claude, opencode)")
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
     commands.add_parser("start", help="Start the stack and wait for readiness")
-    commands.add_parser("stop", help="Stop the stack")
+    stop_parser = commands.add_parser("stop", help="Stop the stack")
+    stop_parser.add_argument(
+        "--save-stats", type=Path, metavar="PATH",
+        help="Capture combined stats snapshot to PATH before stopping services",
+    )
     commands.add_parser("restart", help="Stop owned services and start with the selected configuration")
     status = commands.add_parser("status", help="Report the lifecycle state and protection")
     status.add_argument("--json", action="store_true", help="Print versioned JSON")
@@ -86,6 +100,7 @@ def _parser() -> argparse.ArgumentParser:
     stats.add_argument("--json", action="store_true", help="Print versioned JSON")
     stats.add_argument("--watch", nargs="?", const=2.0, type=float, metavar="SECONDS", help="Refresh stats (default: 2s)")
     stats.add_argument("--recent", type=int, default=8, metavar="COUNT", help="Show this many recent events (0 to hide)")
+    stats.add_argument("--export", type=Path, metavar="PATH", help="Atomically export combined stats JSON to PATH")
     diagnostics = commands.add_parser("doctor", help="Check local runtime prerequisites")
     diagnostics.add_argument("--protocol-probe", action="store_true", help="Run synthetic JSON and SSE fixtures on loopback")
     diagnostics.add_argument("--json", action="store_true", help="Print versioned JSON")
@@ -380,8 +395,17 @@ def _inspect_config(args: argparse.Namespace, config: RuntimeConfig) -> int:
     return 2 if result["outcome"] in ("ambiguous", "path_too_long") else 0
 
 
+def _cli_overrides(args: argparse.Namespace) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for key in ENV_KEYS:
+        value = getattr(args, key)
+        if value is not None:
+            overrides[key] = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    return overrides
+
+
 def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    overrides = {key: value for key in ENV_KEYS if (value := getattr(args, key)) is not None}
+    overrides = _cli_overrides(args)
     if args.command == "doctor":
         from agent_dlp.diagnostics import doctor
 
@@ -391,9 +415,9 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from agent_dlp.stack import manager as stack
 
     if args.command == "stats":
-        stack.validate_stats_options(args.watch, args.recent, args.json)
+        stack.validate_stats_options(args.watch, args.recent, args.json, export_path=args.export)
         config = load_runtime_config(config_file=args.config_file, overrides=overrides)
-        stack.stats(watch=args.watch, recent=args.recent, config=config, json_output=args.json)
+        stack.stats(watch=args.watch, recent=args.recent, config=config, json_output=args.json, export_path=args.export)
         return 0
     config = load_runtime_config(config_file=args.config_file, overrides=overrides)
     if args.command == "run":
@@ -412,7 +436,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     else:
         with stack.stack_lock():
             if args.command == "stop":
-                stack.stop(config, warn=True)
+                stack.stop(config, warn=True, save_stats=args.save_stats)
             else:
                 {"start": stack.start, "restart": stack.restart}[args.command](config)
     return 0

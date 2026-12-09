@@ -7,6 +7,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import replace
+from datetime import UTC, datetime
 import errno
 import json
 import math
@@ -16,6 +17,7 @@ import re
 import socket
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 import time
 from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.request import ProxyHandler, build_opener
@@ -206,9 +208,17 @@ def _terminate(owners: Sequence[Process], config: RuntimeConfig) -> None:
         raise RuntimeError("Some stack processes could not be stopped")
 
 
-def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False) -> None:
+def _capture_pre_stop_stats(config: RuntimeConfig, target: Path | None) -> None:
+    destination = target if target is not None else config.state_dir / "last-run-stats.json"
+    with suppress(Exception):
+        _write_stats_export(destination, _collect_stats(8, config))
+
+
+def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False, save_stats: Path | None = None) -> None:
     state = read_state(STATE)
     owners = list(_owned_processes(state).values())
+    if (owners and state.phase != Phase.STARTING) or save_stats is not None:
+        _capture_pre_stop_stats(config, save_stats)
     if owners:
         stopping = replace(state, phase=Phase.STOPPING, operator=_identity(os.getpid()), failure=None)
         write_state(STATE, stopping)
@@ -573,6 +583,53 @@ def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
         raise RuntimeError(f"Stack is {report['state']} ({report['reason'] or 'operation in progress'}). Check agent-dlp status.")
 
 
+HEADROOM_LIVE_EXTRAS = (
+    "mode",
+    "new_input_tokens",
+    "new_input_savings_pct",
+    "cache_read_tokens",
+    "cache_hit_rate_pct",
+    "cache_busts",
+    "cache_savings_usd",
+)
+
+
+def _mapping(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _opt_str(data: Mapping[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _opt_nonneg_int(data: Mapping[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _opt_finite_float(data: Mapping[str, Any], key: str, *, nonneg: bool = False) -> float | None:
+    value = data.get(key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and (not nonneg or value >= 0):
+        return float(value)
+    return None
+
+
+def _headroom_live_extras(payload: Mapping[str, Any]) -> dict[str, Any]:
+    summary = _mapping(payload.get("summary"))
+    tokens = _mapping(payload.get("tokens"))
+    cache_totals = _mapping(_mapping(payload.get("prefix_cache")).get("totals"))
+    return {
+        "mode": _opt_str(summary, "mode"),
+        "new_input_tokens": _opt_nonneg_int(tokens, "new_input_tokens"),
+        "new_input_savings_pct": _opt_finite_float(tokens, "new_input_savings_percent", nonneg=True),
+        "cache_read_tokens": _opt_nonneg_int(cache_totals, "cache_read_tokens"),
+        "cache_hit_rate_pct": _opt_finite_float(cache_totals, "hit_rate", nonneg=True),
+        "cache_busts": _opt_nonneg_int(cache_totals, "bust_count"),
+        "cache_savings_usd": _opt_finite_float(cache_totals, "net_savings_usd"),
+    }
+
+
 def _codex_ws_saved(summary: Mapping[str, Any]) -> int:
     codex_ws = summary.get("codex_ws")
     saved = codex_ws.get("tokens_saved", 0) if isinstance(codex_ws, Mapping) else 0
@@ -585,9 +642,12 @@ def headroom_live_stats(port: int) -> dict[str, Any] | None:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
-    summary = payload.get("summary", {})
-    compression = summary.get("compression", {})
-    tokens = payload.get("tokens", {})
+    if not isinstance(payload, Mapping):
+        return None
+    summary = _mapping(payload.get("summary"))
+    compression = _mapping(summary.get("compression"))
+    tokens = _mapping(payload.get("tokens"))
+    cost = _mapping(summary.get("cost"))
     ws_saved = _codex_ws_saved(summary)
     before = (compression.get("total_tokens_before") or tokens.get("total_before_compression") or 0) + ws_saved
     saved = (compression.get("total_tokens_saved_all_layers") or compression.get("total_tokens_removed") or 0) + ws_saved
@@ -599,7 +659,8 @@ def headroom_live_stats(port: int) -> dict[str, Any] | None:
         "tokens_before": before,
         "tokens_saved": saved,
         "compression_pct": pct,
-        "saved_usd": summary.get("cost", {}).get("total_saved_usd", 0.0),
+        "saved_usd": cost.get("total_saved_usd", 0.0),
+        **_headroom_live_extras(payload),
     }
 
 
@@ -623,6 +684,7 @@ def headroom_log_stats(name: str, config: RuntimeConfig = DEFAULT_CONFIG) -> dic
         "tokens_saved": saved,
         "compression_pct": (saved * 100.0 / before) if before else 0.0,
         "saved_usd": 0.0,
+        **dict.fromkeys(HEADROOM_LIVE_EXTRAS),
     }
 
 
@@ -653,18 +715,60 @@ def render_table(
 type HeadroomEntry = tuple[str, int, dict[str, Any] | None]
 
 
+def _sum_optional_ints(items: Sequence[Mapping[str, Any]], key: str) -> int | None:
+    values = [value for item in items if type(value := item.get(key)) is int]
+    return sum(values) if values else None
+
+
+def _sum_optional_floats(items: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    values = [
+        float(value) for item in items
+        if isinstance(value := item.get(key), (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    ]
+    return round(sum(values), 6) if values else None
+
+
+def _ratio_pct(numerator: int | None, denominator: int) -> float | None:
+    if numerator is None or denominator <= 0:
+        return None
+    return numerator * 100.0 / denominator
+
+
+def _headroom_cache_totals(services: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    live = [item for item in services.values() if item.get("source") == "live"]
+    cache_read = _sum_optional_ints(live, "cache_read_tokens")
+    new_input = _sum_optional_ints(live, "new_input_tokens")
+    cache_busts = _sum_optional_ints(live, "cache_busts")
+    cache_savings_usd = _sum_optional_floats(live, "cache_savings_usd")
+    hit_denom = (cache_read + new_input) if (cache_read is not None and new_input is not None) else 0
+    new_input_saved = sum(int(item.get("tokens_saved", 0)) for item in live if type(item.get("new_input_tokens")) is int)
+    comp_denom = (new_input + new_input_saved) if new_input is not None else 0
+    return {
+        "new_input_tokens": new_input,
+        "new_input_savings_pct": _ratio_pct(new_input_saved, comp_denom),
+        "cache_read_tokens": cache_read,
+        "cache_hit_rate_pct": _ratio_pct(cache_read, hit_denom),
+        "cache_busts": cache_busts,
+        "cache_savings_usd": cache_savings_usd,
+    }
+
+
 def _headroom_report(entries: Sequence[HeadroomEntry]) -> dict[str, Any]:
     services: dict[str, dict[str, Any]] = {}
     totals: dict[str, Any] = dict.fromkeys(("requests", "compressed", "tokens_before", "tokens_saved", "saved_usd"), 0)
+    extras_default = dict.fromkeys(HEADROOM_LIVE_EXTRAS)
     for name, port, item in entries:
         if item is None:
-            services[name] = {"port": port, "source": "offline", **dict.fromkeys(totals), "compression_pct": None}
+            services[name] = {
+                "port": port, "source": "offline", **dict.fromkeys(totals), "compression_pct": None, **extras_default,
+            }
             continue
-        services[name] = {"port": port, **item, "saved_usd": float(item.get("saved_usd", 0.0))}
+        services[name] = {"port": port, **extras_default, **item, "saved_usd": float(item.get("saved_usd", 0.0))}
         for field in totals:
             totals[field] += services[name].get(field, 0)
     before = totals["tokens_before"]
     totals["compression_pct"] = totals["tokens_saved"] * 100.0 / before if before else 0.0
+    totals.update(_headroom_cache_totals(services))
     return {"services": services, "totals": totals}
 
 
@@ -685,13 +789,34 @@ def _headroom_row(name: str, item: dict[str, Any]) -> tuple[str, ...]:
     )
 
 
+def _format_headroom_cache_summary(totals: Mapping[str, Any]) -> str | None:
+    parts: list[str] = []
+    hit_rate = totals.get("cache_hit_rate_pct")
+    cached = totals.get("cache_read_tokens")
+    new_in = totals.get("new_input_tokens")
+    if hit_rate is not None and cached is not None and new_in is not None:
+        parts.append(f"Prefix cache: {hit_rate:.1f}% hit ({cached:,} cached / {new_in:,} new)")
+    elif cached is not None:
+        parts.append(f"Prefix cache: {cached:,} cached")
+    if (busts := totals.get("cache_busts")) is not None:
+        parts.append(f"{busts} busts")
+    if (comp_pct := totals.get("new_input_savings_pct")) is not None:
+        parts.append(f"New-input compression: {comp_pct:.1f}%")
+    if (saved_usd := totals.get("cache_savings_usd")) is not None:
+        parts.append(f"Cache saved: ${saved_usd:.4f}")
+    return " | ".join(parts) if parts else None
+
+
 def _render_headroom(report: dict[str, Any]) -> list[str]:
     headers = ("Service", "Port", "Source", "Reqs", "Comp", "Tokens In", "Saved", "Ratio", "Saved $")
     rows = [_headroom_row(name, item) for name, item in report["services"].items()]
     rows.append(_headroom_row("total", report["totals"]))
     table, rule = render_table(headers, rows, align_right={1, 3, 4, 5, 6, 7, 8})
     table.insert(-1, rule)
-    return ["Headroom", *table]
+    lines = ["Headroom", *table]
+    if summary := _format_headroom_cache_summary(report["totals"]):
+        lines.append(summary)
+    return lines
 
 
 def format_headroom_stats(entries: Sequence[HeadroomEntry]) -> list[str]:
@@ -1048,8 +1173,7 @@ def stats_report(*, recent_limit: int = 0, config: RuntimeConfig = DEFAULT_CONFI
     return _collect_stats(recent_limit, config)
 
 
-def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
-    report = _collect_stats(recent_limit, config)
+def _format_stats_report(report: Mapping[str, Any], config: RuntimeConfig) -> str:
     lines = [config.mode.summary]
     if report["headroom"] is not None:
         lines.extend(["", *_render_headroom(report["headroom"])])
@@ -1058,13 +1182,53 @@ def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFA
     return "\n".join(lines)
 
 
+def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
+    return _format_stats_report(_collect_stats(recent_limit, config), config)
+
+
+def _replace_export(temporary: Path, target: Path) -> None:
+    for attempt in range(5):
+        try:
+            temporary.replace(target)
+            return
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.02)
+
+
+def _write_stats_export(path: Path, report: Mapping[str, Any]) -> None:
+    payload = {
+        **report,
+        "collected_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+    body = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as file:
+            temporary = Path(file.name)
+            file.write(body)
+        _replace_export(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 class StatsUsageError(RuntimeError):
     """A statistics option has an invalid value."""
 
 
-def validate_stats_options(watch: float | None, recent: int, json_output: bool) -> None:
+def validate_stats_options(
+    watch: float | None, recent: int, json_output: bool, *, export_path: Path | None = None,
+) -> None:
     if json_output and watch is not None:
         raise StatsUsageError("--json cannot be combined with --watch")
+    if export_path is not None and watch is not None:
+        raise StatsUsageError("--export cannot be combined with --watch")
     if recent < 0:
         raise StatsUsageError("--recent must be 0 or greater")
     if watch is not None and (not math.isfinite(watch) or watch <= 0):
@@ -1073,14 +1237,17 @@ def validate_stats_options(watch: float | None, recent: int, json_output: bool) 
 
 def stats(
     watch: float | None = None, *, recent: int = 8, config: RuntimeConfig = DEFAULT_CONFIG,
-    json_output: bool = False,
+    json_output: bool = False, export_path: Path | None = None,
 ) -> None:
-    validate_stats_options(watch, recent, json_output)
-    if json_output:
-        print(json.dumps(_collect_stats(recent, config), allow_nan=False))
-        return
+    validate_stats_options(watch, recent, json_output, export_path=export_path)
     if watch is None:
-        print(format_stats_snapshot(recent_limit=recent, config=config))
+        report = _collect_stats(recent, config)
+        if export_path is not None:
+            _write_stats_export(export_path, report)
+        if json_output:
+            print(json.dumps(report, allow_nan=False))
+        else:
+            print(_format_stats_report(report, config))
         return
     clear = "\x1b[2J\x1b[H" if sys.stdout.isatty() else ""
     try:
@@ -1101,7 +1268,10 @@ def _print_agent_env(config: RuntimeConfig, output_format: str) -> None:
 
 def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
     if args.action == "stats":
-        stats(watch=args.watch, recent=args.recent, config=config, json_output=args.json)
+        stats(
+            watch=args.watch, recent=args.recent, config=config, json_output=args.json,
+            export_path=getattr(args, "export", None),
+        )
         return
     launch_output = args.agent_env or ("text" if args.action == "agent-env" else None)
     if launch_output and not config.mode.dlp_enabled:
@@ -1113,7 +1283,7 @@ def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
         return
     with stack_lock():
         if args.action == "stop":
-            stop(config, warn=True)
+            stop(config, warn=True, save_stats=getattr(args, "save_stats", None))
         else:
             {"start": start, "ensure": ensure}[args.action](config)
 
@@ -1141,14 +1311,20 @@ if __name__ == "__main__":
         "--recent", type=int, default=8, metavar="COUNT",
         help="Number of recent redaction events to show (stats action only; default: 8, 0 to hide)",
     )
+    parser.add_argument("--export", type=Path, metavar="PATH", help="Atomically export combined stats JSON (stats action only)")
+    parser.add_argument("--save-stats", type=Path, metavar="PATH", help="Save stats snapshot before stopping (stop action only)")
     args = parser.parse_args()
     if args.agent_env and args.action not in ("ensure", "agent-env"):
         parser.error("--agent-env requires ensure or agent-env")
     if args.json and args.action != "stats":
         parser.error("--json requires stats")
+    if args.export is not None and args.action != "stats":
+        parser.error("--export requires stats")
+    if args.save_stats is not None and args.action != "stop":
+        parser.error("--save-stats requires stop")
     try:
         if args.action == "stats":
-            validate_stats_options(args.watch, args.recent, args.json)
+            validate_stats_options(args.watch, args.recent, args.json, export_path=args.export)
         _legacy_action(args, load_runtime_config())
     except StatsUsageError as exc:
         parser.exit(2, f"{exc}\n")

@@ -137,11 +137,13 @@ With zero detections, the decision is `allow`. A scan-time error sets `status` t
 
 ## Statistics output
 
-Use `agent-dlp stats` or `./stats.sh` to see Headroom compression totals and the current DLP session's request, rejection, restoration, and scan metrics. `--watch [SECONDS]` refreshes the report. `--recent COUNT` defaults to eight events and accepts zero to hide them.
+Use `agent-dlp stats` or `./stats.sh` to see Headroom compression totals (including live prefix-cache hit rate, cache busts, and new-input compression when Headroom reports them) and the current DLP session's request, rejection, restoration, and scan metrics. `--watch [SECONDS]` refreshes the report. `--recent COUNT` defaults to eight events and accepts zero to hide them. `--export PATH` atomically writes the combined JSON snapshot with a `collected_at` timestamp (incompatible with `--watch`).
 
 Use `agent-dlp stats --json` or `python -m agent_dlp.stack.manager stats --json` for a single JSON document with envelope `schema_version: 1`. The DLP section reports the saved file's `stats_schema_version` (2 for new snapshots and 1 for legacy files). Disabled sections are null. A missing DLP file produces `"dlp": {"available": false}` in a DLP-enabled mode. A corrupt or unreadable file exits with status 1. Combining `--json` and `--watch` exits with status 2.
 
-DLP uptime and in-flight counts reflect the latest saved snapshot. The proxy resets the snapshot at startup and updates it after request processing and response or transport completion. Headroom statistics use live service probes with local logs as a fallback.
+DLP uptime and in-flight counts reflect the latest saved snapshot. The proxy resets the snapshot at startup and updates it after request processing and response or transport completion. Headroom statistics use live service probes with local logs as a fallback. When running services are stopped with `agent-dlp stop`, the CLI best-effort freezes a combined snapshot to `<state_dir>/last-run-stats.json` (or `--save-stats PATH`) before terminating Headroom.
+
+To record a bounded per-flow metadata timeline during workload evaluation, pass `--event-log` before the command (or set `DLP_EVENT_LOG=1` or `[observability] event_log = true`) to write `<state_dir>/dlp-events.jsonl` (rotated at 5 MiB to `dlp-events.jsonl.1`), and summarize runs offline with `python -m benchmarks.eval_report <events.jsonl> [--stats <exported.json>] [--compare <baseline.json>]`.
 
 ## Session reports
 

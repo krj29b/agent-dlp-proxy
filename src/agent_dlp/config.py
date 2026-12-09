@@ -21,10 +21,14 @@ SECTIONS = {
     "proxy": {"port": "proxy_port", "vault_scope": "vault_scope", "route_policy": "route_policy"},
     "headroom": {"anthropic_port": "anthropic_port", "openai_port": "openai_port", "google_port": "google_port"},
     "lifecycle": {"startup_timeout_seconds": "startup_timeout_seconds", "shutdown_timeout_seconds": "shutdown_timeout_seconds"},
+    "observability": {"event_log": "event_log"},
     "paths": {
         "state_dir": "state_dir", "ca_dir": "ca_dir", "routes_files": "routes_files", "dlp_policy_file": "dlp_policy_file",
     },
 }
+BOOL_KEYS = frozenset({"event_log"})
+TRUTHY = frozenset({"1", "true", "yes", "on"})
+FALSY = frozenset({"0", "false", "no", "off"})
 
 
 class ConfigError(RuntimeError):
@@ -83,6 +87,7 @@ class RuntimeConfig:
     google_port: int = 8783
     startup_timeout_seconds: float = 120.0
     shutdown_timeout_seconds: float = 11.0
+    event_log: bool = False
     state_dir: Path = ROOT / "logs"
     ca_dir: Path = field(default_factory=_default_ca_dir)
     routes_files: tuple[Path, ...] = ()
@@ -104,6 +109,10 @@ class RuntimeConfig:
     @property
     def stats_file(self) -> Path:
         return self.state_dir / "dlp-stats.json"
+
+    @property
+    def event_log_file(self) -> Path:
+        return self.state_dir / "dlp-events.jsonl"
 
     @property
     def ca_bundle(self) -> Path:
@@ -167,6 +176,21 @@ def _timeout(value: object, field: str) -> float:
     raise ConfigError(f"{field} must be a positive finite number.")
 
 
+def _boolean(value: object, field: str) -> bool:
+    if type(value) is not bool:
+        raise ConfigError(f"{field} must be a boolean.")
+    return value
+
+
+def _parse_bool_override(value: str, field: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in TRUTHY:
+        return True
+    if normalized in FALSY:
+        return False
+    raise ConfigError(f"{field} must be a boolean.")
+
+
 def _resolve(values: Mapping[str, object], *, preloaded_routes: RouteRegistry | None = None) -> RuntimeConfig:
     try:
         mode = Mode(values["mode"])
@@ -196,6 +220,7 @@ def _resolve(values: Mapping[str, object], *, preloaded_routes: RouteRegistry | 
         google_port=_port(values["google_port"], "headroom.google_port"),
         startup_timeout_seconds=_timeout(values["startup_timeout_seconds"], "lifecycle.startup_timeout_seconds"),
         shutdown_timeout_seconds=_timeout(values["shutdown_timeout_seconds"], "lifecycle.shutdown_timeout_seconds"),
+        event_log=_boolean(values["event_log"], "observability.event_log"),
         state_dir=_directory(values["state_dir"], "paths.state_dir"),
         ca_dir=_directory(values["ca_dir"], "paths.ca_dir"),
         routes_files=routes_files,
@@ -237,21 +262,23 @@ def _flatten(data: Mapping[str, object]) -> dict[str, object]:
     return result
 
 
+def _parse_override_value(key: str, value: str) -> object:
+    try:
+        if key.endswith("_port"):
+            return int(value)
+        if key.endswith("_timeout_seconds"):
+            return float(value)
+    except ValueError:
+        raise ConfigError(f"{key} must be numeric.") from None
+    if key in BOOL_KEYS:
+        return _parse_bool_override(value, key)
+    if key == "routes_files":
+        return [part for part in value.split(os.pathsep) if part.strip()] if value.strip() else []
+    return value
+
+
 def _parse_overrides(values: Mapping[str, str]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in values.items():
-        try:
-            if key.endswith("_port"):
-                result[key] = int(value)
-            elif key.endswith("_timeout_seconds"):
-                result[key] = float(value)
-            elif key == "routes_files":
-                result[key] = [part for part in value.split(os.pathsep) if part.strip()] if value.strip() else []
-            else:
-                result[key] = value
-        except ValueError:
-            raise ConfigError(f"{key} must be numeric.") from None
-    return result
+    return {key: _parse_override_value(key, value) for key, value in values.items()}
 
 
 def _config_data(config_file: str | None, env: Mapping[str, str]) -> dict[str, object]:

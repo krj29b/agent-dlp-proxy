@@ -44,8 +44,11 @@ With a supported agent already installed and configured for its commercial API-k
 ```bash
 agent-dlp run codex   # or: agent-dlp run claude / agent-dlp run opencode
 agent-dlp stats --watch
-agent-dlp stop
+agent-dlp stats --export eval-run.json
+agent-dlp stop --save-stats eval-run-final.json
 ```
+
+For workload evaluation, enable per-flow metadata logging with `--event-log` (writing `logs/dlp-events.jsonl`) and summarize runs offline via `python -m benchmarks.eval_report logs/dlp-events.jsonl --stats eval-run-final.json`.
 
 The installer provisions the selected runtimes, installs wrappers and starts the stack by default. The `doctor` probe uses an isolated synthetic provider, not a live model. See [getting started](docs/guides/getting-started.md) for prerequisites, PowerShell, manual setup, recovery and removal. Finish active agent sessions before stopping or restarting the stack.
 

@@ -2,8 +2,8 @@
 
 import asyncio
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 import json
@@ -38,6 +38,8 @@ ENDPOINTS: dict[str, tuple[re.Pattern[str], str]] = {
     spec.host: (spec.compiled(), spec.backend) for spec in DEFAULT_ROUTES.routes
 }
 STATS_FILE = DEFAULT_CONFIG.stats_file
+MAX_EVENT_LOG_BYTES = 5 * 1024 * 1024
+FLOW_EVENT_META = "agent_dlp_flow_event"
 MAX_RECENT_EVENTS = 15
 MAX_EVENT_TOKENS = 8
 MAX_ENDPOINT_ENTRIES = 64
@@ -302,10 +304,86 @@ def _replace_file(temporary: Path, target: Path) -> None:
             time.sleep(0.02)
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _event_mime(mime: str) -> str | None:
+    if not mime:
+        return None
+    if mime == "text/event-stream":
+        return "sse"
+    if mime == "application/json" or mime.endswith("+json"):
+        return "json"
+    return "other"
+
+
+@dataclass(frozen=True)
+class FlowEvent:
+    outcome: str
+    endpoint: str = ""
+    status: int = 0
+    reason: str | None = None
+    request_bytes: int = 0
+    scan_ms: float = 0.0
+    redactions_total: int = 0
+    by_kind: dict[str, int] = field(default_factory=dict)
+    response_mime: str | None = None
+    placeholders_restored: int = 0
+    decode_errors: int = 0
+    sse_abort: bool = False
+    vault_entries: int | None = None
+
+
+class EventLogWriter:
+    """Persist metadata-only per-flow JSONL events with bounded single-backup rotation."""
+
+    def __init__(self, path: Path, *, max_bytes: int = MAX_EVENT_LOG_BYTES) -> None:
+        self.path = path
+        self.max_bytes = max(1, max_bytes)
+        self._pending: list[str] = []
+        self._warned = False
+
+    def enqueue(self, line: str) -> None:
+        self._pending.append(line)
+
+    def drain(self) -> list[str]:
+        if not self._pending:
+            return []
+        lines = self._pending
+        self._pending = []
+        return lines
+
+    def write_lines(self, lines: Sequence[str]) -> None:
+        if not lines:
+            return
+        payload = "".join(lines).encode("utf-8")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self.path.exists():
+                size = self.path.stat().st_size
+                if size > 0 and (size >= self.max_bytes or size + len(payload) > self.max_bytes):
+                    _replace_file(self.path, self.path.with_name(f"{self.path.name}.1"))
+            with self.path.open("ab") as file:
+                file.write(payload)
+        except Exception:
+            if not self._warned:
+                self._warned = True
+                LOG.warning("DLP could not update local event log")
+        else:
+            self._warned = False
+
+
 class DLPStats:
     """Persist only counts, categories, and placeholder metadata for the active session, never values."""
 
-    def __init__(self, path: Path | str = STATS_FILE) -> None:
+    def __init__(
+        self,
+        path: Path | str = STATS_FILE,
+        *,
+        event_log: Path | str | None = None,
+        max_event_log_bytes: int = MAX_EVENT_LOG_BYTES,
+    ) -> None:
         self.path = Path(path)
         self.lock = Lock()
         self._io_lock = Lock()
@@ -320,12 +398,15 @@ class DLPStats:
         self._started = time.monotonic()
         self._scan_samples: deque[float] = deque(maxlen=SCAN_WINDOW)
         self._scan_sum = 0.0
+        self._event_writer = (
+            EventLogWriter(Path(event_log), max_bytes=max_event_log_bytes) if event_log is not None else None
+        )
 
     @staticmethod
     def _empty() -> dict[str, Any]:
         return {
             "schema_version": 2,
-            "started_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "started_at": _utc_now_iso(),
             "uptime_seconds": 0,
             "in_flight": 0,
             "requests": 0,
@@ -462,6 +543,46 @@ class DLPStats:
         self._pending_snapshot = (self._generation, snapshot)
         return True
 
+    def _stage_event(self, event: FlowEvent | None) -> bool:
+        if event is None or self._event_writer is None:
+            return False
+        try:
+            vault_entries = (
+                event.vault_entries
+                if event.vault_entries is not None
+                else (self._scanner.vault_metrics().entries if self._scanner is not None else 0)
+            )
+            record = {
+                "schema_version": 1,
+                "ts": _utc_now_iso(),
+                "session_started_at": self.data["started_at"],
+                "outcome": event.outcome,
+                "endpoint": event.endpoint,
+                "status": event.status,
+                "reason": event.reason,
+                "request_bytes": event.request_bytes,
+                "scan_ms": round(event.scan_ms, 2),
+                "redactions_total": event.redactions_total,
+                "by_kind": dict(sorted(event.by_kind.items())),
+                "response_mime": event.response_mime,
+                "placeholders_restored": event.placeholders_restored,
+                "decode_errors": event.decode_errors,
+                "sse_abort": event.sse_abort,
+                "vault_entries": vault_entries,
+            }
+            line = json.dumps(record, separators=(",", ":")) + "\n"
+        except Exception:
+            self._warn_write_failure()
+            return False
+        self._event_writer.enqueue(line)
+        self._generation += 1
+        return True
+
+    def _stage_snapshot_and_event(self, event: FlowEvent | None) -> bool:
+        snapshot_ok = self._stage_snapshot()
+        event_ok = self._stage_event(event)
+        return snapshot_ok or event_ok
+
     def _take_pending(self) -> tuple[int, str] | None:
         with self.lock:
             pending = self._pending_snapshot
@@ -469,23 +590,31 @@ class DLPStats:
                 return None
             return pending
 
+    def _flush_snapshot(self) -> None:
+        pending = self._take_pending()
+        if pending is None:
+            return
+        generation, snapshot = pending
+        try:
+            self._write(snapshot)
+        except Exception:
+            with self.lock:
+                self._warn_write_failure()
+            return
+        with self.lock:
+            self._written_generation = max(self._written_generation, generation)
+            if self._pending_snapshot is not None and self._pending_snapshot[0] <= self._written_generation:
+                self._pending_snapshot = None
+            self._warned = False
+
     def _flush_pending(self) -> None:
         with self._io_lock:
-            pending = self._take_pending()
-            if pending is None:
-                return
-            generation, snapshot = pending
-            try:
-                self._write(snapshot)
-            except Exception:
+            self._flush_snapshot()
+            if self._event_writer is not None:
                 with self.lock:
-                    self._warn_write_failure()
-                return
-            with self.lock:
-                self._written_generation = max(self._written_generation, generation)
-                if self._pending_snapshot is not None and self._pending_snapshot[0] <= self._written_generation:
-                    self._pending_snapshot = None
-                self._warned = False
+                    lines = self._event_writer.drain()
+                if lines:
+                    self._event_writer.write_lines(lines)
 
     def reset(
         self,
@@ -522,24 +651,30 @@ class DLPStats:
         if staged:
             await asyncio.to_thread(self._flush_pending)
 
-    def record_outcome(self, field: str, *, reason: str | None = None, status: int = 422) -> None:
+    def record_outcome(
+        self, field: str, *, reason: str | None = None, status: int = 422, event: FlowEvent | None = None,
+    ) -> None:
         with self.lock:
             self._apply_outcome(field, reason=reason, status=status)
-            staged = self._stage_snapshot()
+            staged = self._stage_snapshot_and_event(event)
         if staged:
             self._flush_pending()
 
-    def record_outcome_deferred(self, field: str, *, reason: str | None = None, status: int = 422) -> None:
+    def record_outcome_deferred(
+        self, field: str, *, reason: str | None = None, status: int = 422, event: FlowEvent | None = None,
+    ) -> None:
         with self.lock:
             self._apply_outcome(field, reason=reason, status=status)
-            staged = self._stage_snapshot()
+            staged = self._stage_snapshot_and_event(event)
         if staged:
             self._schedule_flush()
 
-    async def record_outcome_async(self, field: str, *, reason: str | None = None, status: int = 422) -> None:
+    async def record_outcome_async(
+        self, field: str, *, reason: str | None = None, status: int = 422, event: FlowEvent | None = None,
+    ) -> None:
         with self.lock:
             self._apply_outcome(field, reason=reason, status=status)
-            staged = self._stage_snapshot()
+            staged = self._stage_snapshot_and_event(event)
         if staged:
             await asyncio.to_thread(self._flush_pending)
 
@@ -580,6 +715,7 @@ class DLPStats:
         *,
         scope: str | None = None,
         transport: TransportOutcome = EMPTY_TRANSPORT,
+        event: FlowEvent | None = None,
     ) -> bool:
         with self.lock:
             if _is_restorable_mime(mime):
@@ -593,7 +729,7 @@ class DLPStats:
                 stats["fallbacks"]["sse_abort"] += int(result.sse_abort)
             self._apply_usage(result.usage, scope=scope)
             self._apply_transport_terminal(transport)
-            return self._stage_snapshot()
+            return self._stage_snapshot_and_event(event)
 
     async def record_terminal_async(
         self,
@@ -602,8 +738,9 @@ class DLPStats:
         *,
         scope: str | None = None,
         transport: TransportOutcome = EMPTY_TRANSPORT,
+        event: FlowEvent | None = None,
     ) -> None:
-        if self._stage_terminal(mime, result, scope=scope, transport=transport):
+        if self._stage_terminal(mime, result, scope=scope, transport=transport, event=event):
             await asyncio.to_thread(self._flush_pending)
 
     async def _flush_background(self) -> None:
@@ -616,9 +753,14 @@ class DLPStats:
                     return
 
     def record_terminal(
-        self, mime: str, result: Restoration, *, transport: TransportOutcome = EMPTY_TRANSPORT,
+        self,
+        mime: str,
+        result: Restoration,
+        *,
+        transport: TransportOutcome = EMPTY_TRANSPORT,
+        event: FlowEvent | None = None,
     ) -> None:
-        if self._stage_terminal(mime, result, transport=transport):
+        if self._stage_terminal(mime, result, transport=transport, event=event):
             self._schedule_flush()
 
     def _schedule_flush(self) -> None:
@@ -1028,6 +1170,10 @@ def _disable_script_reload() -> None:
             task.cancel()
 
 
+def _protection_error_reason(exc: Exception) -> str:
+    return "body_encoding" if isinstance(exc, BodyEncodingError) else "sensitive_field"
+
+
 class DLP:
     # mitmproxy dispatches these hooks by name.
     def configure(self, updated: set[str]) -> None:
@@ -1051,7 +1197,10 @@ class DLP:
             expected = os.environ.get(POLICY_FINGERPRINT_ENV)
             if expected and policy.fingerprint() != expected:
                 raise PolicyError("Policy changed during stack startup; restart the stack.")
-            self.stats = DLPStats(self.stats_file if self.stats_file is not None else config.stats_file)
+            self.stats = DLPStats(
+                self.stats_file if self.stats_file is not None else config.stats_file,
+                event_log=self._resolve_event_log_path(config),
+            )
             scanner = Scanner(policy)
             scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."}, commit=False)
             scanner.clear_vault()
@@ -1062,23 +1211,78 @@ class DLP:
         _disable_script_reload()
         print(config.mode.proxy_ready_message, flush=True)
 
+    def _resolve_event_log_path(self, config: RuntimeConfig) -> Path | None:
+        if self.event_log_file is not None:
+            return self.event_log_file
+        return config.event_log_file if config.event_log else None
+
+    def _store_flow_meta(
+        self, flow: http.HTTPFlow, *, endpoint: str, request_bytes: int, scan_ms: float, mapping: Mapping[str, str],
+    ) -> None:
+        counts = count_redactions(mapping)
+        flow.metadata[FLOW_EVENT_META] = {
+            "endpoint": endpoint,
+            "request_bytes": request_bytes,
+            "scan_ms": scan_ms,
+            "redactions_total": sum(counts.values()),
+            "by_kind": dict(sorted(counts.items())),
+        }
+
+    def _terminal_event(
+        self,
+        owned: bool,
+        meta: Mapping[str, Any] | None,
+        *,
+        response: http.Response | None,
+        mime: str,
+        result: Restoration,
+        reason: str | None = None,
+    ) -> FlowEvent | None:
+        if not owned:
+            return None
+        info = meta if isinstance(meta, Mapping) else {}
+        return FlowEvent(
+            outcome=RequestOutcome.PROTECTED.value,
+            endpoint=str(info.get("endpoint", "")),
+            status=int(getattr(response, "status_code", 0)) if response is not None else 0,
+            reason=reason,
+            request_bytes=int(info.get("request_bytes", 0)),
+            scan_ms=float(info.get("scan_ms", 0.0)),
+            redactions_total=int(info.get("redactions_total", 0)),
+            by_kind=dict(info.get("by_kind", {})),
+            response_mime=_event_mime(mime),
+            placeholders_restored=result.placeholders,
+            decode_errors=result.decode_errors,
+            sse_abort=result.sse_abort,
+        )
+
+    def _reject_oversize_headers(self, flow: http.HTTPFlow, spec: RouteSpec | None, declared: int) -> None:
+        prefix = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
+        flow.response = http.Response.make(413, prefix + b" request body exceeds the size limit")
+        if self.config.mode.dlp_enabled:
+            event = FlowEvent(
+                outcome=RequestOutcome.FAILED.value,
+                endpoint=endpoint_label(flow.request, spec, self.routes),
+                status=413,
+                reason="request_too_large",
+                request_bytes=declared,
+            )
+            self.stats.record_outcome_deferred(RequestOutcome.FAILED, status=413, event=event)
+
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         request = flow.request
         try:
-            port = route(request.host, request.path, self.config, self.routes)
+            spec = self.routes.match(request.host, request.path)
         except RouteMatchError:
             return  # The request hook rejects requests that cannot be routed safely.
-        if port is None:
+        if spec is None:
             if _unmapped_outcome(request.host, self.config, self.routes) == RequestOutcome.UNMAPPED_BLOCKED:
                 self._handle_unmapped(flow, RequestOutcome.UNMAPPED_BLOCKED)
             return
         declared = _declared_content_length(request)
         if declared is None or declared <= MAX_BODY:
             return
-        prefix = b"DLP" if self.config.mode.dlp_enabled else b"Proxy"
-        flow.response = http.Response.make(413, prefix + b" request body exceeds the size limit")
-        if self.config.mode.dlp_enabled:
-            self.stats.record_outcome_deferred(RequestOutcome.FAILED, status=413)
+        self._reject_oversize_headers(flow, spec, declared)
 
     def _handle_unmapped(self, flow: http.HTTPFlow, outcome: RequestOutcome) -> None:
         if outcome == RequestOutcome.UNSUPPORTED:
@@ -1102,6 +1306,7 @@ class DLP:
         except RouteMatchError:
             await self._reject(
                 flow, RequestOutcome.FAILED, 503, b"Proxy route configuration is ambiguous",
+                reason="ambiguous_route",
             )
             return
         port = self.config.headroom[spec.backend] if spec is not None else None
@@ -1115,13 +1320,18 @@ class DLP:
                 flow, outcome, 415,
                 component + b" requires HTTPS POST with JSON (identity/gzip/deflate/zstd) and no trailers",
                 reason=rejection_reason(request),
+                endpoint=endpoint_label(request, spec, self.routes),
             )
             return
         if outcome is RequestOutcome.COMPRESSION_ONLY:
             await self._compress(flow, port, spec)
             return
         if self.scanner is None:
-            await self._reject(flow, RequestOutcome.FAILED, 503, b"DLP scanner unavailable")
+            await self._reject(
+                flow, RequestOutcome.FAILED, 503, b"DLP scanner unavailable",
+                reason="scanner_unavailable",
+                endpoint=endpoint_label(request, spec, self.routes),
+            )
             return
         await self._protect(flow, port, self.scanner, spec)
 
@@ -1151,8 +1361,15 @@ class DLP:
         try:
             await self._forward_protected(flow, port, scanner, spec)
         except asyncio.CancelledError:
+            meta = flow.metadata.pop(FLOW_EVENT_META, None)
             if self._discard_protection(flow):
-                self.stats.record_terminal("", Restoration())
+                endpoint = (
+                    str(meta.get("endpoint", ""))
+                    if isinstance(meta, Mapping)
+                    else endpoint_label(flow.request, spec, self.routes)
+                )
+                event = FlowEvent(outcome=RequestOutcome.FAILED.value, endpoint=endpoint, status=0, reason="cancelled")
+                self.stats.record_terminal("", Restoration(), event=event)
             raise
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
@@ -1213,6 +1430,7 @@ class DLP:
 
     def _discard_protection(self, flow: http.HTTPFlow) -> bool:
         self._flow_scopes.pop(flow.id, None)
+        flow.metadata.pop(FLOW_EVENT_META, None)
         self._release_flow_budgets(flow.id)
         mapping = self.mappings.pop(flow.id, None)
         if mapping is not None:
@@ -1222,13 +1440,30 @@ class DLP:
             return True
         return False
 
-    async def _fail_protected(self, flow: http.HTTPFlow, status: int, message: bytes | None = None) -> None:
+    async def _fail_protected(
+        self,
+        flow: http.HTTPFlow,
+        status: int,
+        message: bytes | None = None,
+        *,
+        reason: str | None = None,
+        endpoint: str = "",
+        request_bytes: int = 0,
+        scan_ms: float = 0.0,
+    ) -> None:
         if not self._discard_protection(flow):
             return
         if message is not None:
-            await self._reject(flow, RequestOutcome.FAILED, status, message)
-        else:
-            await self.stats.record_outcome_async(RequestOutcome.FAILED, status=status)
+            await self._reject(
+                flow, RequestOutcome.FAILED, status, message,
+                reason=reason, endpoint=endpoint, request_bytes=request_bytes, scan_ms=scan_ms,
+            )
+            return
+        event = FlowEvent(
+            outcome=RequestOutcome.FAILED.value, endpoint=endpoint, status=status,
+            reason=reason, request_bytes=request_bytes, scan_ms=scan_ms,
+        )
+        await self.stats.record_outcome_async(RequestOutcome.FAILED, status=status, event=event)
 
     async def _forward_protected(
         self, flow: http.HTTPFlow, port: int, scanner: Scanner, spec: RouteSpec | None,
@@ -1236,15 +1471,19 @@ class DLP:
         request = flow.request
         request.headers.pop("proxy-authorization", None)
         mapping: dict[str, str] = {}
+        endpoint = endpoint_label(request, spec, self.routes)
+        req_bytes = len(request.raw_content or b"")
+        started = time.perf_counter()
         try:
             self._sweep_deleted_scopes()
             scope = self._resolve_flow_scope(flow)
-            started = time.perf_counter()
             content, mapping, size = await _scan_request(
                 scanner, request.raw_content, message_encoding(request), scope=scope, admission=self._admission,
                 strict=self.config.route_policy == RoutePolicy.STRICT,
             )
-            self.stats.record_scan(size, (time.perf_counter() - started) * 1000)
+            req_bytes = size
+            scan_ms = (time.perf_counter() - started) * 1000
+            self.stats.record_scan(size, scan_ms)
             if not flow.metadata.get(PROTECTED_FLOW):
                 mapping.clear()
                 await self.stats.record_terminal_async()
@@ -1253,42 +1492,76 @@ class DLP:
             if not self._inflight_budget.reserve(map_bytes):
                 raise CapacityExceeded("In-flight mapping byte budget exceeded")
             self._flow_mapping_bytes[flow.id] = map_bytes
-            endpoint = endpoint_label(request, spec, self.routes)
             self.forward(request, port, content, spec)
             scanner.commit_mappings(mapping, scope=scope)
             self.mappings[flow.id] = mapping
             self._flow_scopes[flow.id] = scope
+            self._store_flow_meta(flow, endpoint=endpoint, request_bytes=size, scan_ms=scan_ms, mapping=mapping)
             flow.response = None
         except RequestTooLarge:
             mapping.clear()
-            await self._fail_protected(flow, 413, b"DLP request body exceeds the size limit")
+            await self._fail_protected(
+                flow, 413, b"DLP request body exceeds the size limit",
+                reason="request_too_large", endpoint=endpoint, request_bytes=req_bytes,
+                scan_ms=(time.perf_counter() - started) * 1000,
+            )
         except (BodyEncodingError, SensitiveJsonField) as exc:
             mapping.clear()
-            await self._fail_protected(flow, 422, str(exc).encode("ascii"))
+            await self._fail_protected(
+                flow, 422, str(exc).encode("ascii"),
+                reason=_protection_error_reason(exc), endpoint=endpoint, request_bytes=req_bytes,
+                scan_ms=(time.perf_counter() - started) * 1000,
+            )
         except BudgetExceeded:
             mapping.clear()
-            await self._fail_protected(flow, 413, b"DLP request exceeds the mapping budget")
+            await self._fail_protected(
+                flow, 413, b"DLP request exceeds the mapping budget",
+                reason="mapping_budget", endpoint=endpoint, request_bytes=req_bytes,
+                scan_ms=(time.perf_counter() - started) * 1000,
+            )
         except CapacityExceeded:
             mapping.clear()
-            await self._fail_protected(flow, 503, b"DLP capacity exceeded; retry later")
+            await self._fail_protected(
+                flow, 503, b"DLP capacity exceeded; retry later",
+                reason="capacity_exceeded", endpoint=endpoint, request_bytes=req_bytes,
+                scan_ms=(time.perf_counter() - started) * 1000,
+            )
         except Exception:
             mapping.clear()
-            await self._fail_protected(flow, 422)
+            await self._fail_protected(
+                flow, 422,
+                reason="sanitize_error", endpoint=endpoint, request_bytes=req_bytes,
+                scan_ms=(time.perf_counter() - started) * 1000,
+            )
         else:
             await self.stats.record_request_async(mapping, endpoint=endpoint, client_http=_client_http_version(request))
 
     async def _reject(
-        self, flow: http.HTTPFlow, outcome: RequestOutcome, status: int, message: bytes, *, reason: str | None = None,
+        self,
+        flow: http.HTTPFlow,
+        outcome: RequestOutcome,
+        status: int,
+        message: bytes,
+        *,
+        reason: str | None = None,
+        endpoint: str = "",
+        request_bytes: int = 0,
+        scan_ms: float = 0.0,
     ) -> None:
         flow.response = http.Response.make(status, message)
         if self.config.mode.dlp_enabled:
-            await self.stats.record_outcome_async(outcome, reason=reason, status=status)
+            event = FlowEvent(
+                outcome=outcome.value, endpoint=endpoint, status=status,
+                reason=reason, request_bytes=request_bytes, scan_ms=scan_ms,
+            )
+            await self.stats.record_outcome_async(outcome, reason=reason, status=status, event=event)
 
     def __init__(
         self,
         stats_file: Path | None = None,
         routes: RouteRegistry | None = None,
         *,
+        event_log_file: Path | None = None,
         max_active_scans: int = MAX_ACTIVE_SCANS,
         max_queued_scans: int = MAX_QUEUED_SCANS,
         max_pending_scan_bytes: int = MAX_PENDING_SCAN_BYTES,
@@ -1313,7 +1586,11 @@ class DLP:
         self.routes: RouteRegistry = routes if routes is not None else DEFAULT_ROUTES
         self.forward: Callable[[http.Request, int, bytes, RouteSpec | None], None] = prepare_forwarding
         self.stats_file: Path | None = stats_file
-        self.stats: DLPStats = DLPStats(stats_file if stats_file is not None else STATS_FILE)
+        self.event_log_file: Path | None = event_log_file
+        self.stats: DLPStats = DLPStats(
+            stats_file if stats_file is not None else STATS_FILE,
+            event_log=event_log_file,
+        )
         self.stats._resources_provider = self.resource_metrics
 
     def resource_metrics(self) -> dict[str, int]:
@@ -1436,6 +1713,7 @@ class DLP:
 
     async def response(self, flow: http.HTTPFlow) -> None:
         owned = bool(flow.metadata.pop(PROTECTED_FLOW, False))
+        meta = flow.metadata.pop(FLOW_EVENT_META, None)
         snapshot_limited = bool(flow.metadata.pop(SNAPSHOT_LIMIT_FLOW, False))
         flow_mapping = self.mappings.pop(flow.id, None)
         flow_scope = self._flow_scopes.pop(flow.id, None)
@@ -1454,8 +1732,10 @@ class DLP:
                 flow_mapping.clear()
             if owned:
                 self.stats.end_flow()
+            event = self._terminal_event(owned, meta, response=response, mime=mime, result=result)
             await self.stats.record_terminal_async(
                 mime, result, scope=flow_scope, transport=TransportOutcome(response_framing=_response_framing(response)),
+                event=event,
             )
 
     async def _response_result(
@@ -1469,7 +1749,9 @@ class DLP:
 
     def error(self, flow: http.HTTPFlow) -> None:
         tracked = flow.id in self.mappings
-        if self._discard_protection(flow) or tracked:
+        meta = flow.metadata.pop(FLOW_EVENT_META, None)
+        owned = self._discard_protection(flow)
+        if owned or tracked:
             response = flow.response
             mime = content_type(response) if tracked and response is not None else ""
             stream = _unwrap_stream(response)
@@ -1479,7 +1761,9 @@ class DLP:
                 flow_error=True,
                 disconnect_before_terminal=incomplete,
             )
-            self.stats.record_terminal(mime, _finish_stream(response), transport=transport)
+            restoration = _finish_stream(response)
+            event = self._terminal_event(owned, meta, response=response, mime=mime, result=restoration, reason="flow_error")
+            self.stats.record_terminal(mime, restoration, transport=transport, event=event)
 
 
 addons = [DLP()]
