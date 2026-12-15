@@ -433,6 +433,8 @@ jobs:
           uv pip install --offline --no-deps --python "$python" "$RUNNER_TEMP"/dist/*.whl
           uv pip check --python "$python"
           "$python" -I -c 'from agent_dlp.dlp.engine import Scanner; Scanner()'
+          wheel_version=$("$python" -I -m agent_dlp --version)
+          test "$wheel_version" = "$(bash ./agent-dlp.sh --version)"
       - name: Render draft release notes
         shell: bash
         run: |

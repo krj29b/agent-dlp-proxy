@@ -541,14 +541,24 @@ def _run_stack(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
         return 130
 
 
+def _cli_version() -> str:
+    # Editable installs can retain stale distribution metadata after a version bump.
+    try:
+        with (ROOT / "pyproject.toml").open("rb") as metadata:
+            return tomllib.load(metadata)["project"]["version"]
+    except FileNotFoundError:
+        from importlib.metadata import version
+
+        return version("agent-dlp-proxy")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args, unrecognized = parser.parse_known_args(argv)
     if unrecognized:
         parser.error(LOCAL_USAGE_ERROR if args.command in LOCAL_COMMANDS else f"unrecognized arguments: {' '.join(unrecognized)}")
     if args.version:
-        with (ROOT / "pyproject.toml").open("rb") as metadata:
-            print(f"agent-dlp {tomllib.load(metadata)['project']['version']}")
+        print(f"agent-dlp {_cli_version()}")
         return 0
     if args.command in LOCAL_COMMANDS:
         return _run_local(args)
