@@ -29,5 +29,8 @@ compile() {
 }
 
 compile dlp 3.12 pyproject.toml
-compile headroom 3.11 --group headroom
+# The meteorjson shim supplies the import. Exclude the vulnerable distribution
+# explicitly because --no-config skips uv settings in pyproject.toml.
+printf 'orjson\n' > "$scratch/headroom-excludes.txt"
+compile headroom 3.11 --group headroom --excludes "$scratch/headroom-excludes.txt"
 compile quality 3.12 --group dev
