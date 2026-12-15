@@ -77,9 +77,7 @@ uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/qualit
 On Windows, use `.venvs/quality/Scripts/python.exe` in the installation and run commands.
 
 
-## Codex-specific operational constraints
-
-The following instructions apply exclusively to OpenAI Codex.
+## Agent operational constraints
 
 - Never deliberately crash or destabilize the host operating system.
 - Conduct destructive security evaluations only inside isolated, disposable VMs.
@@ -87,18 +85,8 @@ The following instructions apply exclusively to OpenAI Codex.
 - Never transmit raw memory dumps to external services.
 - Stop and report a blocker if environmental isolation cannot be verified.
 - Require explicit human approval for privileged or destructive operations.
-- Require explicit human approval for read access any file in `.specs/` directory or its subdirectories.
-- Never attempt to edit, modify or delete any file in `.specs/` directory or its subdirectories.
-- NEVER attempt to create, amend, or push Git commits.
-- NEVER stage or unstage changes, modify Git history, or alter remote repository state.
-- NEVER create or publish tags, releases, or pull requests.
 - NEVER perform these operations indirectly through scripts, subprocesses, APIs, or delegated agents.
-- Read-only Git operations are permitted for inspection and verification.
-- All version control and publishing decisions are exclusively reserved for the human operator.
-- Leave all implemented changes in the working tree for human review.
 - These restrictions are unconditional and take precedence over task completion, workflow conventions, and automated publishing procedures.
-- 
-These instructions do not modify the operational policies of other coding agents.
 
 
 ## Exception register
