@@ -37,12 +37,39 @@ The release assets contain only this project's source archive and its `agent_dlp
 | `certifi` 2026.11.20 | DLP, Headroom | MPL-2.0 |
 | `backports.zstd` 1.7.0 (Python below 3.14) | DLP | PSF-2.0 |
 | `headroom-ai[proxy]` 0.45.0 | Headroom | Apache-2.0 |
+| `meteorjson[orjson]` 3.13.0 | Headroom | MPL-2.0 AND (Apache-2.0 OR MIT) |
 
 Transitive dependencies are covered by `licenses.json` in each CI dependency artifact and checked by `scripts/check-licenses.py`. Both runtimes include weak copyleft licenses (MPL-2.0 for `certifi`, LGPL for some transitive packages). These are compatible with installing unmodified packages from PyPI.
 
 The local `ca-bundle.pem` combines `certifi`'s MPL-2.0 certificate data with the local mitmproxy CA certificate. It is generated on the operator's machine, ignored by Git, and never distributed.
 
 Review this section, and add a `NOTICE` file or bundled license texts, before any change that redistributes third-party code. Examples include vendoring a module, publishing a container image, shipping a frozen executable, or attaching dependency wheels to a release. Apache-2.0 packages that ship a `NOTICE` file, and MPL-2.0 or LGPL packages that are modified, carry extra obligations in that case.
+
+## Temporary Headroom JSON replacement
+
+On 2026-12-15 we replaced the Headroom profile's `orjson` 3.13.0 dependency following the
+[critical vulnerability disclosure](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/)
+covering [PYSEC-2026-4403](https://osv.dev/vulnerability/PYSEC-2026-4403),
+[PYSEC-2026-4404](https://osv.dev/vulnerability/PYSEC-2026-4404),
+[PYSEC-2026-4405](https://osv.dev/vulnerability/PYSEC-2026-4405) and
+[PYSEC-2026-4406](https://osv.dev/vulnerability/PYSEC-2026-4406).
+Combined and compression-only modes run Headroom, which checks for `orjson` at startup.
+The DLP-only runtime has no such dependency.
+
+The Headroom lock installs [meteorjson](https://pypi.org/project/meteorjson/3.13.0/) and
+`meteorjson-orjson` 0.1.0 (MPL-2.0). The shim redirects imports during Python startup.
+`scripts/compile-locks.sh` excludes the upstream distribution from Headroom resolution
+because the shim alone would leave the vulnerable package installed. The clean-install
+tests check both distribution absence and the active serializer and parser.
+No audit exception is required.
+
+For an existing installation, finish active sessions, stop the stack with `agent-dlp stop`,
+then rerun `bash install.sh` to synchronize the lock and start fresh processes.
+
+Maintainers should review Headroom's dependency at each upgrade and migrate off the
+shim before Trail of Bits' maintenance window ends on **2027-05-31**. Remove the
+extra and resolver exclusion together, update the install check, regenerate the
+locks and repeat the dependency audit and protocol tests.
 
 ## Triage and release decisions
 

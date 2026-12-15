@@ -79,6 +79,22 @@ export PATH="$wrapper_dir:$PATH"
 "$python" --version
 if [[ "$mode" != dlp-only ]]; then
     "$headroom_python" --version
+    "$headroom_python" -I - <<'PY'
+from importlib.metadata import PackageNotFoundError, distribution
+
+try:
+    distribution("orjson")
+except PackageNotFoundError:
+    pass
+else:
+    raise SystemExit("Headroom must not install the upstream orjson distribution")
+
+import orjson
+import meteorjson
+
+if orjson.dumps is not meteorjson.dumps or orjson.loads is not meteorjson.loads:
+    raise SystemExit("Headroom orjson imports must use meteorjson")
+PY
 fi
 agent-dlp --version
 check_status READY "$protection"

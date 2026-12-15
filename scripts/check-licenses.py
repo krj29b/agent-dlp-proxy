@@ -15,7 +15,7 @@ APPROVED_LICENSES = frozenset({
     "BSD-2-Clause", "BSD-3-Clause", "3-Clause BSD License", "BSD License",
     "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
     "ISC License (ISCL)", "MIT", "MIT License", "MIT-0", "MIT License, Apache License, Version 2.0",
-    "MPL-2.0 AND (Apache-2.0 OR MIT)", "MPL-2.0 AND MIT", "Mozilla Public License 2.0 (MPL 2.0)",
+    "MPL-2.0", "MPL-2.0 AND (Apache-2.0 OR MIT)", "MPL-2.0 AND MIT", "Mozilla Public License 2.0 (MPL 2.0)",
     "GNU Lesser General Public License v3 (LGPLv3)", "LGPL-2.1-only",
     "PSF-2.0", "Python Software Foundation License",
 })

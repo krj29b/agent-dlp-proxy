@@ -28,6 +28,7 @@ agent-dlp = "agent_dlp.cli:main"
 [dependency-groups]
 headroom = [
     "headroom-ai[proxy]==0.45.0",
+    "meteorjson[orjson]==3.13.0",
 ]
 audit = [
     "cyclonedx-bom==9.0.1",
