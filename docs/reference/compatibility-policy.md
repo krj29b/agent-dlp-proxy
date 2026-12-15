@@ -1,6 +1,6 @@
 # Compatibility, support, and deprecation policy
 
-This policy applies to `agent-dlp-proxy` 0.7.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
+This policy applies to `agent-dlp-proxy` 0.8.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
 ## Support levels
 
@@ -72,6 +72,12 @@ The project does not pin or test specific `codex` or `claude` CLI versions. Supp
 - Keeping route packs valid across upgrades. A pack that fails validation stops startup before the stack reports protected readiness.
 
 A route pack does not move an endpoint into the supported tier. Bugs in a core parser or in DLP behavior found through an operator route are accepted when they reproduce with synthetic data on a built-in route or an equivalent fixture.
+
+### Upgrading route packs from 0.7.x
+
+Version 0.8.0 tightens route validation to bound matching time. A pattern accepted in 0.7.x can now prevent startup. Review the [route path rules](configuration.md#route-path-patterns) and check representative paths with `agent-dlp --routes-files routes.toml config explain-route HOST PATH`. For example, if a deployment name occupies one path segment, replace `/deployments/.+/chat` with `/deployments/[^/]+/chat`. Verify that every intended endpoint still matches.
+
+On registered hosts, paths longer than 2,048 characters now return HTTP 414. The limit excludes the query string.
 
 ## Upstream protocol changes
 

@@ -190,6 +190,17 @@ class AgentCliTests(unittest.TestCase):
             self.assertEqual(agent_dlp.main(["--version"]), 0)
         self.assertRegex(output.getvalue(), r"^agent-dlp \d+\.\d+\.\d+\n$")
 
+    def test_wheel_version_without_checkout(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(agent_dlp, "ROOT", Path(folder)),
+            patch("importlib.metadata.version", return_value="1.2.3") as installed_version,
+            redirect_stdout(output := StringIO()),
+        ):
+            self.assertEqual(agent_dlp.main(["--version"]), 0)
+        installed_version.assert_called_once_with("agent-dlp-proxy")
+        self.assertEqual(output.getvalue(), "agent-dlp 1.2.3\n")
+
     def test_rejects_invalid_invocations(self) -> None:
         for args in ([], ["run", "unknown"], ["run", "agy"], ["status", "--watch"], ["stop", "--watch"]):
             with self.subTest(args=args), redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_info:
