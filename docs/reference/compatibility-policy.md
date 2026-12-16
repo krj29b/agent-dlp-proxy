@@ -55,6 +55,19 @@ Each release supports only the exact dependency versions in its constraint files
 
 The project does not pin or test specific `codex` or `claude` CLI versions. Support means that the documented API wire formats pass the [protocol compatibility matrix](../qualification/protocol-compatibility.md) with synthetic transcripts. Live providers and installed agent versions are unverified. If an agent release changes its transport, for example to WebSocket or a new endpoint, that agent is best effort until the matrix covers the new contract.
 
+### Runtime hook adapters
+
+`agent-dlp hooks` and `agent-dlp hook <runtime>` expose an extensible `HookRegistry` (`src/agent_dlp/hooks/adapters.py`) for local runtime lifecycle integration:
+
+| Runtime | Settings target | Modes | Level |
+| --- | --- | --- | --- |
+| `claude-code` | `~/.claude/settings.json` | `monitor`, `enforce`, `strict` (`onFailure: "block"`, floor `2.1.295`) | `qualified` adapter contract (unit/contract CI; live client builds unverified) |
+| `codex` | `~/.codex/hooks.json` | `monitor`, `enforce` (`strict` refused; crash/timeout fail-closed unverified) | `qualified` adapter contract (unit/contract CI; live client builds unverified) |
+| `gemini-cli` | `~/.gemini/settings.json` | `monitor`, `enforce` (`strict` refused) | `candidate` (Best effort; unit-tested wire adapter) |
+| `cursor` | `~/.cursor/hooks.json` | `monitor`, `enforce` (`strict` refused; post-tool diagnostic only) | `candidate` (Best effort; unit-tested wire adapter) |
+| `opencode` | `~/.config/opencode/agent-dlp-hooks.json` | `monitor`, `enforce` (`strict` refused) | `candidate` (Best effort; unit-tested wire adapter) |
+| Custom `HookAdapter` via `HookRegistry.with_adapter` | Adapter-defined | Adapter-defined | Operator-owned |
+
 ## Built-in routes and operator route packs
 
 [ADR-003](../development/adr/ADR-003-route-registry-di.md) defines this boundary.

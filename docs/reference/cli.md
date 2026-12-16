@@ -135,6 +135,33 @@ With zero detections, the decision is `allow`. A scan-time error sets `status` t
 
 `sanitize` applies every resolved detection and buffers the result before writing it to stdout. Usage, policy, input, and scanning errors produce a diagnostic on stderr and leave stdout empty. The commands process the supplied text as plain text, so sanitization can change the syntax of structured files. Their coverage depends on the configured detectors and is limited to the supplied input. See the [standalone scanner trust boundary](../security/threat-model.md#standalone-local-scanner).
 
+## Agent-native runtime hooks
+
+`agent-dlp hook` runs a synchronous, stdlib-only local runtime adapter on stdin without starting the proxy, Headroom, or consulting a local CA. `agent-dlp hooks` manages opt-in user-settings installation, inspection, and readiness verification.
+
+```bash
+agent-dlp [--config-file FILE] [--dlp-policy-file FILE] hook <runtime> [--mode monitor|enforce|strict] [--metrics-file PATH]
+agent-dlp hooks status [--runtime RUNTIME] [--probe] [--json | --format json]
+agent-dlp hooks doctor [--runtime RUNTIME] [--json | --format json]
+agent-dlp hooks install --runtime RUNTIME [--mode monitor|enforce|strict] [--dry-run] [--json | --format json]
+agent-dlp hooks uninstall --runtime RUNTIME [--dry-run] [--json | --format json]
+```
+
+Built-in runtimes are `claude-code`, `codex`, `cursor`, `gemini-cli`, and `opencode`. The `hook` adapter reads a bounded UTF-8 JSON object from stdin (`8 MiB` max, `64` max JSON nesting depth, NUL-byte rejection), resolves the local DLP policy (`--dlp-policy-file`, `DLP_POLICY_FILE`, or `[paths].dlp_policy_file`), and translates the shared `Scanner` decision to the target runtime's wire JSON without echoing matched values or tracebacks.
+
+- **Pre-tool restricted paths & envelope isolation:** At `PreToolUse`, explicit path arguments targeting `.env`, `.env.*` (except `.env.example`, `.env.sample`, `.env.template`, and `.env.test.example`), `dlp-policy.toml`, `.mitmproxy/`, `.ssh/`, `.gnupg/`, `.aws/credentials`, or `*.key` / `*.p12` / `*.pfx` are denied with `RESTRICTED_PATH` without opening or stating files on disk. Envelope metadata (`cwd`, `transcript_path`) and non-restricted workspace file-path arguments are isolated from free-text scanning to prevent `USERNAME` false positives.
+- **Modes:** `monitor` observes and counts findings while allowing execution. `enforce` denies sensitive prompts, restricted paths, and sensitive pre-tool inputs, and withholds supported post-tool results. `strict` additionally requires verified runtime-side crash/timeout fail-closed behavior (supported for `claude-code` via `onFailure: "block"`, and refused on unverified runtimes).
+- **Aggregate metrics:** Passing `--metrics-file PATH` atomically updates aggregate counters and duration buckets (disabled by default; never stores prompts, paths, tool names, or matched values).
+
+`hooks install`, `hooks uninstall`, `hooks status`, and `hooks doctor` reject symlink or reparse-point settings files, write settings atomically (`0600`) while preserving unrelated user hooks and environment entries, record minimal rollback state in `~/.agent-dlp/hooks-state.json`, and withhold existing user settings and credentials from `--dry-run` output. Inspection reports distinct states (`unconfigured`, `configured`, `verified`, `degraded`) and runs synthetic canary readiness probes under `doctor` or `status --probe`.
+
+| Command / outcome | Exit code |
+| --- | --- |
+| `hook <runtime>` | `0` (writes runtime wire JSON to stdout when blocking or required by the runtime protocol) |
+| `hooks status`, `hooks doctor`, `hooks install`, `hooks uninstall` success | `0` |
+| `hooks doctor` / `hooks status --probe` / `hooks install` degraded or probe failure | `1` |
+| Invalid policy, invalid/symlink settings, or unsupported `--mode strict` | `2` |
+
 ## Statistics output
 
 Use `agent-dlp stats` or `./stats.sh` to see Headroom compression totals (including live prefix-cache hit rate, cache busts, and new-input compression when Headroom reports them) and the current DLP session's request, rejection, restoration, and scan metrics. `--watch [SECONDS]` refreshes the report. `--recent COUNT` defaults to eight events and accepts zero to hide them. `--export PATH` atomically writes the combined JSON snapshot with a `collected_at` timestamp (incompatible with `--watch`).
@@ -150,9 +177,13 @@ To record a bounded per-flow metadata timeline during workload evaluation, pass 
 Use `--save-report` before the agent name to write an optional JSON report when a launched agent exits:
 
 ```bash
-agent-dlp run --save-report session-report.json codex
+agent-dlp run --save-report session-report.json [--self-report] codex
 ```
 
-Pass an existing directory to generate a timestamped report filename. Runs that finish in the same second get separate files. An explicit filename is replaced on a successful write. The report uses schema version 1 and includes non-sensitive `provenance` (`agent_dlp_version`, `git_commit`, `git_dirty`, `route_profile`), the session metadata, proxy counter deltas (with Headroom `pricing_status` reporting `"unpriced"` and `saved_usd: null` when savings lack model pricing), upstream usage, and numeric token usage collected from local Codex/Claude JSONL logs or OpenCode SQLite session records during the launch window. Only recognized public model labels are recorded individually: `_other` combines unrecognized names and `_unknown` denotes a missing name. Report writing errors are printed to stderr without changing the child's exit status.
+Pass an existing directory to generate a timestamped report filename. Runs that finish in the same second get separate files. An explicit filename is replaced on a successful write. When running `claude` or `codex`, `--save-report` automatically attaches deterministic, zero-token eval lifecycle hook overlays (`--settings` `Stop`/`SessionEnd` hooks for `claude`, `-c notify=...` for `codex`) invoking `python -m agent_dlp.stack.report --hook <claude-stop|codex-notify>` to record non-sensitive session metadata in `.build/evals/<scope_id>/agent_hook.json` (falling back to `process_exit` when no hook fires) and pin exact transcript files 1:1 across concurrent sessions.
+
+The report uses schema version 1 and includes non-sensitive `provenance` (`agent_dlp_version`, `git_commit`, `git_dirty`, `route_profile`), the session metadata, proxy counter deltas (with Headroom `pricing_status` reporting `"unpriced"` and `saved_usd: null` when savings lack model pricing, plus `mutable_compression_pct` when `upstream_usage.total.cache_read_tokens > 0`), upstream usage, `agent_hook` metadata (`status`, `hook_type`, `transcript_files`, `turns_observed`, `self_report_path`), and numeric token usage collected from local Codex/Claude JSONL logs or OpenCode SQLite session records. Only recognized public model labels (including `gpt-6.2-sol` and `gpt-6.2-astra`) are recorded individually: `_other` combines unrecognized names and `_unknown` denotes a missing name. Report writing errors are printed to stderr without changing the child's exit status.
+
+Pass opt-in `--self-report` (requires `--save-report`) to run one bounded post-task turn instructing `claude` or `codex` to write qualitative notes to `.build/evals/<scope_id>/self_report.md` and record its path in `agent_hook.self_report_path` without altering `agent_log` or `proxy.*` numeric fields.
 
 Proxy deltas and time-window log totals may include overlapping activity. Treat the report as local diagnostic data, review it before sharing, and do not interpret it as exact provider billing. See the [implementation](../../src/agent_dlp/stack/report.py).

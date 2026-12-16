@@ -33,6 +33,15 @@ Detectors can miss unfamiliar or encoded values and can redact benign text. Loca
 
 Scan reports contain categories, line numbers, counts, and fixed diagnostics. Sanitization replaces detected spans with irreversible category markers and writes the buffered result to stdout. Treat sanitized content according to what the detectors can recognize. The caller controls where stdout is sent and whether it is persisted. The local commands cover only the supplied text. Agent traffic protection still depends on proxy configuration and route coverage. See [CLI inputs, reports, and exit codes](../reference/cli.md#scanning-local-files-and-stdin).
 
+## Agent-native runtime hooks
+
+`agent-dlp hook <runtime>` runs as a synchronous local command invoked by the coding agent under the local user account without network listeners, a CA, or shared proxy restoration mappings. Hook decisions are irreversible and never read or update `SessionVault`.
+
+- **Inspected scope:** Bounded UTF-8 JSON events up to `8 MiB` and `64` nesting levels. The adapter extracts prompt text, explicit tool-input/tool-output content strings, and explicit path arguments (checked against restricted-path rules without opening or stating files on disk).
+- **Explicit exclusions:** Envelope metadata (`cwd`, `transcript_path`) and non-restricted workspace file-path arguments are excluded from text scanning to avoid local username false positives. Arbitrary shell side effects, post-check file TOCTOU changes, binary attachments, unhooked tools/events, and runtime telemetry written before post-tool withholding remain outside hook enforcement scope.
+- **Controlled failures & strict gating:** In `enforce` mode, malformed, oversized, deeply nested, or failing policy/scanner checks produce fixed safe denial wire responses without echoing raw payloads or exceptions. Crash/timeout fail-closed guarantees depend on the host runtime (verified via `onFailure: "block"` on `claude-code`; `--mode strict` is refused where unverified).
+- **Settings & metrics hygiene:** `agent-dlp hooks` commands reject symlink/reparse settings files, write JSON atomically (`0600`), omit existing user secrets/env entries from `--dry-run` output, and leave aggregate-only metrics (`--metrics-file`) disabled by default.
+
 ## Local diagnostics and verification
 
 The stack writes service logs and DLP statistics locally. Service logs are opened afresh at launch and retain up to two 1 MiB segments per managed service after shutdown. The v2 statistics snapshot records session start time and elapsed seconds, in-flight flows, request outcomes, redaction categories, vault and span-cache counts, scanned bytes and latency, response restoration and fallback counts, and a policy summary containing a 12-character fingerprint prefix, term counts, and flags. The snapshot uses fixed route labels derived from built-in operation templates or static route metadata. Dynamic path segments, query strings, policy literals, raw sensitive values, cache digests, and restoration mappings are excluded.
