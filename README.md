@@ -22,6 +22,8 @@ Contact: [REDACTED:EMAIL_ADDRESS]
 
 The standalone sanitizer uses irreversible category markers. The proxy uses session-scoped, reversible placeholders instead. See the [CLI reference](docs/reference/cli.md#scanning-local-files-and-stdin).
 
+For supported coding agents, opt-in native runtime hooks (`agent-dlp hooks install` and `agent-dlp hooks doctor`) can also inspect prompts and tool calls locally before execution without running the proxy or installing a CA. See the [runtime hooks reference](docs/reference/cli.md#agent-native-runtime-hooks) and [user guide](docs/guides/user-guide.md#using-runtime-hooks).
+
 ### Used in development
 
 We use Agent DLP Proxy to develop this project. In one 4-hour, 28-minute Codex session, Headroom processed **36.14 million cumulative input tokens** across 245 requests and saved **4.74 million tokens** through context compression (**13.12%**). The proxy recorded **7,863 redactions** and **zero streaming restoration fallbacks**.
@@ -58,11 +60,12 @@ The installer provisions the selected runtimes, installs wrappers and starts the
 | --- | --- |
 | Codex using an OpenAI API key | Responses and Chat Completions |
 | Claude Code using an Anthropic API key | Messages and token counting |
+| OpenCode using a direct Anthropic, OpenAI, or Gemini API key | Direct built-in routes (best effort; see [OpenCode setup](docs/reference/cli.md#opencode-v2)) |
 | Gemini Developer API callers | Generation and token counting; no built-in launcher ([manual client setup](docs/guides/user-guide.md#using-the-proxy-with-other-clients)) |
 | Other agents and gateways | Operator-owned route packs |
 | ChatGPT subscription OAuth and Antigravity / Cloud Code Assist | Excluded from built-in support |
 
-Supported platforms include Linux x64 and ARM64, Apple silicon macOS, and Windows x64 with Git Bash. Support is based on offline protocol fixtures and CI, not verified live providers or specific coding-agent versions. See the [compatibility policy](docs/reference/compatibility-policy.md) for the full matrix.
+Supported platforms include Linux x64 and ARM64, Apple silicon macOS, and Windows x64 with Git Bash. Support is based on offline protocol fixtures and CI, not verified live providers or specific coding-agent versions. See the [compatibility policy](docs/reference/compatibility-policy.md) for the full proxy matrix and [runtime hook adapter tiers](docs/reference/compatibility-policy.md#runtime-hook-adapters).
 
 ## How it works
 

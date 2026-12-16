@@ -2,11 +2,12 @@
 
 ## Project overview
 
-`agent-dlp-proxy` is a local code-first DLP and token-compression proxy stack for CLI coding agents (`codex`, `claude`):
+`agent-dlp-proxy` is a local code-first DLP and token-compression proxy stack for CLI coding agents (`codex`, `claude`, `opencode`):
 
-- `src/agent_dlp/dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`, `local.py`) plus optional Layer 4 prose NER (`prose.py`).
+- `src/agent_dlp/dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`, `local.py`, `usage.py`) plus optional Layer 4 prose NER (`prose.py`).
+- `src/agent_dlp/hooks/` — extensible agent-native DLP runtime hook adapters and lifecycle manager (`types.py`, `engine.py`, `adapters.py`, `lifecycle.py`) for `claude-code`, `codex`, `gemini-cli`, `cursor`, and `opencode`.
 - `src/agent_dlp/proxy/` — mitmproxy addon (`addon.py`) routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders, plus `routes.py` and `session.py`.
-- `src/agent_dlp/stack/` — cross-platform lifecycle manager (`manager.py`: `start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google), plus `state.py` and `runner.py`.
+- `src/agent_dlp/stack/` — cross-platform lifecycle manager (`manager.py`: `start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google), plus `state.py`, `runner.py`, `report.py`, and `ca.py`.
 - `src/agent_dlp/cli.py`, `src/agent_dlp/config.py`, `src/agent_dlp/diagnostics.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI (`python -m agent_dlp`), runtime configuration, diagnostics, Bash entry point, and PATH wrapper installer.
 - `tests/` — test suites (`tests/test_dlp.py`, `tests/test_integration.py`, `tests/test_install.sh`).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venvs/runtime/bin/python -m benchmarks.runner`).

@@ -21,7 +21,7 @@ agent-dlp stats --json --recent 0
 agent-dlp stop
 ```
 
-Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex` and `claude` by default (plus any agents registered in an external route pack). It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, run `-m agent_dlp` with the runtime Python as shown below.
+Use `agent-dlp start` to start the stack without launching an agent. `agent-dlp run` supports `codex`, `claude`, and `opencode` by default (plus any agents registered in an external route pack). It waits for stack readiness and sets the loopback proxy and CA environment for the child. On Windows it can launch native executables and standard npm Node.js shims. For arguments that require avoiding the Windows batch-file quoting layer, run `-m agent_dlp` with the runtime Python as shown below.
 
 ## Operating modes
 
@@ -75,6 +75,20 @@ launcher passes the existing path directly and leaves the worktree untouched.
 The last declaration with `skill_args` wins for each agent. A name-only
 declaration preserves any earlier template. The `agents` array in
 `config show --json` lists the effective templates.
+
+## Using runtime hooks
+
+To add local pre-prompt and pre-tool checks without running the proxy or installing a CA, install opt-in runtime hooks for supported clients (`claude-code`, `codex`, `cursor`, `gemini-cli`, `opencode`):
+
+```bash
+agent-dlp hooks install --runtime claude-code --mode enforce --dry-run
+agent-dlp hooks install --runtime claude-code --mode enforce
+agent-dlp hooks doctor --runtime claude-code
+agent-dlp hooks status
+agent-dlp hooks uninstall --runtime claude-code
+```
+
+Use `--mode monitor` to observe findings without blocking, `--mode enforce` to deny sensitive prompts, restricted paths, and sensitive tool arguments, or `--mode strict` on runtimes that support verified crash/timeout fail-closed blocking (`claude-code` only; `codex` and candidate runtimes refuse `strict`). Native hooks apply irreversible checks and never share the proxy's `SessionVault` restoration mappings; they can be used standalone or layered alongside `agent-dlp run`. See the [CLI hook reference](../reference/cli.md#agent-native-runtime-hooks) and [hook adapter compatibility](../reference/compatibility-policy.md#runtime-hook-adapters).
 
 ## Using the proxy with other clients
 

@@ -1,6 +1,6 @@
 # System Architecture
 
-`agent-dlp-proxy` is a local, loopback-only DLP and token-compression proxy for CLI coding agents (`codex`, `claude`). Its core invariant is **DLP-before-compression**: sensitive values in supported HTTPS JSON requests are replaced with ephemeral-keyed, session-scoped deterministic placeholders inside `mitmdump` (within the running `Scanner` process) before the request ever reaches Headroom or an upstream model provider, and restored locally on the way back.
+`agent-dlp-proxy` is a local, loopback-only DLP and token-compression proxy for CLI coding agents (`codex`, `claude`, `opencode`). Its core invariant is **DLP-before-compression**: sensitive values in supported HTTPS JSON requests are replaced with ephemeral-keyed, session-scoped deterministic placeholders inside `mitmdump` (within the running `Scanner` process) before the request ever reaches Headroom or an upstream model provider, and restored locally on the way back.
 
 For security assumptions and verified invariant evidence, see [threat-model.md](../security/threat-model.md) and [p0-requirements.md](../qualification/p0-requirements.md).
 
@@ -13,11 +13,11 @@ All proxy and compression services bind to `127.0.0.1`. The agent trusts a local
 ```mermaid
 flowchart LR
     subgraph Local["Local Trust Boundary (127.0.0.1)"]
-        Agent["Coding Agent CLI (codex / claude)"]
+        Agent["Coding Agent CLI (codex / claude / opencode)"]
         CA["Local CA Bundle (ca-bundle.pem)"]
         subgraph Mitm["mitmdump :8080 (.venvs/runtime, Python 3.12)"]
-            Addon["DLP Addon (dlp_headroom_addon.py)"]
-            Routes["RouteRegistry (route_registry.py)"]
+            Addon["DLP Addon (proxy/addon.py)"]
+            Routes["RouteRegistry (proxy/routes.py)"]
             Scanner["Scanner Layers 1-3 (dlp/)"]
             SSE["JSON / SSE Restorer (dlp/sse.py)"]
             Stats["DLPStats (logs/dlp-stats.json)"]
@@ -65,7 +65,7 @@ flowchart LR
 
 ## 2. Operating Modes and Route Scope
 
-Runtime modes are defined in [runtime_config.py](../../src/agent_dlp/config.py) (`Mode`; see [ADR-001](adr/ADR-001-independent-operating-modes.md)):
+Runtime modes are defined in [config.py](../../src/agent_dlp/config.py) (`Mode`; see [ADR-001](adr/ADR-001-independent-operating-modes.md)):
 
 | Mode | DLP Scanning & Restoration | Headroom Compression | Upstream Transport |
 | --- | --- | --- | --- |
@@ -75,7 +75,7 @@ Runtime modes are defined in [runtime_config.py](../../src/agent_dlp/config.py) 
 
 ### Built-in routes and external route packs
 
-[route_registry.py](../../src/agent_dlp/proxy/routes.py) (`DEFAULT_ROUTES`) is the single source of truth for default intercepted hosts, path patterns, and allowlisted agents (`codex`, `claude`):
+[proxy/routes.py](../../src/agent_dlp/proxy/routes.py) (`DEFAULT_ROUTES`) is the single source of truth for default intercepted hosts, path patterns, and allowlisted agents (`codex`, `claude`, `opencode`):
 
 | Host | Path Pattern | Backend | Label Mode |
 | --- | --- | --- | --- |
@@ -110,6 +110,14 @@ The CLI dispatches `scan` and `sanitize` directly to [the local scanner service]
 The local service uses the same detectors, allowlist rules, and overlap resolution as the proxy. Secret, policy, and structured PII detections receive full coverage. Each overlapping portion takes the highest-priority category. Ties favor higher confidence, longer matches, earlier starts, then alphabetical category order. The proxy's literal-placeholder guard has highest priority and keeps each input placeholder intact for single-pass restoration. Allowlisted prose is skipped. Other prose detections are masked whole when disjoint from accepted spans. Text covered only by a rejected prose detection can remain visible.
 
 The proxy's JSON field rules run on the proxy path. The local service reports categories and one-based line numbers or applies category markers directly to the text. Local calls leave the scanner cache and vault empty and produce no restoration mapping. The metadata report caps displayed findings at 10,000. Sanitization applies all resolved spans. See [the standalone CLI contract](../reference/cli.md#scanning-local-files-and-stdin).
+
+### Agent-native runtime hooks (`hooks/`)
+
+The extensible runtime hooks package (`src/agent_dlp/hooks/`) brings deterministic local policy checks directly into coding-agent lifecycle events (`UserPromptSubmit`, `PreToolUse`, and supported `PostToolUse`) without starting the proxy, Headroom, or consulting a local CA:
+
+- **`HookAdapter` & `HookRegistry` (`hooks/types.py`, `hooks/adapters.py`)**: Translates runtime-specific JSON payloads and decisions (`claude-code`, `codex`, `gemini-cli`, `cursor`, `opencode`, plus custom adapters registered via `HookRegistry.with_adapter`) to a shared `NormalizedEvent` / `NormalizedDecision` contract, isolating envelope metadata (`cwd`, `transcript_path`) and workspace path arguments from free-text scanning.
+- **Bounded evaluation (`hooks/engine.py`)**: Enforces `8 MiB` stdin limits, `64`-level JSON nesting bounds, restricted-path checks without filesystem reads, and invokes `Scanner.detect_text()` in-process on the stdlib-only `dlp/` layers (`python -S` verified with zero `mitmproxy`/`psutil`/`stack` imports).
+- **Lifecycle & probes (`hooks/lifecycle.py`)**: Provides `agent-dlp hooks install|uninstall|status|doctor` with symlink/reparse checks, atomic `0600` settings updates, rollback state, `strict` mode gating, and synthetic canary readiness probes.
 
 ## 4. Request, Forwarding, and Restoration Flow
 
@@ -181,7 +189,7 @@ Logical UTF-8 byte budgets and concurrency limits bound retained state across co
 
 - **Per-value & per-request (`dlp/engine.py`)**: `MAX_ORIGINAL_BYTES` (256 KiB per masked value), `MAX_REQUEST_MAPPING_BYTES` (4 MiB per request), `MAX_MAPPINGS` (8,192 distinct mappings per request).
 - **Vault & span cache (`dlp/engine.py`)**: `MAX_SCOPE_VAULT_BYTES` (16 MiB per scope), `MAX_TOTAL_VAULT_BYTES` (64 MiB aggregate across all active scopes with cross-scope LRU eviction), `MAX_CACHE_BYTES` (2 MiB offset-only span cache metadata).
-- **Admission & in-flight state (`dlp_headroom_addon.py`)**: `MAX_ACTIVE_SCANS` (8 concurrent worker-thread scans), `MAX_QUEUED_SCANS` (16 queued waiters), `MAX_PENDING_SCAN_BYTES` (32 MiB queued + active raw request bytes), `MAX_INFLIGHT_MAPPING_BYTES` (32 MiB active `mappings[flow.id]` entries), and `MAX_RESTORATION_SNAPSHOT_BYTES` (32 MiB active restoration snapshots; overflow fails the response with `502 restoration_limit`).
+- **Admission & in-flight state (`proxy/addon.py`)**: `MAX_ACTIVE_SCANS` (8 concurrent worker-thread scans), `MAX_QUEUED_SCANS` (16 queued waiters), `MAX_PENDING_SCAN_BYTES` (32 MiB queued + active raw request bytes), `MAX_INFLIGHT_MAPPING_BYTES` (32 MiB active `mappings[flow.id]` entries), and `MAX_RESTORATION_SNAPSHOT_BYTES` (32 MiB active restoration snapshots; overflow fails the response with `502 restoration_limit`).
 - **Transport & RSS distinction**: `requestheaders()` rejects mapped requests declaring `Content-Length > MAX_BODY` before full buffering; chunked or unknown-length requests are still buffered by mitmproxy before `_checked_body()` enforces `MAX_BODY`. Logical byte budgets measure retained UTF-8 payloads and metadata deterministically and do not equal measured process RSS, which additionally includes Python object headers, decoded JSON trees, worker thread stacks, and mitmproxy transport buffers. Current and peak logical budget usage (without raw values) is exported under `resources`, `vault`, and `performance.span_cache` in `logs/dlp-stats.json`.
 
 ### Cross-event SSE restoration (`dlp/sse.py`)
@@ -194,9 +202,9 @@ Protected restoration limits each buffered JSON response, SSE event, and cumulat
 
 ## 5. Configuration Propagation and Stack Lifecycle
 
-Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [runtime_config.py](../../src/agent_dlp/config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records both its SHA-256 fingerprint and the normalized DLP policy SHA-256 fingerprint (`_AGENT_DLP_POLICY_FINGERPRINT`) in the stack state file (`processes.json`) so operational or policy drift is detected before agent launches and verified at scanner startup.
+Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [config.py](../../src/agent_dlp/config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records both its SHA-256 fingerprint and the normalized DLP policy SHA-256 fingerprint (`_AGENT_DLP_POLICY_FINGERPRINT`) in the stack state file (`processes.json`) so operational or policy drift is detected before agent launches and verified at scanner startup.
 
-### Lifecycle state machine (`stack.py` & `stack_state.py`)
+### Lifecycle state machine (`stack/manager.py` & `stack/state.py`)
 
 Managed services (`mitmdump`, plus `anthropic`, `openai`, `google` Headroom instances when `mode.uses_headroom` is true) are tracked in `<state_dir>/processes.json` with `(pid, created)` process identities so reused PIDs or unrelated listeners are never signaled.
 
@@ -216,7 +224,7 @@ stateDiagram-v2
 
 ### Bounded service logs and telemetry
 
-- **Service logs (`service_runner.py`)**: Each managed service runs its console script entry point in-process behind `RollingLog`, capping Python stdout/stderr to two 1 MiB segments (`<service>.log` and `<service>.log.1`) opened afresh at launch.
+- **Service logs (`stack/runner.py`)**: Each managed service runs its console script entry point in-process behind `RollingLog`, capping Python stdout/stderr to two 1 MiB segments (`<service>.log` and `<service>.log.1`) opened afresh at launch.
 - **DLP statistics (`DLPStats`)**: Written atomically to `<state_dir>/dlp-stats.json`. Records only request counts, category totals, fixed endpoint labels, and up to 15 recent events (max 8 placeholder IDs each) — never raw values. Statistics write failures log one warning per process and never block or weaken request protection.
 - **Diagnostics (`diagnostics.py`)**: `agent-dlp doctor` validates runtime configuration, environments, ports, and (optionally) runs an isolated loopback protocol probe without retaining sensitive artifacts (see [ADR-002](adr/ADR-002-isolated-synthetic-diagnostics.md)).
 
