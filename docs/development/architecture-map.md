@@ -11,6 +11,7 @@
 | src/agent_dlp/dlp/policy.py | Policy loading and validation |
 | src/agent_dlp/dlp/prose.py | Optional prose NER |
 | src/agent_dlp/dlp/local.py | Standalone scanning |
+| src/agent_dlp/hooks/ | Agent-native runtime DLP hook adapters and lifecycle |
 | src/agent_dlp/dlp/sse.py | JSON and streaming restoration |
 | src/agent_dlp/proxy/addon.py | HTTP interception and transport |
 | src/agent_dlp/proxy/routes.py | Provider and gateway routing |

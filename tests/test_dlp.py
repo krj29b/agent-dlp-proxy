@@ -7304,6 +7304,329 @@ class EvalReportTests(unittest.TestCase):
             self.assertIn("eval_report:", err_out.getvalue())
 
 
+class RuntimeHooksTests(unittest.TestCase):
+    CANARY = "ghp_" + ("A1b2C3d4E5f6" * 3)
+
+    def _invoke_cli(self, *argv: str, data: bytes = b"") -> tuple[int, str, str]:
+        with (
+            patch.object(sys, "stdin", SimpleNamespace(buffer=BytesIO(data))),
+            redirect_stdout(out := StringIO()),
+            redirect_stderr(err := StringIO()),
+        ):
+            code = agent_dlp.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_builtin_adapters_events_envelope_isolation_and_strict_gating(self) -> None:
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+        from agent_dlp.hooks.engine import execute_hook_stream
+        from agent_dlp.hooks.types import DecisionKind, HookMode
+
+        scanner = Scanner(Policy())
+        username = os.environ.get("USERNAME") or os.environ.get("USER") or Path.home().name or "alice"
+        user_path = f"/home/{username}/workspace/src/app.py"
+
+        # Envelope isolation: cwd, transcript_path, and non-restricted Read file_path must not trigger USERNAME.
+        for runtime in ("claude-code", "codex", "gemini-cli", "cursor", "opencode"):
+            adapter = DEFAULT_HOOK_REGISTRY.get(runtime)
+            event_name = "beforeReadFile" if runtime == "cursor" else "PreToolUse"
+            read_payload = {
+                "hook_event_name": event_name,
+                "cwd": f"/home/{username}/workspace",
+                "transcript_path": f"/home/{username}/.logs/session.jsonl",
+                "tool_name": "Read",
+                "tool_input": {"file_path": user_path},
+            }
+            decision, wire = execute_hook_stream(
+                adapter, BytesIO(json.dumps(read_payload).encode()), scanner=scanner, mode=HookMode.ENFORCE,
+            )
+            self.assertEqual((runtime, decision.decision, decision.enforced_action, wire.exit_code), (runtime, DecisionKind.ALLOW, "allow", 0))
+            self.assertNotIn("permissionDecision", wire.stdout)
+
+        # Sensitive prompt in enforce vs monitor across all 5 runtimes.
+        for runtime in ("claude-code", "codex", "gemini-cli", "cursor", "opencode"):
+            adapter = DEFAULT_HOOK_REGISTRY.get(runtime)
+            raw_prompt = json.dumps(adapter.sample_prompt_payload(f"Auth {self.CANARY}")).encode()
+            dec_enf, wire_enf = execute_hook_stream(adapter, BytesIO(raw_prompt), scanner=scanner, mode=HookMode.ENFORCE)
+            dec_mon, wire_mon = execute_hook_stream(adapter, BytesIO(raw_prompt), scanner=scanner, mode=HookMode.MONITOR)
+            self.assertEqual(dec_enf.enforced_action, "deny")
+            self.assertEqual(dec_mon.enforced_action, "allow")
+            self.assertNotIn(self.CANARY, wire_enf.stdout + wire_enf.stderr + wire_mon.stdout)
+
+        # Claude and Codex strict mode, lifecycle, post-tool withholding, and unsupported events.
+        claude = DEFAULT_HOOK_REGISTRY.get("claude-code")
+        codex = DEFAULT_HOOK_REGISTRY.get("codex")
+        strict_claude, _ = execute_hook_stream(
+            claude, BytesIO(json.dumps(claude.sample_prompt_payload("hi")).encode()), scanner=scanner, mode=HookMode.STRICT,
+        )
+        strict_codex, wire_codex_strict = execute_hook_stream(
+            codex, BytesIO(json.dumps(codex.sample_prompt_payload("hi")).encode()), scanner=scanner, mode=HookMode.STRICT,
+        )
+        self.assertEqual(strict_claude.decision, DecisionKind.ALLOW)
+        self.assertEqual(strict_codex.enforced_action, "deny")
+        self.assertEqual(json.loads(wire_codex_strict.stdout)["decision"], "block")
+
+        for ev in ("SessionStart", "SessionEnd"):
+            dec_ev, wire_ev = execute_hook_stream(
+                claude, BytesIO(json.dumps({"hook_event_name": ev}).encode()), scanner=scanner, mode=HookMode.ENFORCE,
+            )
+            self.assertEqual((dec_ev.decision, wire_ev.stdout), (DecisionKind.ALLOW, ""))
+
+        post_dec, post_wire = execute_hook_stream(
+            codex,
+            BytesIO(json.dumps({"hook_event_name": "PostToolUse", "tool_output": {"stdout": self.CANARY}}).encode()),
+            scanner=scanner,
+            mode=HookMode.ENFORCE,
+        )
+        self.assertEqual(post_dec.enforced_action, "withhold")
+        self.assertNotIn(self.CANARY, post_wire.stdout)
+        self.assertIn("withheld", post_wire.stdout)
+
+        unk_dec, _ = execute_hook_stream(
+            claude, BytesIO(json.dumps({"hook_event_name": "FutureUnknownEvent"}).encode()), scanner=scanner, mode=HookMode.ENFORCE,
+        )
+        self.assertEqual((unk_dec.decision, unk_dec.enforced_action), (DecisionKind.UNSUPPORTED, "allow"))
+
+    def test_extensible_registry_with_custom_adapter(self) -> None:
+        from collections.abc import Mapping, Sequence
+
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY, build_hook_command, parse_hook_command
+        from agent_dlp.hooks.engine import execute_hook_stream
+        from agent_dlp.hooks.lifecycle import inspect_hooks, install_hooks, uninstall_hooks
+        from agent_dlp.hooks.types import (
+            CapabilityManifest, EventCapability, EventKind, HookMode, NormalizedDecision, NormalizedEvent, WireResponse,
+        )
+
+        class WindsurfTestAdapter:
+            runtime = "windsurf"
+
+            def capabilities(self) -> CapabilityManifest:
+                return CapabilityManifest(
+                    runtime=self.runtime,
+                    display_name="Windsurf",
+                    qualification_tier="candidate",
+                    min_qualified_version=None,
+                    crash_fail_closed="unverified",
+                    settings_relpath=(".codeium", "windsurf", "hooks.json"),
+                    events=(
+                        EventCapability(EventKind.USER_PROMPT_SUBMIT, can_block=True, coverage="candidate_prompt"),
+                        EventCapability(EventKind.PRE_TOOL_USE, can_block=True, coverage="candidate_pre_tool"),
+                    ),
+                )
+
+            def parse_event(self, payload: Mapping[str, Any]) -> NormalizedEvent:
+                ev = EventKind.PRE_TOOL_USE if payload.get("event") == "pre_run_command" else EventKind.USER_PROMPT_SUBMIT
+                text = str(payload.get("command") or payload.get("prompt") or "")
+                return NormalizedEvent(self.runtime, ev, str(payload.get("event", "")), texts=(text,) if text else ())
+
+            def format_response(self, event: NormalizedEvent | None, decision: NormalizedDecision) -> WireResponse:
+                return WireResponse(2 if decision.enforced_action != "allow" else 0, json.dumps(decision.to_dict()) + "\n")
+
+            def sample_prompt_payload(self, prompt: str) -> dict[str, Any]:
+                return {"event": "pre_user_prompt", "prompt": prompt}
+
+            def merge_install_settings(
+                self, existing: Mapping[str, Any], command_argv: Sequence[str], mode: HookMode,
+            ) -> dict[str, Any]:
+                return {**existing, "agent_dlp_command": build_hook_command(command_argv, self.runtime, mode)}
+
+            def remove_install_settings(self, existing: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+                out = dict(existing)
+                removed = out.pop("agent_dlp_command", None) is not None
+                return out, removed
+
+            def inspect_installed(self, settings: Mapping[str, Any]) -> tuple[bool, HookMode | None, str | None]:
+                cmd = settings.get("agent_dlp_command")
+                parsed = parse_hook_command(cmd, self.runtime) if isinstance(cmd, str) else None
+                return (True, parsed[1], parsed[0]) if parsed is not None else (False, None, None)
+
+        custom = WindsurfTestAdapter()
+        registry = DEFAULT_HOOK_REGISTRY.with_adapter(custom)
+        self.assertIn("windsurf", registry.runtimes())
+        _, wire = execute_hook_stream(
+            registry.get("windsurf"),
+            BytesIO(json.dumps({"event": "pre_run_command", "command": f"echo {self.CANARY}"}).encode()),
+            scanner=Scanner(Policy()),
+            mode=HookMode.ENFORCE,
+        )
+        self.assertEqual(wire.exit_code, 2)
+        self.assertNotIn(self.CANARY, wire.stdout)
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            installed = install_hooks(custom, mode=HookMode.MONITOR, home=home)
+            self.assertEqual(installed["state"], "verified")
+            status = inspect_hooks(registry, runtime="windsurf", home=home, probe=True)
+            self.assertEqual(status["runtimes"][0]["state"], "verified")
+            removed = uninstall_hooks(custom, home=home)
+            self.assertTrue(removed["changed"])
+
+    def test_restricted_paths_and_input_fault_injection(self) -> None:
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+        from agent_dlp.hooks.engine import execute_hook_stream, is_restricted_path
+        from agent_dlp.hooks.types import DecisionKind, HookMode, ReasonCode
+
+        for blocked in (".env", "/repo/.env.local", "dlp-policy.toml", ".ssh/id_ed25519", ".mitmproxy/mitmproxy-ca.pem", "tls.key", "home/.aws/credentials", "bad\x00path"):
+            self.assertTrue(is_restricted_path(blocked), blocked)
+        for allowed in (".env.example", ".env.template", "ca-bundle.pem", "src/main.py", ""):
+            self.assertFalse(is_restricted_path(allowed), allowed)
+
+        scanner = Scanner(Policy())
+        claude = DEFAULT_HOOK_REGISTRY.get("claude-code")
+        path_dec, _ = execute_hook_stream(
+            claude,
+            BytesIO(json.dumps({"hook_event_name": "PreToolUse", "tool_input": {"file_path": "/proj/.env.production"}}).encode()),
+            scanner=scanner,
+            mode=HookMode.ENFORCE,
+        )
+        self.assertEqual((path_dec.decision, path_dec.reason_code, path_dec.enforced_action), (DecisionKind.DENY, ReasonCode.RESTRICTED_PATH, "deny"))
+
+        # Malformed, oversized, NUL, invalid UTF-8, array root, and deep nesting (65 and 1500 levels).
+        deep_65 = ("{\"a\":" * 65 + "1" + "}" * 65).encode()
+        deep_1500 = ("[" * 1500 + "1" + "]" * 1500).encode()
+        fault_inputs = [
+            (b"{bad", ReasonCode.INVALID_EVENT),
+            (b"[1, 2]", ReasonCode.INVALID_EVENT),
+            (b'{"a":"b\x00c"}', ReasonCode.INVALID_EVENT),
+            (b"\xff\xfe", ReasonCode.INVALID_EVENT),
+            (deep_65, ReasonCode.NESTING_TOO_DEEP),
+            (deep_1500, ReasonCode.NESTING_TOO_DEEP),
+        ]
+        for raw, expected_code in fault_inputs:
+            dec, wire = execute_hook_stream(claude, BytesIO(raw), scanner=scanner, mode=HookMode.ENFORCE)
+            self.assertEqual((dec.status, dec.reason_code, dec.enforced_action), ("error", expected_code, "deny"))
+            self.assertIn("permissionDecision", wire.stdout)
+
+        oversized = b'{"hook_event_name":"UserPromptSubmit","prompt":"' + (b"x" * (8 * 1024 * 1024 + 32)) + b'"}'
+        over_dec, _ = execute_hook_stream(claude, BytesIO(oversized), scanner=scanner, mode=HookMode.ENFORCE)
+        self.assertEqual((over_dec.reason_code, over_dec.enforced_action), (ReasonCode.INPUT_TOO_LARGE, "deny"))
+
+        # Scanner exception and corrupt policy fail safe without leaking secrets.
+        with patch.object(Scanner, "detect_text", side_effect=RuntimeError(self.CANARY)):
+            code, out, err = self._invoke_cli(
+                "hook", "claude-code", "--mode", "enforce",
+                data=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "hello"}).encode(),
+            )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["decision"], "block")
+            self.assertNotIn(self.CANARY, out + err)
+
+        with tempfile.TemporaryDirectory() as folder:
+            bad_policy = Path(folder) / "bad.toml"
+            bad_policy.write_text("allow_terms = [", encoding="utf-8")
+            metrics_path = Path(folder) / "metrics.json"
+            code, out, err = self._invoke_cli(
+                "--dlp-policy-file", str(bad_policy),
+                "hook", "gemini-cli", "--mode", "enforce", "--metrics-file", str(metrics_path),
+                data=json.dumps({"hook_event_name": "BeforeAgent", "prompt": f"hello {self.CANARY}"}).encode(),
+            )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["decision"], "deny")
+            self.assertNotIn(self.CANARY, out + metrics_path.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(metrics_path.read_text(encoding="utf-8"))["total_events"], 1)
+
+    def test_cli_hooks_install_status_doctor_and_uninstall_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            claude_settings = home / ".claude" / "settings.json"
+            claude_settings.parent.mkdir(parents=True)
+            original = {
+                "env": {"ANTHROPIC_API_KEY": self.CANARY},
+                "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-hook"}]}]},
+            }
+            claude_settings.write_text(json.dumps(original), encoding="utf-8")
+
+            # Dry-run preserves file on disk and never reveals existing env secrets.
+            code, out, err = self._invoke_cli(
+                "hooks", "install", "--runtime", "claude-code", "--mode", "enforce", "--dry-run", "--json", "--home", str(home),
+            )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(claude_settings.read_text(encoding="utf-8")), original)
+            self.assertNotIn(self.CANARY, out)
+            self.assertTrue(json.loads(out)["probe_passed"])
+
+            # Live install for claude-code (onFailure=block) and codex (no onFailure, strict refused).
+            code, out, _ = self._invoke_cli(
+                "hooks", "install", "--runtime", "claude-code", "--mode", "enforce", "--json", "--home", str(home),
+            )
+            self.assertEqual(code, 0)
+            saved_claude = json.loads(claude_settings.read_text(encoding="utf-8"))
+            self.assertEqual(saved_claude["env"]["ANTHROPIC_API_KEY"], self.CANARY)
+            self.assertEqual(saved_claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "echo user-hook")
+            self.assertEqual(saved_claude["hooks"]["PreToolUse"][1]["hooks"][0]["onFailure"], "block")
+
+            code, out, err = self._invoke_cli(
+                "hooks", "install", "--runtime", "codex", "--mode", "strict", "--home", str(home),
+            )
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("strict", err)
+
+            code, _, _ = self._invoke_cli(
+                "hooks", "install", "--runtime", "codex", "--mode", "enforce", "--home", str(home),
+            )
+            self.assertEqual(code, 0)
+            saved_codex = json.loads((home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertNotIn("onFailure", saved_codex["hooks"]["PreToolUse"][0]["hooks"][0])
+
+            # Status -> configured; doctor -> verified.
+            code, out, _ = self._invoke_cli("hooks", "status", "--runtime", "claude-code", "--format", "json", "--home", str(home))
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["runtimes"][0]["state"], "configured")
+
+            code, out, _ = self._invoke_cli("hooks", "doctor", "--format", "json", "--home", str(home))
+            self.assertEqual(code, 0)
+            by_rt = {item["runtime"]: item for item in json.loads(out)["runtimes"]}
+            self.assertEqual(by_rt["claude-code"]["state"], "verified")
+            self.assertEqual(by_rt["codex"]["state"], "verified")
+            self.assertEqual(by_rt["cursor"]["state"], "unconfigured")
+
+            # Uninstall preserves user hook and env, and is idempotent.
+            code, out, _ = self._invoke_cli("hooks", "uninstall", "--runtime", "claude-code", "--json", "--home", str(home))
+            self.assertEqual(code, 0)
+            self.assertTrue(json.loads(out)["changed"])
+            after = json.loads(claude_settings.read_text(encoding="utf-8"))
+            self.assertEqual(after, original)
+            code, out, _ = self._invoke_cli("hooks", "uninstall", "--runtime", "claude-code", "--json", "--home", str(home))
+            self.assertEqual(code, 0)
+            self.assertFalse(json.loads(out)["changed"])
+
+            # Broken settings JSON yields degraded doctor failure (exit 1).
+            claude_settings.write_text("{broken", encoding="utf-8")
+            code, out, _ = self._invoke_cli("hooks", "doctor", "--runtime", "claude-code", "--json", "--home", str(home))
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["runtimes"][0]["state"], "degraded")
+
+            # Candidate runtimes install/inspect/uninstall and human-readable text format.
+            for runtime in ("gemini-cli", "cursor", "opencode"):
+                code, out, _ = self._invoke_cli(
+                    "hooks", "install", "--runtime", runtime, "--mode", "monitor", "--home", str(home),
+                )
+                self.assertEqual(code, 0)
+                self.assertIn(f"install {runtime}:", out)
+                code, out, _ = self._invoke_cli("hooks", "status", "--runtime", runtime, "--home", str(home))
+                self.assertEqual(code, 0)
+                self.assertIn("state=configured", out)
+                code, out, _ = self._invoke_cli("hooks", "uninstall", "--runtime", runtime, "--home", str(home))
+                self.assertEqual(code, 0)
+                self.assertIn(f"uninstall {runtime}:", out)
+
+    def test_hook_subprocess_runs_without_proxy_dependencies(self) -> None:
+        script = (
+            "import sys; from agent_dlp import cli; "
+            "status = cli.main(); "
+            "assert not {'agent_dlp.stack', 'agent_dlp.stack.manager', 'agent_dlp.diagnostics', 'psutil', 'mitmproxy'} & sys.modules.keys(); "
+            "sys.exit(status)"
+        )
+        payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": f"leak {self.CANARY}"}).encode()
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        env.pop("DLP_CONFIG_FILE", None)
+        result = run(  # noqa: S603
+            [sys.executable, "-S", "-c", script, "hook", "claude-code", "--mode", "enforce"],
+            input=payload, capture_output=True, check=False, env=env, timeout=15,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, b""))
+        self.assertEqual(json.loads(result.stdout.decode("utf-8"))["decision"], "block")
+        self.assertNotIn(self.CANARY.encode(), result.stdout)
+
+
 def _selected_suite(
     classes: Sequence[type[unittest.TestCase]], selectors: Sequence[str], parser: argparse.ArgumentParser,
 ) -> unittest.TestSuite:
@@ -7342,7 +7665,7 @@ def main(argv: list[str] | None = None) -> int:
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
             TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
-            SessionReportTests, SkillPackageTests, EvalReportTests,
+            SessionReportTests, SkillPackageTests, EvalReportTests, RuntimeHooksTests,
         ))
     if args.with_prose_ner:
         classes.append(ProseNerTests)

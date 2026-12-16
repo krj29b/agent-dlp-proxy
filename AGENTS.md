@@ -103,6 +103,7 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S101,S105,S106` | `tests/test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
 | ruff | `S603` | `tests/test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
 | ruff | `S603` | `tests/test_dlp.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
+| ruff | `S603` | `tests/test_dlp.py`, `RuntimeHooksTests.test_hook_subprocess_runs_without_proxy_dependencies` | Runs the local Python interpreter with a fixed script and synthetic stdin event, without a shell. |
 | ruff | `S603` | `tests/test_dlp.py`, `RepositoryToolTests._fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
 | ruff | `S603` | `scripts/select_tests.py`, `_git` | Runs fixed Git operations without a shell. The user-supplied ref is verified as a commit with option parsing disabled. |
 | ruff | `S603` | `scripts/select_tests.py`, `run_plan` | Runs the repository test runner through the project runtime with validated test selectors and no shell. |

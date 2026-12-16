@@ -1,0 +1,346 @@
+"""Safe opt-in installation, rollback, status, and readiness probing for runtime hooks."""
+
+from collections.abc import Mapping
+from contextlib import suppress
+import json
+from pathlib import Path
+import stat
+import sys
+from tempfile import NamedTemporaryFile
+from typing import Any
+
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.policy import PolicyError, load_policy
+from agent_dlp.hooks.adapters import HookRegistry, build_hook_command
+from agent_dlp.hooks.engine import evaluate_event
+from agent_dlp.hooks.types import (
+    HOOK_SCHEMA_VERSION,
+    DecisionKind,
+    HookAdapter,
+    HookMode,
+)
+
+
+class HookLifecycleError(RuntimeError):
+    """Safe operator-facing error raised by hook installation or inspection."""
+
+
+def resolve_hook_command_prefix(executable: Path | None = None) -> list[str]:
+    """Resolve an absolute trusted executable prefix for hook settings."""
+    if executable is not None:
+        if not executable.is_absolute() or not executable.is_file():
+            raise HookLifecycleError("Hook executable must be an existing absolute file path.")
+        return [str(executable)]
+    py_path = Path(sys.executable).resolve()
+    names = ("agent-dlp.exe", "agent-dlp") if sys.platform == "win32" else ("agent-dlp",)
+    for name in names:
+        candidate = py_path.parent / name
+        if candidate.is_file():
+            return [str(candidate)]
+    return [str(py_path), "-m", "agent_dlp"]
+
+
+def _reject_symlink(path: Path) -> None:
+    if not (path.exists() or path.is_symlink()):
+        return
+    try:
+        info = path.lstat()
+    except OSError:
+        raise HookLifecycleError("Could not inspect hook settings path.") from None
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise HookLifecycleError("Settings path must not be a symlink or reparse point.")
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    _reject_symlink(path)
+    if not path.exists():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise HookLifecycleError("Settings file does not contain a valid JSON object.") from None
+    if not isinstance(loaded, dict):
+        raise HookLifecycleError("Settings file does not contain a valid JSON object.")
+    return loaded
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    _reject_symlink(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(body)
+        with suppress(OSError):
+            temporary.chmod(0o600)
+        temporary.replace(path)
+    except OSError:
+        raise HookLifecycleError("Could not update hook settings atomically.") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _update_rollback_state(
+    base_home: Path,
+    runtime: str,
+    entry: dict[str, Any] | None,
+) -> None:
+    state_path = base_home / ".agent-dlp" / "hooks-state.json"
+    state = _read_json_object(state_path) if state_path.exists() else {}
+    if entry is None:
+        if runtime not in state:
+            return
+        state.pop(runtime, None)
+    else:
+        state["schema_version"] = HOOK_SCHEMA_VERSION
+        state[runtime] = entry
+    _write_json_atomic(state_path, state)
+
+
+def run_readiness_probe(adapter: HookAdapter, scanner: Scanner, *, mode: HookMode) -> tuple[bool, str | None]:
+    """Run synthetic benign and sensitive prompt probes without leaking the test value."""
+    canary = "ghp_" + ("A1b2C3d4E5f6" * 3)
+    benign_event = adapter.parse_event(adapter.sample_prompt_payload("Explain merge sort."))
+    benign_decision = evaluate_event(scanner, adapter, benign_event, mode=mode)
+    benign_wire = adapter.format_response(benign_event, benign_decision)
+    if benign_decision.decision != DecisionKind.ALLOW or benign_decision.enforced_action != "allow" or benign_wire.exit_code != 0:
+        return False, "readiness_probe_failed"
+
+    sensitive_event = adapter.parse_event(adapter.sample_prompt_payload(f"Auth {canary}"))
+    sensitive_decision = evaluate_event(scanner, adapter, sensitive_event, mode=mode)
+    sensitive_wire = adapter.format_response(sensitive_event, sensitive_decision)
+    expected_action = "allow" if mode == HookMode.MONITOR else "deny"
+    if (
+        sensitive_decision.decision != DecisionKind.REDACT
+        or sensitive_decision.enforced_action != expected_action
+        or canary in sensitive_wire.stdout
+        or canary in sensitive_wire.stderr
+    ):
+        return False, "readiness_probe_failed"
+    return True, None
+
+
+def _load_local_scanner(policy_path: Path | None) -> Scanner | None:
+    try:
+        return Scanner(load_policy(policy_path), local_models_only=True)
+    except (PolicyError, Exception):
+        return None
+
+
+def install_hooks(
+    adapter: HookAdapter,
+    *,
+    mode: HookMode,
+    home: Path | None = None,
+    policy_path: Path | None = None,
+    executable: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Install Agent DLP runtime hooks atomically with opt-in rollback metadata."""
+    manifest = adapter.capabilities()
+    if mode == HookMode.STRICT and not manifest.supports_strict():
+        raise HookLifecycleError(f"Runtime '{adapter.runtime}' does not support strict fail-closed enforcement.")
+    scanner = _load_local_scanner(policy_path)
+    if scanner is None:
+        raise HookLifecycleError("Could not load DLP policy for hook installation.")
+    base_home = home if home is not None else Path.home()
+    settings_path = base_home.joinpath(*manifest.settings_relpath)
+    cmd_prefix = resolve_hook_command_prefix(executable)
+    existing = _read_json_object(settings_path)
+    merged = adapter.merge_install_settings(existing, cmd_prefix, mode)
+    changed = merged != existing
+    probe_ok, probe_issue = run_readiness_probe(adapter, scanner, mode=mode)
+    if not dry_run:
+        _write_json_atomic(settings_path, merged)
+        _update_rollback_state(
+            base_home,
+            adapter.runtime,
+            {"mode": mode.value, "settings_path": str(settings_path), "executable": cmd_prefix[0]},
+        )
+        state = "verified" if probe_ok else "degraded"
+    else:
+        state = "planned"
+    return {
+        "schema_version": HOOK_SCHEMA_VERSION,
+        "action": "install",
+        "runtime": adapter.runtime,
+        "mode": mode.value,
+        "dry_run": dry_run,
+        "changed": changed,
+        "settings_path": str(settings_path),
+        "state": state,
+        "probe_passed": probe_ok,
+        "issues": [probe_issue] if probe_issue else [],
+        "command": build_hook_command(cmd_prefix, adapter.runtime, mode),
+        "qualification_tier": manifest.qualification_tier,
+        "crash_fail_closed": manifest.crash_fail_closed,
+    }
+
+
+def uninstall_hooks(
+    adapter: HookAdapter,
+    *,
+    home: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Remove Agent DLP hook entries while preserving unrelated user settings."""
+    base_home = home if home is not None else Path.home()
+    settings_path = base_home.joinpath(*adapter.capabilities().settings_relpath)
+    if settings_path.exists() or settings_path.is_symlink():
+        existing = _read_json_object(settings_path)
+        cleaned, changed = adapter.remove_install_settings(existing)
+    else:
+        cleaned, changed = {}, False
+    if not dry_run:
+        if changed:
+            _write_json_atomic(settings_path, cleaned)
+        _update_rollback_state(base_home, adapter.runtime, None)
+        state = "unconfigured"
+    else:
+        state = "planned"
+    return {
+        "schema_version": HOOK_SCHEMA_VERSION,
+        "action": "uninstall",
+        "runtime": adapter.runtime,
+        "dry_run": dry_run,
+        "changed": changed,
+        "settings_path": str(settings_path),
+        "state": state,
+    }
+
+
+def _collect_installed_issues(
+    adapter: HookAdapter,
+    inst_mode: HookMode | None,
+    inst_exe: str | None,
+    *,
+    scanner: Scanner | None,
+    probe: bool,
+) -> list[str]:
+    issues: list[str] = []
+    manifest = adapter.capabilities()
+    if not inst_exe or not Path(inst_exe).is_file():
+        issues.append("missing_executable")
+    if inst_mode == HookMode.STRICT and not manifest.supports_strict():
+        issues.append("strict_unsupported")
+    if scanner is None:
+        issues.append("invalid_policy")
+    elif probe:
+        probe_ok, probe_issue = run_readiness_probe(adapter, scanner, mode=inst_mode or HookMode.ENFORCE)
+        if not probe_ok and probe_issue:
+            issues.append(probe_issue)
+    return issues
+
+
+def _inspect_installed_entry(
+    adapter: HookAdapter,
+    inst_mode: HookMode | None,
+    inst_exe: str | None,
+    *,
+    scanner: Scanner | None,
+    probe: bool,
+) -> tuple[str, list[str]]:
+    issues = _collect_installed_issues(adapter, inst_mode, inst_exe, scanner=scanner, probe=probe)
+    if issues:
+        return "degraded", issues
+    return ("verified" if probe else "configured"), []
+
+
+def _inspect_one_runtime(
+    adapter: HookAdapter,
+    *,
+    base_home: Path,
+    scanner: Scanner | None,
+    probe: bool,
+) -> dict[str, Any]:
+    manifest = adapter.capabilities()
+    settings_path = base_home.joinpath(*manifest.settings_relpath)
+    issues: list[str] = []
+    inst_mode: HookMode | None = None
+    try:
+        settings = _read_json_object(settings_path)
+    except HookLifecycleError:
+        state, issues = "degraded", ["invalid_settings"]
+    else:
+        installed, inst_mode, inst_exe = adapter.inspect_installed(settings)
+        if installed:
+            state, issues = _inspect_installed_entry(
+                adapter, inst_mode, inst_exe, scanner=scanner, probe=probe,
+            )
+        elif probe:
+            state, issues = _probe_unconfigured(adapter, scanner)
+        else:
+            state = "unconfigured"
+    return {
+        "runtime": adapter.runtime,
+        "display_name": manifest.display_name,
+        "state": state,
+        "mode": inst_mode.value if inst_mode is not None else None,
+        "settings_path": str(settings_path),
+        "qualification_tier": manifest.qualification_tier,
+        "crash_fail_closed": manifest.crash_fail_closed,
+        "supports_strict": manifest.supports_strict(),
+        "issues": issues,
+    }
+
+
+def _probe_unconfigured(adapter: HookAdapter, scanner: Scanner | None) -> tuple[str, list[str]]:
+    if scanner is None:
+        return "degraded", ["invalid_policy"]
+    probe_ok, probe_issue = run_readiness_probe(adapter, scanner, mode=HookMode.ENFORCE)
+    if not probe_ok and probe_issue:
+        return "degraded", [probe_issue]
+    return "unconfigured", []
+
+
+def inspect_hooks(
+    registry: HookRegistry,
+    *,
+    runtime: str | None = None,
+    home: Path | None = None,
+    policy_path: Path | None = None,
+    probe: bool = False,
+) -> dict[str, Any]:
+    """Inspect configuration, capability tier, and optional readiness probes for hooks."""
+    adapters = (registry.get(runtime),) if runtime is not None else registry.all()
+    base_home = home if home is not None else Path.home()
+    scanner = _load_local_scanner(policy_path)
+    runtimes = [
+        _inspect_one_runtime(adapter, base_home=base_home, scanner=scanner, probe=probe)
+        for adapter in adapters
+    ]
+    return {
+        "schema_version": HOOK_SCHEMA_VERSION,
+        "policy_valid": scanner is not None,
+        "overall_ok": all(item["state"] != "degraded" for item in runtimes),
+        "runtimes": runtimes,
+    }
+
+
+def format_hooks_inspection(report: Mapping[str, Any]) -> str:
+    """Format a human-readable status/doctor summary without sensitive values."""
+    lines = [f"Policy valid: {'yes' if report.get('policy_valid') else 'no'}"]
+    for item in report.get("runtimes", ()):
+        mode_part = f" mode={item['mode']}" if item.get("mode") else ""
+        issues = f" issues={','.join(item['issues'])}" if item.get("issues") else ""
+        lines.append(
+            f"  {item['runtime']}: state={item['state']}{mode_part} "
+            f"tier={item['qualification_tier']} fail_closed={item['crash_fail_closed']}{issues}",
+        )
+    return "\n".join(lines)
+
+
+def format_lifecycle_action(result: Mapping[str, Any]) -> str:
+    """Format a concise install/uninstall summary."""
+    prefix = "[dry-run] " if result.get("dry_run") else ""
+    mode = f" mode={result['mode']}" if result.get("mode") else ""
+    return (
+        f"{prefix}{result['action']} {result['runtime']}: "
+        f"state={result['state']}{mode} changed={result['changed']} path={result['settings_path']}"
+    )

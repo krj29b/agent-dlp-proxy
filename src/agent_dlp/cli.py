@@ -47,6 +47,9 @@ class AgentUnavailable(RuntimeError):
 
 
 LOCAL_COMMANDS = ("scan", "sanitize")
+HOOK_COMMANDS = ("hook", "hooks")
+HOOK_RUNTIMES = ("claude-code", "codex", "cursor", "gemini-cli", "opencode")
+HOOK_MODES = ("monitor", "enforce", "strict")
 LOCAL_USAGE_ERROR = "specify --stdin or one file path. See the command's --help."
 
 
@@ -61,6 +64,41 @@ def _add_local_arguments(command: argparse.ArgumentParser) -> None:
     source = command.add_mutually_exclusive_group(required=True)
     source.add_argument("--stdin", action="store_true", help="Read UTF-8 bytes from standard input")
     source.add_argument("path", nargs="?", help="Read a single local file")
+
+
+def _add_hooks_output_flags(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--json", action="store_true", help="Print versioned JSON")
+    subparser.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
+    subparser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
+
+
+def _add_hook_commands(commands: Any) -> None:
+    hook = commands.add_parser("hook", help="Run a synchronous agent runtime DLP hook adapter on stdin")
+    hook.add_argument("runtime", choices=HOOK_RUNTIMES, help="Target agent runtime")
+    hook.add_argument("--mode", choices=HOOK_MODES, default="enforce", help="Hook enforcement mode")
+    hook.add_argument("--metrics-file", type=Path, metavar="PATH", help="Optional aggregate hook metrics JSON path")
+
+    hooks = commands.add_parser("hooks", help="Manage and inspect agent-native DLP runtime hooks")
+    actions = hooks.add_subparsers(dest="hooks_action", required=True)
+    status = actions.add_parser("status", help="Report configured runtime hook status")
+    status.add_argument("--runtime", choices=HOOK_RUNTIMES, help="Inspect one runtime")
+    status.add_argument("--probe", action="store_true", help="Run synthetic hook readiness probes")
+    _add_hooks_output_flags(status)
+
+    doctor = actions.add_parser("doctor", help="Verify runtime hook configuration and readiness")
+    doctor.add_argument("--runtime", choices=HOOK_RUNTIMES, help="Verify one runtime")
+    _add_hooks_output_flags(doctor)
+
+    install = actions.add_parser("install", help="Install opt-in runtime hook settings")
+    install.add_argument("--runtime", required=True, choices=HOOK_RUNTIMES, help="Target agent runtime")
+    install.add_argument("--mode", choices=HOOK_MODES, default="monitor", help="Installed hook mode")
+    install.add_argument("--dry-run", action="store_true", help="Preview changes without writing settings")
+    _add_hooks_output_flags(install)
+
+    uninstall = actions.add_parser("uninstall", help="Remove Agent DLP entries from runtime hook settings")
+    uninstall.add_argument("--runtime", required=True, choices=HOOK_RUNTIMES, help="Target agent runtime")
+    uninstall.add_argument("--dry-run", action="store_true", help="Preview removal without writing settings")
+    _add_hooks_output_flags(uninstall)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -121,6 +159,7 @@ def _parser() -> argparse.ArgumentParser:
     _add_local_arguments(scan)
     scan.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     _add_local_arguments(commands.add_parser("sanitize", help="Write redacted UTF-8 text to standard output"))
+    _add_hook_commands(commands)
     return parser
 
 
@@ -630,6 +669,92 @@ def _scan_or_sanitize(args: argparse.Namespace) -> int:
     return 0 if report.decision == "allow" else 1
 
 
+def _execute_hook_command(args: argparse.Namespace) -> int:
+    from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+    from agent_dlp.hooks.engine import execute_hook_stream
+    from agent_dlp.hooks.types import HookMode
+
+    adapter = DEFAULT_HOOK_REGISTRY.get(args.runtime)
+    mode = HookMode(args.mode)
+    scanner: Scanner | None = None
+    policy_error = False
+    try:
+        policy_path = local_policy_path(args.config_file, args.dlp_policy_file)
+        scanner = Scanner(load_policy(policy_path), local_models_only=True)
+    except (ConfigError, PolicyError, Exception):
+        policy_error = True
+    _, wire = execute_hook_stream(
+        adapter,
+        sys.stdin.buffer,
+        scanner=scanner,
+        mode=mode,
+        policy_error=policy_error,
+        metrics_file=args.metrics_file,
+    )
+    if wire.stdout:
+        _write_local_stdout(wire.stdout)
+    if wire.stderr:
+        print(wire.stderr, end="", file=sys.stderr)
+    return wire.exit_code
+
+
+def _emit_hooks_payload(payload: Mapping[str, Any], text: str, *, as_json: bool) -> None:
+    if as_json:
+        _write_local_stdout(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    else:
+        _write_local_stdout(text + "\n")
+
+
+def _execute_hooks_lifecycle(args: argparse.Namespace) -> int:
+    from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+    from agent_dlp.hooks.lifecycle import (
+        HookLifecycleError,
+        format_hooks_inspection,
+        format_lifecycle_action,
+        inspect_hooks,
+        install_hooks,
+        uninstall_hooks,
+    )
+    from agent_dlp.hooks.types import HookMode
+
+    as_json = bool(args.json or args.format == "json")
+    try:
+        policy_path = local_policy_path(args.config_file, args.dlp_policy_file)
+        if args.hooks_action == "install":
+            result = install_hooks(
+                DEFAULT_HOOK_REGISTRY.get(args.runtime),
+                mode=HookMode(args.mode),
+                home=args.home,
+                policy_path=policy_path,
+                dry_run=args.dry_run,
+            )
+            _emit_hooks_payload(result, format_lifecycle_action(result), as_json=as_json)
+            return 0 if result["probe_passed"] else 1
+        if args.hooks_action == "uninstall":
+            result = uninstall_hooks(DEFAULT_HOOK_REGISTRY.get(args.runtime), home=args.home, dry_run=args.dry_run)
+            _emit_hooks_payload(result, format_lifecycle_action(result), as_json=as_json)
+            return 0
+        probe = args.hooks_action == "doctor" or bool(getattr(args, "probe", False))
+        report = inspect_hooks(
+            DEFAULT_HOOK_REGISTRY, runtime=args.runtime, home=args.home, policy_path=policy_path, probe=probe,
+        )
+        _emit_hooks_payload(report, format_hooks_inspection(report), as_json=as_json)
+        return 0 if (not probe or report["overall_ok"]) else 1
+    except (HookLifecycleError, ConfigError, PolicyError) as exc:
+        print(f"agent-dlp: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run_hooks_cli(args: argparse.Namespace) -> int:
+    try:
+        return _execute_hook_command(args) if args.command == "hook" else _execute_hooks_lifecycle(args)
+    except (OSError, UnicodeError):
+        print("agent-dlp: Could not write hook output.", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
 def _run_local(args: argparse.Namespace) -> int:
     try:
         return _scan_or_sanitize(args)
@@ -685,6 +810,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command in LOCAL_COMMANDS:
         return _run_local(args)
+    if args.command in HOOK_COMMANDS:
+        return _run_hooks_cli(args)
     if args.command is None:
         parser.error("a command is required")
     if args.dlp_policy_file is not None:
