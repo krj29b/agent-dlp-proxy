@@ -9,12 +9,14 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import shlex
 from shutil import which
 import stat
 import subprocess
 import sys
 import tomllib
 from typing import Any, Never
+from uuid import uuid4
 
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.dlp.local import (
@@ -83,6 +85,10 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--save-report", type=Path, metavar="PATH",
         help="Save a JSON session report (proxy deltas, upstream usage, and local agent logs) on exit",
+    )
+    run.add_argument(
+        "--self-report", action="store_true",
+        help="Ask the agent for a bounded post-task qualitative self-report (requires --save-report)",
     )
     run.add_argument("agent", help="Agent CLI name (built in: codex, claude, opencode)")
     run.add_argument("agent_args", nargs=argparse.REMAINDER, metavar="ARG", help="Arguments forwarded to the agent")
@@ -203,6 +209,7 @@ def _persist_session_report(
     exit_code: int,
     started_at: datetime,
     before_stats: Mapping[str, Any] | None,
+    agent_hook: Mapping[str, Any] | None = None,
 ) -> None:
     from agent_dlp.stack.report import build_session_report, collect_provenance, route_profile_for, write_session_report
 
@@ -219,11 +226,49 @@ def _persist_session_report(
             before_stats=before_stats,
             after_stats=after_stats,
             provenance=collect_provenance(route_profile=route_profile_for(config.routes_files)),
+            agent_hook=agent_hook,
         )
         written = write_session_report(target, report, agent=agent, ended_at=ended_at)
         print(f"agent-dlp: saved session report to {written}", file=sys.stderr)
     except Exception as exc:
         print(f"agent-dlp: could not save session report: {exc}", file=sys.stderr)
+
+
+def _prepare_eval_hooks(
+    agent: str, launch_args: list[str], eval_dir: Path, hook_file: Path,
+) -> tuple[list[str], dict[str, str]]:
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    extra_env = {"AGENT_DLP_HOOK_FILE": str(hook_file), "AGENT_DLP_SCOPE_ID": eval_dir.name}
+    base_cmd = [sys.executable, "-m", "agent_dlp.stack.report", "--hook"]
+    if agent == "claude" and "--settings" not in launch_args:
+        hook_cmd = shlex.join([*base_cmd, "claude-stop", "--hook-file", str(hook_file)])
+        overlay = {
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": hook_cmd}]}],
+                "SessionEnd": [{"hooks": [{"type": "command", "command": hook_cmd}]}],
+            },
+        }
+        settings_path = eval_dir / "claude-hooks.json"
+        settings_path.write_text(json.dumps(overlay, indent=2) + "\n", encoding="utf-8")
+        return ["--settings", str(settings_path), *launch_args], extra_env
+    if agent == "codex" and not any(arg.startswith("notify=") for arg in launch_args):
+        notify_cmd = [*base_cmd, "codex-notify", "--hook-file", str(hook_file)]
+        return ["-c", f"notify={json.dumps(notify_cmd)}", *launch_args], extra_env
+    return launch_args, extra_env
+
+
+def _self_report_args(agent: str, hook_state: Mapping[str, Any], self_report_file: Path) -> list[str] | None:
+    session_id = hook_state.get("session_id")
+    sid = session_id if isinstance(session_id, str) and session_id else None
+    prompt = (
+        f"Write a brief qualitative self-report (task outcome, tool issues, friction) "
+        f"to {self_report_file} and stop."
+    )
+    if agent == "claude":
+        return ["--resume", sid, "-p", prompt] if sid else ["-p", prompt]
+    if agent == "codex":
+        return ["exec", "resume", sid, prompt] if sid else ["exec", prompt]
+    return None
 
 
 def _prepare_run_stack(agent: str, config: RuntimeConfig, *, legacy_wrapper: bool) -> list[str]:
@@ -299,6 +344,86 @@ def _opencode_args(arguments: list[str]) -> list[str]:
     return ["--standalone", *arguments]
 
 
+def _eval_context(
+    agent: str,
+    launch_args: list[str],
+    env: dict[str, str],
+    *,
+    save_report: Path | None,
+    self_report: bool,
+    scope_id: str | None,
+) -> tuple[list[str], Path | None, Path | None]:
+    if self_report and save_report is None:
+        raise ConfigError("--self-report requires --save-report.")
+    if save_report is None:
+        return launch_args, None, None
+    from agent_dlp.stack.report import eval_artifacts_dir
+
+    eval_dir = eval_artifacts_dir(scope_id or uuid4().hex[:12])
+    hook_file = eval_dir / "agent_hook.json"
+    updated_args, extra_env = _prepare_eval_hooks(agent, launch_args, eval_dir, hook_file)
+    env.update(extra_env)
+    return updated_args, eval_dir, hook_file
+
+
+def _self_report_command(
+    agent: str,
+    command: list[str],
+    hook_file: Path | None,
+    eval_dir: Path | None,
+    *,
+    self_report: bool,
+) -> list[str] | None:
+    if not self_report or hook_file is None or eval_dir is None:
+        return None
+    from agent_dlp.stack.report import load_agent_hook
+
+    sr_args = _self_report_args(agent, load_agent_hook(hook_file), eval_dir / "self_report.md")
+    return [*command, *sr_args] if sr_args else None
+
+
+def _finalize_eval_report(
+    save_report: Path | None,
+    hook_file: Path | None,
+    eval_dir: Path | None,
+    *,
+    agent: str,
+    config: RuntimeConfig,
+    scope_id: str | None,
+    exit_code: int,
+    started_at: datetime,
+    before_stats: Mapping[str, Any] | None,
+    self_report: bool,
+) -> None:
+    if save_report is None or hook_file is None or eval_dir is None:
+        return
+    from agent_dlp.stack.report import load_agent_hook, record_agent_hook
+
+    hook_state = load_agent_hook(hook_file) or record_agent_hook(hook_file, hook_type="process_exit")
+    sr_file = eval_dir / "self_report.md"
+    if self_report and sr_file.is_file():
+        hook_state = record_agent_hook(
+            hook_file,
+            hook_type=str(hook_state.get("hook_type") or "process_exit"),
+            self_report_path=str(sr_file),
+        )
+    _persist_session_report(
+        save_report,
+        agent=agent, config=config, scope_id=scope_id, exit_code=exit_code,
+        started_at=started_at, before_stats=before_stats, agent_hook=hook_state,
+    )
+
+
+def _emit_legacy_stats(config: RuntimeConfig, *, legacy_wrapper: bool) -> None:
+    if not legacy_wrapper:
+        return
+    from agent_dlp.stack import manager as stack
+
+    # A statistics failure must preserve the agent's exit status.
+    with suppress(Exception):
+        print(f"\n{stack.format_stats_snapshot(config=config)}", file=sys.stderr)
+
+
 def _run_agent(
     agent: str,
     arguments: list[str],
@@ -306,40 +431,38 @@ def _run_agent(
     *,
     legacy_wrapper: bool,
     save_report: Path | None = None,
+    self_report: bool = False,
     with_skill: bool = False,
     skill_dir: Path | None = None,
 ) -> int:
-    from agent_dlp.stack import manager as stack
-
+    if self_report and save_report is None:
+        raise ConfigError("--self-report requires --save-report.")
     skill_args = _resolve_skill_args(agent, config, with_skill=with_skill, skill_dir=skill_dir)
     forwarded = arguments[1:] if not legacy_wrapper and arguments[:1] == ["--"] else arguments
-    launch_args = [*skill_args, *forwarded]
-    if agent == "opencode":
-        launch_args = _opencode_args(launch_args)
+    launch_args = _opencode_args([*skill_args, *forwarded]) if agent == "opencode" else [*skill_args, *forwarded]
     command = _prepare_run_stack(agent, config, legacy_wrapper=legacy_wrapper)
     started_at = datetime.now(UTC)
     before_stats = _capture_stats_safe(config) if save_report is not None else None
     with _launcher_session(config) as session:
         scope_id = session.scope_id if session is not None else None
+        env = _agent_environment(config, session)
+        launch_args, eval_dir, hook_file = _eval_context(
+            agent, launch_args, env, save_report=save_report, self_report=self_report, scope_id=scope_id,
+        )
         try:
-            child = subprocess.run([*command, *launch_args], env=_agent_environment(config, session), check=False)  # noqa: S603
+            child = subprocess.run([*command, *launch_args], env=env, check=False)  # noqa: S603
         except OSError as exc:
             raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
+        if sr_cmd := _self_report_command(agent, command, hook_file, eval_dir, self_report=self_report):
+            with suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(sr_cmd, env=env, timeout=60, check=False)  # noqa: S603
     exit_code = _child_exit_status(child.returncode)
-    if save_report is not None:
-        _persist_session_report(
-            save_report,
-            agent=agent,
-            config=config,
-            scope_id=scope_id,
-            exit_code=exit_code,
-            started_at=started_at,
-            before_stats=before_stats,
-        )
-    if legacy_wrapper:
-        # A statistics failure must preserve the agent's exit status.
-        with suppress(Exception):
-            print(f"\n{stack.format_stats_snapshot(config=config)}", file=sys.stderr)
+    _finalize_eval_report(
+        save_report, hook_file, eval_dir,
+        agent=agent, config=config, scope_id=scope_id, exit_code=exit_code,
+        started_at=started_at, before_stats=before_stats, self_report=self_report,
+    )
+    _emit_legacy_stats(config, legacy_wrapper=legacy_wrapper)
     return exit_code
 
 
@@ -428,7 +551,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             parser.error(f"argument agent: invalid choice: {args.agent!r} (choose from {choices})")
         return _run_agent(
             args.agent, args.agent_args, config, legacy_wrapper=args.legacy_wrapper, save_report=args.save_report,
-            with_skill=args.with_skill, skill_dir=args.skill_dir,
+            self_report=args.self_report, with_skill=args.with_skill, skill_dir=args.skill_dir,
         )
     if args.command == "config":
         return _inspect_config(args, config)

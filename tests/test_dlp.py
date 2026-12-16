@@ -7091,6 +7091,155 @@ class SessionReportTests(unittest.TestCase):
             self.assertEqual(session_usage["total"]["cache_read_tokens"], 500)
             self.assertEqual(session_usage["by_model"]["claude-sonnet-4-5"]["output_tokens"], 12)
 
+    def test_agent_hook_cli_transcript_pinning_and_mutable_compression(self) -> None:
+        from datetime import UTC, datetime
+        from io import StringIO
+
+        from agent_dlp.stack import report as stack_report
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            hook_file = root / "evals" / "scope-1" / "agent_hook.json"
+            claude_dir = root / ".claude" / "projects" / "proj"
+            claude_dir.mkdir(parents=True)
+            pinned_claude = claude_dir / "pinned.jsonl"
+            other_claude = claude_dir / "other.jsonl"
+            now = datetime.now(UTC)
+            ts = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+            pinned_claude.write_text(
+                json.dumps({
+                    "timestamp": ts, "requestId": "req-pin",
+                    "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50, "output_tokens": 120}},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            other_claude.write_text(
+                json.dumps({
+                    "timestamp": ts, "requestId": "req-other",
+                    "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 999, "output_tokens": 888}},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            # Claude hook via stdin strips raw prompts/messages and pins transcript_path.
+            claude_payload = json.dumps({
+                "session_id": "sess-claude-1",
+                "transcript_path": str(pinned_claude),
+                "stop_reason": "end_turn",
+                "last-assistant-message": "RAW_SECRET_SHOULD_NOT_PERSIST",
+            })
+            with patch.object(stack_report.sys, "stdin", StringIO(claude_payload)):
+                rc = stack_report.main(["--hook", "claude-stop", "--hook-file", str(hook_file)])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("RAW_SECRET_SHOULD_NOT_PERSIST", hook_file.read_text(encoding="utf-8"))
+
+            hook_state = stack_report.load_agent_hook(hook_file)
+            after_stats = {
+                "headroom": {
+                    "services": {},
+                    "totals": {"requests": 1, "compressed": 1, "tokens_before": 1000, "tokens_saved": 200, "saved_usd": 0.01},
+                },
+                "dlp": {
+                    "upstream_usage": {
+                        "total": {
+                            "calls": 1, "uncached_input_tokens": 100, "cache_read_tokens": 3000,
+                            "cache_write_tokens": 100, "output_tokens": 120, "reasoning_tokens": 0,
+                        },
+                        "by_model": {"gpt-6.2-astra": {"calls": 1, "uncached_input_tokens": 100, "output_tokens": 120}},
+                    },
+                },
+            }
+            report = stack_report.build_session_report(
+                agent="claude", mode="combined", scope_id=None, exit_code=0,
+                started_at=now, ended_at=now, before_stats=None, after_stats=after_stats,
+                home=root, provenance={}, agent_hook=hook_state,
+            )
+            self.assertEqual(report["agent_hook"]["status"], "captured")
+            self.assertEqual(report["agent_hook"]["hook_type"], "claude_session_end")
+            self.assertEqual(report["agent_hook"]["transcript_files"], ["pinned.jsonl"])
+            self.assertEqual(report["agent_hook"]["turns_observed"], 1)
+            self.assertEqual(report["agent_log"]["total"]["output_tokens"], 120)
+            self.assertEqual(report["proxy"]["headroom"]["totals"]["mutable_compression_pct"], 50.0)
+            self.assertIn("gpt-6.2-astra", report["proxy"]["upstream_usage"]["by_model"])
+
+            # Codex notify hook pins concurrent session by thread-id.
+            codex_dir = root / ".codex" / "sessions" / "2026" / "12" / "16"
+            codex_dir.mkdir(parents=True)
+            codex_target = codex_dir / "rollout-2026-12-16-thread-abc.jsonl"
+            codex_other = codex_dir / "rollout-2026-12-16-thread-xyz.jsonl"
+            codex_target.write_text(
+                json.dumps({
+                    "timestamp": ts, "type": "event_msg",
+                    "payload": {
+                        "type": "token_count", "model": "gpt-6.2-astra",
+                        "info": {"last_token_usage": {"input_tokens": 40, "output_tokens": 30}},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            codex_other.write_text(
+                json.dumps({
+                    "timestamp": ts, "type": "event_msg",
+                    "payload": {
+                        "type": "token_count", "model": "gpt-6.2-astra",
+                        "info": {"last_token_usage": {"input_tokens": 900, "output_tokens": 900}},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            codex_hook = root / "evals" / "scope-2" / "agent_hook.json"
+            codex_payload = json.dumps({"type": "agent-turn-complete", "thread-id": "thread-abc", "last-assistant-message": "SECRET"})
+            rc_codex = stack_report.main(["--hook", "codex-notify", "--hook-file", str(codex_hook), codex_payload])
+            self.assertEqual(rc_codex, 0)
+            codex_state = stack_report.load_agent_hook(codex_hook)
+            codex_report = stack_report.build_session_report(
+                agent="codex", mode="combined", scope_id=None, exit_code=0,
+                started_at=now, ended_at=now, before_stats=None, after_stats=None,
+                home=root, provenance={}, agent_hook=codex_state,
+            )
+            self.assertEqual(codex_report["agent_hook"]["hook_type"], "codex_notify")
+            self.assertEqual(codex_report["agent_log"]["total"]["output_tokens"], 30)
+
+    def test_cli_eval_hook_overlays_and_self_report(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg = runtime_config.RuntimeConfig(mode=runtime_config.Mode.COMBINED, state_dir=root / "state")
+            cfg.ca_bundle.parent.mkdir(parents=True, exist_ok=True)
+            cfg.ca_bundle.write_text("dummy", encoding="utf-8")
+
+            with self.assertRaises(runtime_config.ConfigError):
+                agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=None, self_report=True)
+
+            eval_dir = root / "evals" / "s1"
+            hook_file = eval_dir / "agent_hook.json"
+            claude_args, claude_env = agent_dlp._prepare_eval_hooks("claude", ["-p", "hi"], eval_dir, hook_file)
+            self.assertEqual(claude_args[0], "--settings")
+            self.assertTrue(Path(claude_args[1]).is_file())
+            self.assertEqual(claude_env["AGENT_DLP_HOOK_FILE"], str(hook_file))
+
+            codex_args, _ = agent_dlp._prepare_eval_hooks("codex", ["exec", "hi"], eval_dir, hook_file)
+            self.assertEqual(codex_args[0], "-c")
+            self.assertTrue(codex_args[1].startswith("notify="))
+
+            report_path = root / "out" / "sr.json"
+            with (
+                patch("agent_dlp.stack.report.eval_artifacts_dir", return_value=eval_dir),
+                patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
+                patch.object(stack, "stack_lock", return_value=nullcontext()),
+                patch.object(stack, "ensure"),
+                patch.object(stack, "stats_report", return_value={"uses_headroom": True, "headroom": None, "dlp": None}),
+                patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run_mock,
+                redirect_stderr(StringIO()),
+            ):
+                sr_file = eval_dir / "self_report.md"
+                sr_file.write_text("# Outcome\nOK\n", encoding="utf-8")
+                rc = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=report_path, self_report=True)
+            self.assertEqual(rc, 0)
+            claude_calls = [call for call in run_mock.call_args_list if call.args[0][0] == "claude"]
+            self.assertEqual(len(claude_calls), 2)
+            payload = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["agent_hook"]["self_report_path"], str(sr_file))
+
 
 class EvalReportTests(unittest.TestCase):
     def test_eval_report_buckets_percentiles_headroom_and_comparison(self) -> None:
