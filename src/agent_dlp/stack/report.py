@@ -1,5 +1,6 @@
 """Per-session proxy delta reporting and local agent usage log cross-checks."""
 
+import argparse
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 import tomllib
 from typing import Any, Literal
@@ -21,6 +23,11 @@ from agent_dlp.dlp.usage import USAGE_FIELDS, UsageSnapshot, extract_usage, tele
 REPORT_SCHEMA_VERSION = 1
 type RouteProfile = Literal["built-in", "operator-route-pack"]
 MAX_SCAN_LOG_FILES = 32
+_MAX_HOOK_STDIN_BYTES = 65536
+_HOOK_TYPE_BY_CLI = {
+    "claude-stop": "claude_session_end",
+    "codex-notify": "codex_notify",
+}
 
 
 def _as_int(value: Any) -> int:
@@ -355,25 +362,33 @@ def _claude_message_id(record: Mapping[str, Any], index: int) -> str:
     return f"_row_{index}"
 
 
-def _collect_claude_log_usage(home: Path, *, started_at: datetime, ended_at: datetime) -> dict[str, Any]:
-    files = _recent_jsonl_files(home / ".claude" / "projects", started_ts=started_at.timestamp())
+def _collect_claude_file(
+    path: Path, *, started_at: datetime, ended_at: datetime, by_id: dict[str, UsageSnapshot],
+) -> bool:
+    file_hit = False
+    for index, record in enumerate(_iter_jsonl(path)):
+        if not _in_window(_parse_iso_timestamp(record.get("timestamp")), started_at, ended_at):
+            continue
+        snap = extract_usage(record)
+        if not snap.has_tokens:
+            continue
+        file_hit = True
+        key = _claude_message_id(record, index)
+        prev = by_id.get(key)
+        if prev is None or snap.output_tokens >= prev.output_tokens:
+            by_id[key] = snap
+    return file_hit
+
+
+def _collect_claude_log_usage(
+    home: Path, *, started_at: datetime, ended_at: datetime, transcript_paths: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    pinned = [path for path in (transcript_paths or ()) if path.is_file()]
+    files = pinned if pinned else _recent_jsonl_files(home / ".claude" / "projects", started_ts=started_at.timestamp())
     by_id: dict[str, UsageSnapshot] = {}
-    matched_files: list[str] = []
-    for path in files:
-        file_hit = False
-        for index, record in enumerate(_iter_jsonl(path)):
-            if not _in_window(_parse_iso_timestamp(record.get("timestamp")), started_at, ended_at):
-                continue
-            snap = extract_usage(record)
-            if not snap.has_tokens:
-                continue
-            file_hit = True
-            key = _claude_message_id(record, index)
-            prev = by_id.get(key)
-            if prev is None or snap.output_tokens >= prev.output_tokens:
-                by_id[key] = snap
-        if file_hit:
-            matched_files.append(path.name)
+    matched_files = [
+        path.name for path in files if _collect_claude_file(path, started_at=started_at, ended_at=ended_at, by_id=by_id)
+    ]
     total, by_model = _aggregate_snapshots(by_id.values())
     return {
         "source": "claude_jsonl" if matched_files else "unavailable",
@@ -439,8 +454,31 @@ def _codex_file_snapshots(path: Path, started_at: datetime, ended_at: datetime) 
     return snapshots
 
 
-def _collect_codex_log_usage(home: Path, *, started_at: datetime, ended_at: datetime) -> dict[str, Any]:
-    files = _recent_jsonl_files(home / ".codex" / "sessions", started_ts=started_at.timestamp())
+def _codex_session_files(home: Path, *, started_at: datetime, session_id: str | None) -> list[Path]:
+    root = home / ".codex" / "sessions"
+    if not root.is_dir():
+        return []
+    if session_id:
+        matched = sorted(
+            (p for p in root.rglob("*.jsonl") if session_id in p.name),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if matched:
+            return matched[:MAX_SCAN_LOG_FILES]
+    return _recent_jsonl_files(root, started_ts=started_at.timestamp())
+
+
+def _collect_codex_log_usage(
+    home: Path,
+    *,
+    started_at: datetime,
+    ended_at: datetime,
+    transcript_paths: Sequence[Path] | None = None,
+    session_id: str | None = None,
+) -> dict[str, Any]:
+    pinned = [path for path in (transcript_paths or ()) if path.is_file()]
+    files = pinned if pinned else _codex_session_files(home, started_at=started_at, session_id=session_id)
     snapshots: list[UsageSnapshot] = []
     matched_files: list[str] = []
     for path in files:
@@ -528,14 +566,25 @@ def _collect_opencode_log_usage(db_path: Path, *, started_at: datetime, ended_at
 
 
 def collect_agent_log_usage(
-    agent: str, *, started_at: datetime, ended_at: datetime, home: Path | None = None,
+    agent: str,
+    *,
+    started_at: datetime,
+    ended_at: datetime,
+    home: Path | None = None,
+    transcript_paths: Sequence[Path] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Read numeric token usage from local agent logs or databases for the session window."""
     base_home = home if home is not None else Path.home()
     if agent == "claude":
-        return _collect_claude_log_usage(base_home, started_at=started_at, ended_at=ended_at)
+        return _collect_claude_log_usage(
+            base_home, started_at=started_at, ended_at=ended_at, transcript_paths=transcript_paths,
+        )
     if agent == "codex":
-        return _collect_codex_log_usage(base_home, started_at=started_at, ended_at=ended_at)
+        return _collect_codex_log_usage(
+            base_home, started_at=started_at, ended_at=ended_at,
+            transcript_paths=transcript_paths, session_id=session_id,
+        )
     if agent == "opencode":
         return _collect_opencode_log_usage(_opencode_db_path(home), started_at=started_at, ended_at=ended_at)
     return {
@@ -588,6 +637,147 @@ def collect_provenance(*, route_profile: RouteProfile, root: Path | None = None)
     }
 
 
+def eval_artifacts_dir(scope_id: str, root: Path | None = None) -> Path:
+    """Return the eval artifact directory for a session scope."""
+    return (root if root is not None else ROOT) / ".build" / "evals" / scope_id
+
+
+def _safe_str(value: Any, *, limit: int = 256) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped[:limit] if stripped else None
+
+
+def _read_hook_state(hook_file: Path) -> dict[str, Any]:
+    try:
+        raw = hook_file.read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(body)
+        return temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _merge_unique_strings(existing: Any, candidate: str | None) -> list[str]:
+    items = [str(item) for item in existing if isinstance(item, str) and item] if isinstance(existing, list) else []
+    if candidate and candidate not in items:
+        items.append(candidate)
+    return items
+
+
+def _resolve_hook_status(state: Mapping[str, Any], hook_type: str) -> tuple[str, str]:
+    is_live_hook = hook_type in ("claude_session_end", "codex_notify")
+    raw_status = "captured" if is_live_hook else state.get("status", "unavailable")
+    status = raw_status if raw_status in ("captured", "unavailable", "disabled") else "unavailable"
+    resolved_type = hook_type if status == "captured" or not state.get("hook_type") else str(state["hook_type"])
+    return status, resolved_type
+
+
+def record_agent_hook(
+    hook_file: Path,
+    *,
+    hook_type: str,
+    payload: Mapping[str, Any] | None = None,
+    self_report_path: str | None = None,
+) -> dict[str, Any]:
+    """Record non-sensitive lifecycle hook metadata for an eval session."""
+    state = _read_hook_state(hook_file)
+    data = payload if isinstance(payload, Mapping) else {}
+    session_id = _safe_str(data.get("session_id") or data.get("thread-id") or data.get("thread_id"), limit=128)
+    transcript = _safe_str(data.get("transcript_path") or data.get("transcript-path"), limit=1024)
+    stop_reason = _safe_str(data.get("stop_reason") or data.get("reason"), limit=64)
+    turns = _as_int(state.get("turns_observed", 0)) + int(hook_type in ("claude_session_end", "codex_notify"))
+    status, resolved_type = _resolve_hook_status(state, hook_type)
+    updated: dict[str, Any] = {
+        "status": status,
+        "hook_type": resolved_type,
+        "session_id": session_id or state.get("session_id"),
+        "transcript_files": _merge_unique_strings(
+            state.get("transcript_files"), Path(transcript).name if transcript else None,
+        ),
+        "transcript_paths": _merge_unique_strings(state.get("transcript_paths"), transcript),
+        "stop_reason": stop_reason or state.get("stop_reason"),
+        "turns_observed": turns,
+        "self_report_path": self_report_path if self_report_path is not None else state.get("self_report_path"),
+        "recorded_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+    _write_json_atomic(hook_file, updated)
+    return updated
+
+
+def load_agent_hook(hook_file: Path) -> dict[str, Any]:
+    """Load recorded agent hook state from disk, returning an empty dict if absent."""
+    return _read_hook_state(hook_file)
+
+
+def _report_agent_hook(hook_state: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(hook_state, Mapping) or not hook_state:
+        return {
+            "status": "disabled",
+            "hook_type": None,
+            "transcript_files": [],
+            "turns_observed": 0,
+            "self_report_path": None,
+        }
+    files = hook_state.get("transcript_files")
+    transcript_files = [str(f) for f in files if isinstance(f, str) and f] if isinstance(files, list) else []
+    status = hook_state.get("status")
+    return {
+        "status": status if status in ("captured", "unavailable", "disabled") else "unavailable",
+        "hook_type": _safe_str(hook_state.get("hook_type"), limit=64),
+        "transcript_files": transcript_files,
+        "turns_observed": max(0, _as_int(hook_state.get("turns_observed", 0))),
+        "self_report_path": _safe_str(hook_state.get("self_report_path"), limit=1024),
+    }
+
+
+def _mutable_compression_pct(headroom: Mapping[str, Any] | None, upstream: Mapping[str, Any]) -> float | None:
+    if not isinstance(headroom, Mapping):
+        return None
+    totals = headroom.get("totals")
+    up_total = upstream.get("total")
+    if not isinstance(totals, Mapping) or not isinstance(up_total, Mapping):
+        return None
+    if _as_int(up_total.get("cache_read_tokens", 0)) <= 0:
+        return None
+    tokens_saved = max(0, _as_int(totals.get("tokens_saved", 0)))
+    mutable_in = max(0, _as_int(up_total.get("cache_write_tokens", 0))) + max(
+        0, _as_int(up_total.get("uncached_input_tokens", 0)),
+    )
+    denom = mutable_in + tokens_saved
+    return round(tokens_saved * 100.0 / denom, 2) if denom > 0 else None
+
+
+def _hook_log_pins(agent_hook: Mapping[str, Any] | None) -> tuple[list[Path] | None, str | None]:
+    if not isinstance(agent_hook, Mapping):
+        return None, None
+    raw_paths = agent_hook.get("transcript_paths")
+    pinned = [Path(p) for p in raw_paths if isinstance(p, str) and p] if isinstance(raw_paths, list) else None
+    return pinned, _safe_str(agent_hook.get("session_id"), limit=128)
+
+
+def _attach_mutable_compression(headroom: dict[str, Any] | None, upstream: Mapping[str, Any]) -> None:
+    if isinstance(headroom, dict) and isinstance(headroom.get("totals"), dict):
+        headroom["totals"]["mutable_compression_pct"] = _mutable_compression_pct(headroom, upstream)
+
+
 def build_session_report(
     *,
     agent: str,
@@ -600,6 +790,7 @@ def build_session_report(
     after_stats: Mapping[str, Any] | None,
     provenance: Mapping[str, Any],
     home: Path | None = None,
+    agent_hook: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a JSON-serializable session evaluation report combining proxy deltas and agent logs.
 
@@ -610,6 +801,10 @@ def build_session_report(
     before_dlp = before_stats.get("dlp") if isinstance(before_stats, Mapping) else None
     after_dlp = after_stats.get("dlp") if isinstance(after_stats, Mapping) else None
     duration_seconds = round(max(0.0, (ended_at - started_at).total_seconds()), 2)
+    headroom = _diff_headroom(before_headroom, after_headroom)
+    upstream = _extract_upstream_usage(before_dlp, after_dlp, scope_id=scope_id)
+    _attach_mutable_compression(headroom, upstream)
+    pinned_paths, hook_session_id = _hook_log_pins(agent_hook)
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "provenance": dict(provenance),
@@ -623,11 +818,19 @@ def build_session_report(
             "duration_seconds": duration_seconds,
         },
         "proxy": {
-            "headroom": _diff_headroom(before_headroom, after_headroom),
+            "headroom": headroom,
             "dlp": _diff_dlp(before_dlp, after_dlp),
-            "upstream_usage": _extract_upstream_usage(before_dlp, after_dlp, scope_id=scope_id),
+            "upstream_usage": upstream,
         },
-        "agent_log": collect_agent_log_usage(agent, started_at=started_at, ended_at=ended_at, home=home),
+        "agent_log": collect_agent_log_usage(
+            agent,
+            started_at=started_at,
+            ended_at=ended_at,
+            home=home,
+            transcript_paths=pinned_paths,
+            session_id=hook_session_id,
+        ),
+        "agent_hook": _report_agent_hook(agent_hook),
     }
 
 
@@ -670,3 +873,44 @@ def write_session_report(target: Path, report: Mapping[str, Any], *, agent: str,
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _parse_hook_payload(raw: str | None) -> dict[str, Any]:
+    text = raw
+    if text is None and not sys.stdin.isatty():
+        text = sys.stdin.read(_MAX_HOOK_STDIN_BYTES)
+    if not text or not text.strip():
+        return {}
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Handle deterministic agent lifecycle hook callbacks."""
+    parser = argparse.ArgumentParser(prog="agent-dlp-report", description="Record agent lifecycle hook telemetry.")
+    parser.add_argument("--hook", required=True, choices=tuple(_HOOK_TYPE_BY_CLI), help="Hook callback type")
+    parser.add_argument("--hook-file", type=Path, help="Destination agent_hook.json path")
+    parser.add_argument("--scope-id", help="Session scope identifier")
+    parser.add_argument("payload", nargs="?", help="Optional JSON payload (defaults to stdin)")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    hook_file = args.hook_file
+    if hook_file is None:
+        env_file = os.environ.get("AGENT_DLP_HOOK_FILE", "").strip()
+        scope_id = args.scope_id or os.environ.get("AGENT_DLP_SCOPE_ID", "").strip()
+        if env_file:
+            hook_file = Path(env_file)
+        elif scope_id:
+            hook_file = eval_artifacts_dir(scope_id) / "agent_hook.json"
+    if hook_file is None:
+        return 0
+    payload = _parse_hook_payload(args.payload)
+    record_agent_hook(hook_file, hook_type=_HOOK_TYPE_BY_CLI[args.hook], payload=payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -10,7 +10,8 @@ USAGE_FIELDS = (
 )
 # Exact labels only: custom deployment names can contain confidential identifiers.
 _PUBLIC_MODELS = frozenset({
-    "claude-opus-5-5", "claude-sonnet-4-5", "gemini-2.5-flash", "gemini-2.5-pro", "gpt-4o", "gpt-4o-mini", "gpt-6.2-sol",
+    "claude-opus-5-5", "claude-sonnet-4-5", "gemini-2.5-flash", "gemini-2.5-pro",
+    "gpt-4o", "gpt-4o-mini", "gpt-6.2-astra", "gpt-6.2-sol",
 })
 
 
