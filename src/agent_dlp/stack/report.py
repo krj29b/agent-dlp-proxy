@@ -845,6 +845,11 @@ def _publish_directory_report(temporary: Path, directory: Path, stem: str) -> Pa
             reservation.touch(mode=0o600, exist_ok=False)
         except FileExistsError:
             continue
+        except PermissionError:
+            # Windows NTFS raises PermissionError (STATUS_DELETE_PENDING) when a concurrent unlink is in flight.
+            if index >= 64:
+                raise
+            continue
         try:
             if not destination.exists():
                 return temporary.replace(destination)
