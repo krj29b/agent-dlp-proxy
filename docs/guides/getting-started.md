@@ -20,13 +20,13 @@ Use `--no-start` to install before starting services, or `--no-wrappers` to mana
 
 To migrate an existing checkout, rerun `./install.sh --recreate` with your usual wrapper options. Add `--with-quality` if you use the quality tools. The installer stops the managed stack, provisions fresh environments under `.venvs/` and refreshes the wrappers. Once the new installation works, the legacy `.venv`, `.headroom-venv` and `.quality-venv` directories can be retired.
 
-For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also use the Python 3.11 Headroom environment.
+For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also install the isolated Python 3.12 Headroom environment.
 
 To install the default combined mode manually:
 
 ```bash
 uv venv --seed --python 3.12 --python-preference only-managed .venvs/runtime
-uv venv --no-project --python 3.11 --python-preference only-managed .venvs/headroom
+uv venv --no-project --python 3.12 --python-preference only-managed .venvs/headroom
 
 dlp_python=.venvs/runtime/bin/python
 headroom_python=.venvs/headroom/bin/python

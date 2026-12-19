@@ -145,7 +145,7 @@ ensure_venv "$stack_dir/.venvs/runtime" 3.12
 dlp_python="$(venv_python "$stack_dir/.venvs/runtime")"
 mode="$(PYTHONPATH="$stack_dir/src${PYTHONPATH:+:$PYTHONPATH}" "$dlp_python" -c 'from agent_dlp.config import load_runtime_config; print(load_runtime_config().mode)')"
 if [[ "$mode" != dlp-only ]]; then
-    ensure_venv "$stack_dir/.venvs/headroom" 3.11 --no-project
+    ensure_venv "$stack_dir/.venvs/headroom" 3.12 --no-project
 fi
 if [[ "$with_quality" -eq 1 ]]; then
     ensure_venv "$stack_dir/.venvs/quality" 3.12

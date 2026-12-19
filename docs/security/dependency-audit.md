@@ -5,7 +5,7 @@ CI installs and audits the supported runtime profiles from PyPI on Linux. Each a
 | Profile | Runtime | Lock file | Status |
 | --- | --- | --- | --- |
 | Default DLP and mitmdump | `.venvs/runtime`, Python 3.12 | `constraints/dlp.txt` | Supported (`0` findings) |
-| Headroom proxy | `.venvs/headroom`, Python 3.11 | `constraints/headroom.txt` | Supported (`0` findings) |
+| Headroom proxy | `.venvs/headroom`, Python 3.12 | `constraints/headroom.txt` | Supported (`0` findings) |
 | Quality and audit tools | `.venvs/quality`, Python 3.12 | `constraints/quality.txt` | Development and CI |
 | DLP with prose NER (`prose` extra) | — | — | **Excluded** from the first qualified release |
 
@@ -13,7 +13,7 @@ Run `scripts/quality_gate.py --audit` with the quality environment's Python to a
 
 ## Lock files and inventory
 
-Each environment has a separate universal uv requirements lock. This preserves the Python 3.11 Headroom environment alongside the Python 3.12 DLP and quality environments. The installer and CI synchronize exact versions, enforce SHA-256 hashes, and install wheels. Synchronization can remove packages outside the selected lock from the managed environment. Use the installer's `--recreate` option to verify a fresh installation when migrating from an existing environment.
+Each environment has a separate universal uv requirements lock. This keeps the Headroom environment isolated alongside the DLP and quality environments, all on Python 3.12. The installer and CI synchronize exact versions, enforce SHA-256 hashes, and install wheels. Synchronization can remove packages outside the selected lock from the managed environment. Use the installer's `--recreate` option to verify a fresh installation when migrating from an existing environment.
 
 Use the CI resolver version, uv 0.13.5. After changing `pyproject.toml`, regenerate and review the locks. The updater prefers existing pins where the declared dependencies allow them. CI recompiles the locks with the same resolver and fails if any differ.
 

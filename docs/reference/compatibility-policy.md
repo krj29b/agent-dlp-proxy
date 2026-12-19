@@ -1,6 +1,6 @@
 # Compatibility, support, and deprecation policy
 
-This policy applies to `agent-dlp-proxy` 0.8.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
+This policy applies to `agent-dlp-proxy` 0.9.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
 ## Support levels
 
@@ -33,7 +33,7 @@ The [CI workflow](../../.github/workflows/ci.yml) lists these jobs. See the [ins
 | Component | Supported version | Notes |
 | --- | --- | --- |
 | DLP runtime (`.venvs/runtime`) | CPython 3.12 (managed by `uv`) | `requires-python = ">=3.12"`. CI and the installer use 3.12. Later 3.x versions are best effort until CI adopts them. |
-| Headroom runtime (`.venvs/headroom`) | CPython 3.11 (managed by `uv`) | Required in `combined` and `compression-only` modes. Not used in `dlp-only` mode. |
+| Headroom runtime (`.venvs/headroom`) | CPython 3.12 (managed by `uv`) | Required in `combined` and `compression-only` modes. Not used in `dlp-only` mode. |
 | Quality tools (`.venvs/quality`) | CPython 3.12 | Contributor tooling only |
 | `mitmproxy` | `12.3.2` | Exact pin in `pyproject.toml` and the hash-locked `constraints/dlp.txt` |
 | `headroom-ai[proxy]` | `0.45.0` | Exact pin in the `headroom` dependency group and `constraints/headroom.txt` |
