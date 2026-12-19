@@ -4811,6 +4811,41 @@ class CodeFirstScannerTests(unittest.TestCase):
         self.assertEqual(list(map_ctx.values()), ["5260250995"])
         self.assertEqual(restore_json(masked_ctx, map_ctx), {"text": contextual})
 
+    def test_us_and_pl_structured_ids_round_trip_and_false_positives(self) -> None:
+        positive_cases = [
+            ("SSN: 123-45-6789", "123-45-6789", "US_SSN"),
+            ("Podatkowy (ITIN): 900-70-0001", "900-70-0001", "US_ITIN"),
+            ("Employer ID (EIN): 12-3456789", "12-3456789", "US_EIN"),
+            ("ABA: 021000021", "021000021", "US_ABA_ROUTING"),
+            ("Bank routing 121000358", "121000358", "US_ABA_ROUTING"),
+            ("Dowód osobisty: ABA300000", "ABA300000", "PL_ID_CARD"),
+            ("Dokument: ABA 300000", "ABA 300000", "PL_ID_CARD"),
+        ]
+        for sample, raw_value, expected_kind in positive_cases:
+            with self.subTest(positive=sample):
+                masked, mapping = self.scanner.sanitize({"text": sample})
+                self.assertNotIn(raw_value, masked["text"])
+                self.assertEqual(list(mapping.values()), [raw_value])
+                self.assertTrue(any(f"[REDACTED_{expected_kind}_" in token for token in mapping))
+                self.assertEqual(restore_json(masked, mapping), {"text": sample})
+
+        clean_cases = [
+            "000-45-6789 666-45-6789 123-00-6789 123-45-0000",
+            "ITIN: 900-69-0001",
+            "unlabeled 900-70-0001",
+            "EIN: 00-1234567 EIN: 12-0000000",
+            "ticket 12-3456789 build_12-3456789_ok",
+            "ABA: 991000021 ABA: 021000022",
+            "nanoseconds=021000021 count=121000358",
+            "Dowód osobisty: ABC123456",
+            "code ABA300000 jira ABA-300000 id_ABA300000_rev",
+        ]
+        for sample in clean_cases:
+            with self.subTest(clean=sample):
+                masked, mapping = self.scanner.sanitize({"text": sample})
+                self.assertEqual(mapping, {}, f"Unexpected redaction for: {sample}")
+                self.assertEqual(masked["text"], sample)
+
     def test_redos_and_large_payload_latency_budget(self) -> None:
         adversarial = [
             "1" * 150_000,
@@ -4825,6 +4860,9 @@ class CodeFirstScannerTests(unittest.TestCase):
             "https://hooks.slack.com/services/T" + ("A" * 50_000),
             "123456789:AA" + ("A" * 50_000),
             ("dp.st." + ("A" * 30) + " ") * 2_000,
+            "EIN: " + ("12-" * 20_000),
+            "ABA: " + ("02100002" * 15_000),
+            "Dowód osobisty: " + ("ABA " * 20_000),
             json.dumps([{"line": f"item_{i}", "val": i} for i in range(12_000)]),
         ]
         start = time.perf_counter()
