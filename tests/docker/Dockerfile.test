@@ -1,0 +1,63 @@
+# syntax=docker/dockerfile:1.7
+
+FROM python:3.12-slim AS base
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUTF8=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        git \
+        perl \
+        sudo \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /uvx /usr/local/bin/
+
+RUN groupadd --gid 1000 tester \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash tester \
+    && printf 'tester ALL=(nobody) NOPASSWD: /usr/bin/perl\n' > /etc/sudoers.d/tester-dlp15 \
+    && chmod 0440 /etc/sudoers.d/tester-dlp15 \
+    && mkdir -p /workspace /home/tester/.cache/uv \
+    && chown -R tester:tester /workspace /home/tester/.cache
+
+WORKDIR /workspace
+
+# --- Clean-room installation & POSIX CA access target ---
+FROM base AS clean-install
+
+COPY --chown=tester:tester . /workspace
+# Ensure positive mtimes so mitmproxy's script watcher never skips addon.py (see DEAD_ENDS.md).
+RUN find /workspace/src /workspace/tests -type f -exec touch {} +
+
+USER tester
+ENV INSTALL_MODE=dlp-only
+
+CMD ["bash", "-euo", "pipefail", "-c", "bash tests/test_install.sh \"$INSTALL_MODE\" && if [[ \"$INSTALL_MODE\" == dlp-only ]]; then mkdir -p /tmp/dlp15 && GITHUB_SHA=docker-local GITHUB_RUN_ATTEMPT=1 RUNNER_TEMP=/tmp/dlp15 GITHUB_STEP_SUMMARY=/tmp/dlp15/summary.md bash tests/test_posix_ca_access.sh; fi"]
+
+# --- Integration test target (runtime + headroom locked environments) ---
+FROM base AS integration
+
+COPY --chown=tester:tester . /workspace
+RUN find /workspace/src /workspace/tests -type f -exec touch {} +
+
+USER tester
+
+RUN --mount=type=cache,target=/home/tester/.cache/uv,uid=1000,gid=1000 \
+    UV_CACHE_DIR=/home/tester/.cache/uv \
+    bash ./install.sh --no-start --no-wrappers --skip-tests
+
+CMD ["bash", "-euo", "pipefail", "-c", ".venvs/runtime/bin/python -m tests.test_dlp --transport-only && .venvs/runtime/bin/python -m tests.test_integration"]
+
+# --- Minimal E2E client target (stdlib Python only) ---
+FROM base AS e2e-client
+
+COPY --chown=tester:tester tests/docker/e2e_client.py /workspace/e2e_client.py
+
+USER tester
+
+CMD ["python", "/workspace/e2e_client.py"]

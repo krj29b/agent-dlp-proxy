@@ -10,7 +10,7 @@ Thank you for helping improve `agent-dlp-proxy`. This guide covers everything ne
 
 ## Set up a checkout
 
-Ruff and uv use `.cache/ruff/` and `.cache/uv/` for this checkout. Run uv
+Ruff and uv use `.build/.cache/ruff/` and `.build/.cache/uv/` for this checkout. Run uv
 from the repository root or pass `uv --directory <repo-root>` before its subcommand
 so the cache path resolves from the root.
 
@@ -64,7 +64,10 @@ On Windows, set `git config core.autocrlf false` in this checkout. Otherwise Git
 .venvs/runtime/bin/python -m tests.test_dlp --transport-only   # fast transport and hook checks
 .venvs/runtime/bin/python -m tests.test_integration            # loopback TLS and Headroom (needs both runtimes)
 .venvs/quality/bin/python scripts/quality_gate.py              # required before every commit; must exit 0
+bash tests/docker/run.sh all                                   # optional Linux parity, integration, and hermetic E2E in Docker
 ```
+
+See [dockerized tests](docs/development/dockerized-tests.md) for individual Docker targets (`clean-install`, `integration`, `e2e`, and opt-in offline `prose`).
 
 The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `scripts/quality_gate.py --audit` to also audit the installed runtimes with `pip-audit` and scan Git history reachable from `HEAD` and staged changes when Gitleaks is on PATH. CI scans the pull request commit range with a checksum-pinned Gitleaks binary and redacted output. Keep any [scanner allowlist](.gitleaks.toml) entry limited to an exact synthetic value, fixture path, and rule. Revoke a detected real credential through its issuing provider and report it privately. [Security policy](SECURITY.md)
 

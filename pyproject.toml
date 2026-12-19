@@ -3,7 +3,7 @@ requires = ["uv_build==0.13.5"]
 build-backend = "uv_build"
 
 [tool.uv]
-cache-dir = ".cache/uv"
+cache-dir = ".build/.cache/uv"
 
 [tool.uv.build-backend]
 module-name = "agent_dlp"
@@ -47,7 +47,7 @@ dev = [
 
 [tool.ruff]
 target-version = "py312"
-cache-dir = ".cache/ruff"
+cache-dir = ".build/.cache/ruff"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "B", "S", "UP", "RUF", "PTH", "SIM", "C4", "PIE", "ASYNC"]

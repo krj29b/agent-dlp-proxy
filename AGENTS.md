@@ -9,7 +9,7 @@
 - `src/agent_dlp/proxy/` — mitmproxy addon (`addon.py`) routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders, plus `routes.py` and `session.py`.
 - `src/agent_dlp/stack/` — cross-platform lifecycle manager (`manager.py`: `start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google), plus `state.py`, `runner.py`, `report.py`, and `ca.py`.
 - `src/agent_dlp/cli.py`, `src/agent_dlp/config.py`, `src/agent_dlp/diagnostics.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI (`python -m agent_dlp`), runtime configuration, diagnostics, Bash entry point, and PATH wrapper installer.
-- `tests/` — test suites (`tests/test_dlp.py`, `tests/test_integration.py`, `tests/test_install.sh`).
+- `tests/` — test suites (`tests/test_dlp.py`, `tests/test_integration.py`, `tests/test_install.sh`) and optional Dockerized Linux parity / hermetic E2E harness (`tests/docker/`).
 - `benchmarks/` — deterministic offline benchmark harness (`corpus.py`, `runner.py`; run via `.venvs/runtime/bin/python -m benchmarks.runner`).
 - `docs/` — tracked public documentation in `kebab-case.md` (`development/`, `security/`, `reference/`, `guides/`, `qualification/`), plus numbered Architecture Decision Records in `docs/development/adr/ADR-00X-<slug>.md`. Working roadmaps and RFCs live in gitignored `.specs/plans/` and `.specs/proposals/{pending,accepted}/`.
 - `scripts/quality_gate.py` — pre-commit quality gate runner.
