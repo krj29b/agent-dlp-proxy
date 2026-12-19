@@ -81,6 +81,8 @@ class CodexCompletionTests(unittest.TestCase):
         for status, code, outcome in (
             ("completed", 0, "success"),
             ("failed", 1, "failure"),
+            ("failed", 101, "failure"),
+            ("completed", 101, "unknown"),
             ("declined", None, "unknown"),
             ("failed", 0, "unknown"),
         ):
@@ -96,6 +98,28 @@ class CodexCompletionTests(unittest.TestCase):
             data = adapter.collect(_stream(APP_START, event), app_server=True)
             self.assertNotIn(b"PRIVATE_MARKER", data)
             self.assertEqual(json.loads(data)["outcome"], outcome)
+
+    def test_shell_failures_do_not_establish_repeated_operations(self) -> None:
+        # A launcher failure and a program exit can carry the same status.
+        item = {
+            "type": "commandExecution",
+            "status": "failed",
+            "exitCode": 101,
+            "command": "PRIVATE_MARKER",
+        }
+        notifications = [
+            _app_event(item | {"id": str(index), "aggregatedOutput": output})
+            for index, output in enumerate(("startup", "startup", "program"))
+        ]
+        data = adapter.collect(_stream(APP_START, *notifications), app_server=True)
+        rows = [json.loads(line) for line in data.splitlines()]
+        events, gaps = replay(rows)
+        self.assertFalse(gaps)
+        self.assertEqual([event["outcome"] for event in events], ["failure"] * 3)
+        self.assertFalse(dead_ends(events, 3, 600)["available"])
+        self.assertFalse(repeated_reads(events)["available"])
+        for field in ("command", "aggregatedOutput", "exitCode", "operation_id", "state_id"):
+            self.assertTrue(all(field not in row for row in rows))
 
     def test_app_server_rejects_bad_scope_and_time(self) -> None:
         item = {"type": "dynamicToolCall", "status": "completed", "success": True}

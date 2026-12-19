@@ -14,6 +14,8 @@ The [dated evidence](evidence/2026-12-19/agent-self-analysis.md) covers the orig
 
 ## Choosing an evidence source
 
+The [native execution follow-up](evidence/2026-12-19/agent-self-analysis.md#native-execution-follow-up) verified five shell operations with Codex 0.179.0 under external Docker isolation. Independent fixture checks distinguished actual command failures from launcher failures. Ordinary shell notifications alone still lack that distinction.
+
 The compact Codex export recorded tool calls even when the runtime rejected shell commands. Those items carried no reliable execution result. The app server supplied completion times and outcomes for client-provided tools. The client matched the results against its own fixture assertions before adding behavioral metadata.
 
 The same controlled session was analyzed twice, first with only the projected notifications and again with the independent metadata. The first analysis correctly reported insufficient evidence. Only the second could identify repeated failures and reads. An empty finding list from an unsupported source must not be interpreted as a clean session.
@@ -26,7 +28,7 @@ These results qualify the isolated test client only. A complete turn can coexist
 
 ## Conditions for wider use
 
-1. Establish command execution independently of shell startup and policy failures. Verify any native hook under its normal trust settings.
+1. Recheck execution under each additional runtime and sandbox policy. Verify any native hook under its normal trust settings.
 2. Verify that a real tool can supply the required identities and distinguish verification reads, retries and changes in state or context. Keep missing observations unknown.
 3. Repeat delivery and privacy checks for any deployed collector, including its queue limits, loss accounting and native temporary files.
 4. Review both flagged and unflagged actions from an isolated autonomous session before changing thresholds. Scripted responses cannot establish natural false-positive or miss rates.

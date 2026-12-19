@@ -16,6 +16,8 @@ Commands:
       Build and run clean-room install tests (+ POSIX CA access check in dlp-only).
   integration
       Build and run transport + loopback integration tests inside Linux container.
+  native-exec
+      Check session-free Codex command execution in the local qualification image.
   e2e [combined|dlp-only]
       Run hermetic two-container network-isolation E2E test via Docker Compose.
   prose
@@ -72,6 +74,16 @@ run_integration() {
     docker run --rm agent-dlp-test:integration
 }
 
+run_native_exec() {
+    MSYS_NO_PATHCONV=1 docker run --pull never --rm -i --log-driver none \
+        --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --pids-limit 384 --user 1000:1000 \
+        --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+        --tmpfs /home/tester/qualification:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=0700 \
+        --env HOME=/home/tester/qualification --entrypoint /usr/bin/timeout \
+        agent-dlp-qualification:native-probe 45 /usr/local/bin/python -IB - < tests/docker/native_probe.py
+}
+
 run_e2e() {
     local mode="${1:-combined}"
     case "$mode" in
@@ -118,6 +130,7 @@ require_docker
 case "$cmd" in
     clean-install) run_logged "clean-install" run_clean_install "${1:-dlp-only}" ;;
     integration) run_logged "integration" run_integration ;;
+    native-exec) run_native_exec ;;
     e2e) run_logged "e2e" run_e2e "${1:-combined}" ;;
     prose) run_logged "prose" run_prose ;;
     all)
