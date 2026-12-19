@@ -1,0 +1,21 @@
+# Exclude local environments, caches, artifacts, and secrets from Docker build contexts.
+.git/
+.venvs/
+.venv/
+.headroom-venv/
+.quality-venv/
+.python/
+.build/
+.specs/
+.cache/
+.uv-cache/
+.ruff_cache/
+.mitmproxy/
+.coverage*
+model-cache/
+logs/
+ca-bundle.pem
+dlp-policy.toml
+agent-dlp.toml
+**/__pycache__/
+**/*.py[cod]

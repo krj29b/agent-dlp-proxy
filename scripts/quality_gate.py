@@ -276,7 +276,7 @@ def _run_shellcheck(shellcheck: str) -> bool:
     print("\n[ShellCheck] *.sh", flush=True)
     scripts = sorted(
         str(path.relative_to(ROOT))
-        for base in (ROOT, ROOT / "scripts", ROOT / "tests")
+        for base in (ROOT, ROOT / "scripts", ROOT / "tests", ROOT / "tests" / "docker")
         for path in base.glob("*.sh")
     )
     scripts += sorted(str(path.relative_to(ROOT)) for path in (ROOT / ".githooks").glob("*") if path.is_file())

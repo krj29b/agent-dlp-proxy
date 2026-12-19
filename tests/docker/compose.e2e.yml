@@ -1,0 +1,36 @@
+networks:
+  dlp-e2e-internal:
+    internal: true
+
+volumes:
+  ca-share:
+
+services:
+  proxy-under-test:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile.test
+      target: integration
+    command: [".venvs/runtime/bin/python", "-m", "tests.docker.e2e_proxy"]
+    environment:
+      E2E_MODE: ${E2E_MODE:-combined}
+      E2E_SHARE_DIR: /shared-ca
+    networks:
+      - dlp-e2e-internal
+    volumes:
+      - ca-share:/shared-ca
+
+  synthetic-client:
+    build:
+      context: ../..
+      dockerfile: tests/docker/Dockerfile.test
+      target: e2e-client
+    depends_on:
+      - proxy-under-test
+    environment:
+      E2E_PROXY_HOST: proxy-under-test
+      E2E_SHARE_DIR: /shared-ca
+    networks:
+      - dlp-e2e-internal
+    volumes:
+      - ca-share:/shared-ca:ro
