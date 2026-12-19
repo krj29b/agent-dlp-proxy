@@ -5,11 +5,45 @@ import hmac
 import json
 import secrets
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
-from .session_schema import MAX_BYTES, MAX_RECORDS, Row, local, require
+from .session_schema import MAX_BYTES, MAX_RECORDS, Row, count, local, require
+
+
+@dataclass(frozen=True, repr=False)
+class NativeRead:
+    """Verified contiguous bytes returned unchanged, with an exclusive stop."""
+
+    resource: str
+    revision: str
+    context: str
+    start: int
+    stop: int
+    purpose: Literal["normal", "verification"]
+
+
+@dataclass(frozen=True, repr=False)
+class NativeTest:
+    """Verified test execution. A passing test has no failure identity."""
+
+    operation: str
+    state: str
+    failure: str | None
+    retry_kind: Literal["manual", "automatic"] | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class NativeEdit:
+    """Independently confirmed successful edit."""
+
+    operation: str
+
+
+type CommandRef = tuple[str, str, str]  # Thread, turn and item, in memory only.
+type Observation = NativeRead | NativeTest | NativeEdit
 
 
 def _object(pairs: list[tuple[str, object]]) -> Row:
@@ -105,12 +139,51 @@ def _utc(milliseconds: object) -> str:
     ).isoformat()
 
 
-def _app_rows(events: Iterator[Row], key: bytes) -> Iterator[Row]:
+def _verified_fields(observation: Observation, outcome: str, key: bytes) -> Row:
+    if isinstance(observation, NativeTest):
+        require(outcome == ("success" if observation.failure is None else "failure"))
+        fields: Row = {
+            "tool_family": "test",
+            "operation_id": _identity(observation.operation, key, b"test:"),
+            "state_id": _identity(observation.state, key, b"state:"),
+        }
+        if observation.failure is not None:
+            fields["failure_id"] = _identity(observation.failure, key, b"failure:")
+        if observation.retry_kind is not None:
+            require(observation.retry_kind in ("manual", "automatic"))
+            fields["retry_kind"] = observation.retry_kind
+        return fields
+    require(outcome == "success")
+    if isinstance(observation, NativeEdit):
+        return {
+            "tool_family": "edit",
+            "operation_id": _identity(observation.operation, key, b"edit:"),
+        }
+    if not isinstance(observation, NativeRead):
+        raise ValueError("invalid observation")
+    require(observation.purpose in ("normal", "verification"))
+    start, stop = count(observation.start), count(observation.stop)
+    require(start < stop)
+    return {
+        "tool_family": "read",
+        "resource_id": _identity(observation.resource, key, b"resource:"),
+        "revision_id": _identity(observation.revision, key, b"revision:"),
+        "context_id": _identity(observation.context, key, b"context:"),
+        "range_id": _identity(f"{start}:{stop}", key, b"range:"),
+        "output_bytes": stop - start,
+        "purpose": observation.purpose,
+    }
+
+
+def _app_rows(
+    events: Iterator[Row], key: bytes, observations: Mapping[CommandRef, Observation]
+) -> Iterator[Row]:
     start = next(events, {})
     require(start.get("method") == "thread/started")
     thread = start["params"]["thread"]
     require(isinstance(thread, dict) and thread.get("ephemeral") is True)
     session = _identity(thread["id"], key, b"session:")
+    unmatched = set(observations)
     for event in events:
         require(event.get("method") == "item/completed")
         params = event["params"]
@@ -120,20 +193,39 @@ def _app_rows(events: Iterator[Row], key: bytes) -> Iterator[Row]:
         if not (completion := _app_completion(item)):
             continue
         turn = _identity(params["turnId"], key, b"turn:")
-        yield {
+        row = {
             "session_id": session,
             "event_id": _identity(item["id"], key, turn.encode()),
             "completed_at": _utc(params["completedAtMs"]),
             "tool_family": completion[0],
             "outcome": completion[1],
         }
+        ref = (thread["id"], params["turnId"], item["id"])
+        if ref in observations:
+            require(item["type"] == "commandExecution")
+            row.update(_verified_fields(observations[ref], completion[1], key))
+            unmatched.discard(ref)
+        yield row
+    require(not unmatched)
 
 
-def collect(source: BinaryIO, *, app_server: bool = False) -> bytes:
-    """Project exec JSON or selected app-server notifications from a single session."""
-    project = _app_rows if app_server else _exec_rows
+def collect(
+    source: BinaryIO,
+    *,
+    app_server: bool = False,
+    observations: Mapping[CommandRef, Observation] | None = None,
+) -> bytes:
+    """Join independently verified app-server evidence, never fields in raw tool output."""
+    if observations is not None:
+        require(app_server and len(observations) <= MAX_RECORDS)
+    events, key = _events(source), secrets.token_bytes(32)
+    projected = (
+        _app_rows(events, key, observations or {})
+        if app_server
+        else _exec_rows(events, key)
+    )
     rows: dict[str, Row] = {}
-    for row in project(_events(source), secrets.token_bytes(32)):
+    for row in projected:
         eid = row["event_id"]
         if eid in rows:
             require(rows[eid] == row)

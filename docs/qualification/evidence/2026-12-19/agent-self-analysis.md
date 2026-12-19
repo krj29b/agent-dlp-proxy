@@ -108,3 +108,20 @@ All five command completions included timestamps. The exporter reported three su
 **Decision.** Native command execution is verified for these operations in this external Docker sandbox. Exit 1 occurred both before execution and inside a running test. Exit 101 also occurred at startup and in a running program. Neither code identifies the failure stage. The client checked synthetic output in memory and discarded it. The exporter cannot infer equivalent operations, relevant state or actual read ranges from these notifications. PostToolUse remained untrusted and unused.
 
 The [session-free Docker probe](../../../development/dockerized-tests.md#native-command-execution) repeats the command checks via `command/exec`. It does not replay the scripted provider, exercise forwarding or capture model sessions.
+
+### Native behavioral evidence
+
+Two fresh isolated Docker runs used the external sandbox above, Codex CLI 0.179.0 and the candidate Python exporter on top of `90753b2`. The client supplied the candidate module in memory to the existing integration image. Both runs started with the same generated ten-module fixture and six expected failures in twenty tests. The provider scripted native shell commands. No trusted hook or autonomous model participated.
+
+The client checked a unique per-command marker in the completed item's output before associating an observation with its thread, turn and item. It compared each read with the expected bytes from the actual fixture, checked edited files against independent expectations and required a single test result with the expected assertion or success. The fixture supplied explicit purpose and operation identities. The relevant state for each arithmetic test was its module content under fixed tests and environment. The client changed context only after confirming compaction for the requested thread and turn.
+
+| Run | Observed completions | Result with independent observations |
+| --- | --- | --- |
+| P01–P08 | 27 commands, 16 successes and 11 failures | Four matching failures followed by recovery, plus three interleaved failures with recovery unknown. Two repeat candidates totaling 86 bytes. |
+| P09 | Two successful reads separated by one confirmed compaction | Zero repeats across contexts. |
+
+The changed revision, separate ranges, changed test state and verification reads produced no extra findings. The provider received 28 and five requests respectively. The forwarding canary checks passed. Without the separate observations, all 29 completions projected as shell items. No raw command parsing was added to the exporter.
+
+The projections excluded the command markers and checked synthetic identifiers. All three commands produced JSON and Markdown in each run, with empty analyzer stderr and no discarded assistant marker or forwarding canary in the reports. The analysis audit observed no write-capable opens during projection or rendering. Temporary data expired on container exit.
+
+These results qualify the [in-memory observation interface](../../../guides/session-analysis.md#verified-native-command-observations) for this scripted fixture. The client verified payload bytes after removing command framing. They are not token estimates. Retry exclusion has unit coverage only. No natural false-positive rate or savings estimate follows from these runs.

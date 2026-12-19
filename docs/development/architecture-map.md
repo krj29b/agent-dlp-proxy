@@ -26,7 +26,7 @@
 | scripts/quality_gate.py | Full local quality gate |
 | benchmarks/ | Accuracy, fidelity and performance |
 | benchmarks/session_analysis.py, session_schema.py, behavioral_metrics.py | [Offline session reports and replay](../guides/session-analysis.md) |
-| benchmarks/codex_completions.py | [Opt-in Codex JSON event export](../guides/session-analysis.md#opt-in-codex-export) |
+| benchmarks/codex_completions.py | [Opt-in Codex JSON event export](../guides/session-analysis.md#opt-in-codex-export) and [verified native observations](../guides/session-analysis.md#verified-native-command-observations) |
 
 ## Documentation routing
 

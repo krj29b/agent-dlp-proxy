@@ -28,6 +28,23 @@ def _done(item: Row) -> Row:
     return {"type": "item.completed", "item": item}
 
 
+def _shell(index: int, code: int = 0) -> Row:
+    return _app_event(
+        {
+            "type": "commandExecution",
+            "id": str(index),
+            "status": "failed" if code else "completed",
+            "exitCode": code,
+            "operation_id": "PRIVATE_MARKER",
+            "purpose": "verification",
+        }
+    )
+
+
+def _ref(index: int) -> adapter.CommandRef:
+    return ("PRIVATE_MARKER", "turn1", str(index))
+
+
 def _app_event(item: Row, **params: object) -> Row:
     return {
         "method": "item/completed",
@@ -42,6 +59,115 @@ def _app_event(item: Row, **params: object) -> Row:
 
 
 class CodexCompletionTests(unittest.TestCase):
+    def test_native_test_state_recovery_and_retry(self) -> None:
+        failed = adapter.NativeTest("PRIVATE_MARKER", "before", "assertion")
+        proofs: list[adapter.Observation] = [
+            failed,
+            failed,
+            adapter.NativeTest("PRIVATE_MARKER", "before", "assertion", "automatic"),
+            adapter.NativeEdit("PRIVATE_MARKER"),
+            *[adapter.NativeTest("PRIVATE_MARKER", "after", "assertion")] * 3,
+            adapter.NativeEdit("PRIVATE_MARKER"),
+            adapter.NativeTest("PRIVATE_MARKER", "fixed", None),
+        ]
+        events = [_shell(i, int(i not in (3, 7, 8))) for i in range(len(proofs))]
+        data = adapter.collect(
+            _stream(APP_START, *events),
+            app_server=True,
+            observations={_ref(i): proof for i, proof in enumerate(proofs)},
+        )
+        self.assertNotIn(b"PRIVATE_MARKER", data)
+        self.assertNotIn(b"assertion", data)
+        rows, gaps = replay([json.loads(line) for line in data.splitlines()])
+        self.assertFalse(gaps)
+        self.assertEqual(
+            dead_ends(rows, 3, 600)["findings"],
+            [{"first": "E5", "attempts": 3, "last": "E7", "recovered_at": "E9"}],
+        )
+
+    def test_native_reads_are_session_scoped_and_exact(self) -> None:
+        read = adapter.NativeRead("PRIVATE_MARKER", "rev1", "ctx1", 2, 9, "normal")
+        proofs = [
+            read,
+            read,
+            read,
+            adapter.NativeRead("PRIVATE_MARKER", "rev1", "ctx1", 2, 9, "verification"),
+            adapter.NativeRead("PRIVATE_MARKER", "rev1", "ctx1", 3, 10, "normal"),
+            adapter.NativeRead("PRIVATE_MARKER", "rev2", "ctx1", 3, 10, "normal"),
+            adapter.NativeRead("PRIVATE_MARKER", "rev2", "ctx2", 3, 10, "normal"),
+        ]
+        events = [_shell(i) for i in range(len(proofs))]
+        observations = {_ref(i): proof for i, proof in enumerate(proofs)}
+        raw = _stream(APP_START, *events, events[-1]).getvalue()
+        plain = adapter.collect(io.BytesIO(raw), app_server=True)
+        self.assertNotIn(b"purpose", plain)
+        self.assertNotIn(b"operation_id", plain)
+        exports = [
+            adapter.collect(io.BytesIO(raw), app_server=True, observations=observations)
+            for _ in range(2)
+        ]
+        self.assertNotIn(b"PRIVATE_MARKER", exports[0])
+        first, second = (json.loads(data.splitlines()[0]) for data in exports)
+        for field in ("resource_id", "range_id", "revision_id", "context_id"):
+            self.assertNotEqual(first[field], second[field])
+        rows, gaps = replay([json.loads(line) for line in exports[0].splitlines()])
+        self.assertFalse(gaps)
+        self.assertEqual(len(rows), len(proofs))
+        volume = repeated_reads(rows)["candidate_repeat_volume"]
+        self.assertEqual((volume["repeats"], volume["bytes_only"]), (2, 14))
+        self.assertIsNone(volume["measured_tokens"])
+
+    def test_reject_unmatched_or_inconsistent_observations(self) -> None:
+        read = adapter.NativeRead("r", "v", "c", 0, 1, "normal")
+        for ref in (("other", "turn1", "1"), ("PRIVATE_MARKER", "other", "1"), _ref(2)):
+            with self.assertRaises(ValueError):
+                adapter.collect(
+                    _stream(APP_START, _shell(1)),
+                    app_server=True,
+                    observations={ref: read},
+                )
+        with self.assertRaises(ValueError):
+            adapter.collect(_stream(START), observations={_ref(1): read})
+        for event, proof in (
+            (_shell(1, 101), read),
+            (_shell(1), adapter.NativeTest("test", "state", "failure")),
+            (_shell(1, 1), adapter.NativeTest("test", "state", None)),
+            (_shell(1), adapter.NativeRead("r", "v", "c", 2, 1, "normal")),
+            (_shell(1), adapter.NativeRead("r", "v", "c", 0, 2**63, "normal")),
+            (
+                _app_event(
+                    {
+                        "type": "dynamicToolCall",
+                        "id": "1",
+                        "status": "completed",
+                        "success": True,
+                    }
+                ),
+                read,
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                adapter.collect(
+                    _stream(APP_START, event),
+                    app_server=True,
+                    observations={_ref(1): proof},
+                )
+
+    def test_unverified_shell_breaks_attempt_history(self) -> None:
+        failure = adapter.NativeTest("operation", "state", "assertion")
+        proofs = {_ref(i): failure for i in (0, 1, 3, 4)}
+        data = adapter.collect(
+            _stream(APP_START, *(_shell(i, 1) for i in range(5))),
+            app_server=True,
+            observations=proofs,
+        )
+        events, _ = replay([json.loads(line) for line in data.splitlines()])
+        self.assertEqual(events[2]["tool_family"], "shell")
+        self.assertNotIn("operation_id", events[2])
+        report = dead_ends(events, 3, 600)
+        self.assertEqual(report["incomplete"], 1)
+        self.assertEqual(report["findings"], [])
+
     def test_app_server_dynamic_evidence(self) -> None:
         item = {
             "type": "dynamicToolCall",
@@ -118,7 +244,13 @@ class CodexCompletionTests(unittest.TestCase):
         self.assertEqual([event["outcome"] for event in events], ["failure"] * 3)
         self.assertFalse(dead_ends(events, 3, 600)["available"])
         self.assertFalse(repeated_reads(events)["available"])
-        for field in ("command", "aggregatedOutput", "exitCode", "operation_id", "state_id"):
+        for field in (
+            "command",
+            "aggregatedOutput",
+            "exitCode",
+            "operation_id",
+            "state_id",
+        ):
             self.assertTrue(all(field not in row for row in rows))
 
     def test_app_server_rejects_bad_scope_and_time(self) -> None:
