@@ -97,6 +97,7 @@ from agent_dlp.stack import runner as service_runner
 from agent_dlp.stack.manager import format_dlp_stats, format_headroom_stats
 from agent_dlp.stack.state import Phase, StackState, read_state, write_state
 from benchmarks import accuracy, eval_report
+from tests.test_session_analysis import SessionAnalysisTests
 from benchmarks.corpus import build_corpus, corpus_manifest
 from benchmarks.coding_fidelity import parse_tool, run_task, summarize
 from benchmarks.coding_tasks import TASKS, grade, respond
@@ -7697,7 +7698,7 @@ def main(argv: list[str] | None = None) -> int:
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
             TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
-            SessionReportTests, SkillPackageTests, EvalReportTests, RuntimeHooksTests,
+            SessionReportTests, SkillPackageTests, EvalReportTests, SessionAnalysisTests, RuntimeHooksTests,
         ))
     if args.with_prose_ner:
         classes.append(ProseNerTests)

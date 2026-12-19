@@ -52,6 +52,8 @@ agent-dlp stop --save-stats eval-run-final.json
 
 For workload evaluation, enable per-flow metadata logging with `--event-log` (writing `logs/dlp-events.jsonl`) and summarize runs offline via `python -m benchmarks.eval_report logs/dlp-events.jsonl --stats eval-run-final.json`.
 
+For a single coding session, see [offline session analysis](docs/guides/session-analysis.md) for scoped proxy summaries, repeated failures and duplicate reads from optional tool replay.
+
 The installer provisions the selected runtimes, installs wrappers and starts the stack by default. The `doctor` probe uses an isolated synthetic provider, not a live model. See [getting started](docs/guides/getting-started.md) for prerequisites, PowerShell, manual setup, recovery and removal. Finish active agent sessions before stopping or restarting the stack.
 
 ## Compatibility

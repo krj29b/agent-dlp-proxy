@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "session_id": "demo",
+  "isolated": true,
+  "reset": false,
+  "before": {
+    "epoch": "e1",
+    "tokens_before": 10,
+    "tokens_saved": 1
+  },
+  "after": {
+    "epoch": "e1",
+    "tokens_before": 210,
+    "tokens_saved": 21
+  }
+}

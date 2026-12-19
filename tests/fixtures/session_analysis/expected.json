@@ -1,0 +1,40 @@
+{
+  "dead_ends": {
+    "available": false,
+    "findings": [],
+    "incomplete": 0,
+    "reason": "Need ordered attempts with operation, failure, state and UTC time",
+    "threshold": 3,
+    "window_seconds": 600
+  },
+  "limits": "Candidate repeat volume only. Useful repeats, caching and compression affect actual costs.",
+  "missing_evidence": [
+    "Task completion and goals are unverified",
+    "Need ordered attempts with operation, failure, state and UTC time",
+    "Need successful reads with resource, revision, range and context"
+  ],
+  "next_actions": [],
+  "observed": {
+    "decode_errors": 0,
+    "duration_seconds": null,
+    "flows": 1,
+    "outcomes": {
+      "protected": 1
+    },
+    "redactions_total": 2,
+    "sse_aborts": 0,
+    "tokens_before": null,
+    "tokens_saved": null
+  },
+  "partial": true,
+  "repeated_reads": {
+    "available": false,
+    "candidate_repeat_volume": null,
+    "eligible_reads": 0,
+    "incomplete": 0,
+    "reason": "Need successful reads with resource, revision, range and context",
+    "resources": []
+  },
+  "schema_version": 1,
+  "scope": "single session"
+}

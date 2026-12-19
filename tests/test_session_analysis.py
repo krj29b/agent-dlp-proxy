@@ -1,0 +1,178 @@
+"""Offline replay acceptance and confidentiality checks."""
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from benchmarks import session_analysis, session_schema
+from benchmarks.behavioral_metrics import dead_ends, repeated_reads
+from benchmarks.session_schema import Row, replay
+
+FIX = Path(__file__).parent / "fixtures" / "session_analysis"
+
+
+def _tools() -> list[Row]:
+    return [json.loads(line) for line in (FIX / "tools.jsonl").read_text().splitlines()]
+
+
+class SessionAnalysisTests(unittest.TestCase):
+    def invoke(self, *args: str, code: int = 0) -> str:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            status = session_analysis.main(list(args))
+        self.assertEqual(status, code)
+        self.assertNotIn("PRIVATE_MARKER", out.getvalue() + err.getvalue())
+        return out.getvalue()
+
+    def test_scoped_golden(self) -> None:
+        result = self.invoke("retrospective", "--events", str(FIX / "events.jsonl"))
+        self.assertEqual(result, (FIX / "expected.json").read_text())
+
+    def test_replay(self) -> None:
+        args = ("--tools", str(FIX / "tools.jsonl"))
+        full = json.loads(
+            self.invoke("retrospective", *args, "--stats", str(FIX / "stats.json"))
+        )
+        self.assertEqual(full["observed"]["tokens_saved"], 20)
+        for cmd, key in (("dead-ends", "dead_ends"), ("token-waste", "repeated_reads")):
+            self.assertEqual(full[key], json.loads(self.invoke(cmd, *args))[key])
+        self.assertEqual(
+            full["dead_ends"]["findings"],
+            [{"first": "E1", "last": "E4", "attempts": 4, "recovered_at": "E5"}],
+        )
+        volume = full["repeated_reads"]["candidate_repeat_volume"]
+        self.assertEqual((volume["repeats"], volume["measured_tokens"]), (2, 800))
+
+    def test_scope_and_reset(self) -> None:
+        args = ("retrospective", "--events", str(FIX / "mixed.jsonl"))
+        self.invoke(*args, code=2)
+        partial = json.loads(self.invoke(*args, "--session", "other"))
+        self.assertIsNone(partial["observed"]["redactions_total"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stats"
+            data = json.loads((FIX / "stats.json").read_text())
+            for change in (
+                {"reset": True},
+                {"isolated": False},
+                {"session_id": "other"},
+                {"after": dict(data["after"], tokens_saved=0)},
+                {"after": dict(data["after"], epoch="x")},
+            ):
+                path.write_text(json.dumps(data | change))
+                self.invoke(*args, "--session", "demo", "--stats", str(path), code=2)
+
+    def test_native_scope_and_eval(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flows"
+            stats = Path(tmp) / "eval"
+            flow = {
+                "schema_version": 1,
+                "session_started_at": "2026-01-01T00:00:00Z",
+                "outcome": "protected",
+            }
+            path.write_text(json.dumps(flow))
+            stats.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "session": {"scope_id": "demo", "duration_seconds": 19},
+                    }
+                )
+            )
+            args = ("retrospective", "--events", str(path), "--session", "demo")
+            self.invoke(*args, code=2)
+            report = json.loads(self.invoke(*args, "--isolated", "--stats", str(stats)))
+            self.assertEqual(report["observed"]["duration_seconds"], 19)
+            self.assertIsNone(report["observed"]["tokens_saved"])
+            path.write_text(
+                json.dumps(flow)
+                + "\n"
+                + json.dumps(dict(flow, session_started_at="2026-01-01T00:00:01Z"))
+            )
+            self.invoke(*args, "--isolated", code=2)
+
+    def test_failure_boundaries(self) -> None:
+        for change in (
+            {"failure_id": "new"},
+            {"state_id": "new"},
+            {"retry_kind": "automatic"},
+            {"purpose": "polling"},
+            {"purpose": "flaky_probe"},
+            {"outcome": "success"},
+            {"completed_at": "2026-01-01T00:11:00Z"},
+        ):
+            rows = _tools()[:3]
+            rows[-1].update(change)
+            self.assertFalse(dead_ends(replay(rows)[0], 3, 600)["findings"])
+        rows = _tools()[:4]
+        for row in rows[2:]:
+            row["state_id"] = "changed"
+        self.assertFalse(dead_ends(replay(rows)[0], 3, 600)["findings"])
+        self.assertEqual(len(dead_ends(replay(rows)[0], 2, 600)["findings"]), 2)
+        for row in rows:
+            del row["state_id"]
+        self.assertFalse(dead_ends(replay(rows)[0], 3, 600)["available"])
+
+    def test_read_boundaries(self) -> None:
+        for key in ("context_id", "range_id", "revision_id", "resource_id"):
+            rows = _tools()[-2:]
+            rows[-1][key] = "changed"
+            self.assertFalse(repeated_reads(replay(rows)[0])["resources"])
+        rows = _tools()[-3:]
+        rows[1]["purpose"] = "verification"
+        del rows[-1]["output_tokens"], rows[-1]["token_source"]
+        volume = repeated_reads(replay(rows)[0])["candidate_repeat_volume"]
+        self.assertEqual(volume["unsized"], 1)
+        self.assertIsNone(volume["measured_tokens"])
+        rows[-1]["output_bytes"] = 25
+        rows[1].update({"purpose": "normal", "token_source": "estimated"})
+        volume = repeated_reads(replay(rows)[0])["candidate_repeat_volume"]
+        self.assertEqual((volume["estimated_tokens"], volume["bytes_only"]), (400, 25))
+
+    def test_gaps_and_conflicts(self) -> None:
+        rows = _tools()
+        del rows[1], rows[-2]
+        events, gaps = replay(rows)
+        self.assertTrue(gaps)
+        self.assertFalse(dead_ends(events, 3, 600)["findings"])
+        self.assertFalse(repeated_reads(events)["resources"])
+        with self.assertRaises(ValueError):
+            replay([rows[0], dict(rows[0], outcome="success")])
+
+    def test_private_deterministic_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source, dest = Path(tmp) / "tools", Path(tmp) / "report"
+            rows = _tools()
+            source.write_text(
+                "\n".join(
+                    json.dumps(
+                        dict(
+                            row, command="PRIVATE_MARKER", resource_id="PRIVATE_MARKER"
+                        )
+                    )
+                    for row in reversed([*rows, rows[0]])
+                )
+            )
+            args = ("retrospective", "--tools", str(source))
+            for fmt in ("json", "md"):
+                expected = self.invoke(
+                    "retrospective",
+                    "--tools",
+                    str(FIX / "tools.jsonl"),
+                    "--format",
+                    fmt,
+                )
+                self.assertEqual(expected, self.invoke(*args, "--format", fmt))
+            self.invoke(*args, "--output", str(dest))
+            self.assertNotIn("PRIVATE_MARKER", dest.read_text())
+            self.assertEqual(set(Path(tmp).iterdir()), {source, dest})
+            self.invoke(*args, "--output", str(dest), code=1)
+            with patch.object(session_schema, "MAX_RECORDS", 2):
+                result = json.loads(self.invoke(*args, "--session", "demo"))
+                self.assertIn("limit", str(result["missing_evidence"]))
+            source.write_text("PRIVATE_MARKER")
+            self.invoke(*args, code=2)
