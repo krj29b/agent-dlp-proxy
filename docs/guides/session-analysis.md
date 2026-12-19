@@ -97,11 +97,42 @@ a program deliberately returned the same code after emitting a verified marker.
 Treat the exported outcome as the shell item's status. Establish execution independently.
 
 Other items, including assistant text and compaction, produce no tool rows.
-Completion timestamps describe item lifecycles. No resource, state, failure,
-span, purpose or context IDs are inferred. Tool-specific instrumentation
-would need to establish those facts independently. Without them the
-behavioral reports remain partial. No raw fields or tool token estimates
-are copied into the replay.
+Completion timestamps describe item lifecycles. The exporter infers no resource,
+state, failure, span, purpose or context identities. Without independent
+observations the behavioral reports remain partial.
+
+### Verified native command observations
+
+For an isolated, consented synthetic run, a trusted app-server client can pass
+observations directly to the Python exporter. The CLI accepts no sidecar or
+behavioral labels from the notification stream. Keep the lookup and original
+identifiers in memory. Join by the exact thread, turn and item IDs from a
+completed native command. Never match by sequence position alone.
+
+```python
+from benchmarks.codex_completions import NativeRead, collect
+
+# The client already checked the bytes against a stable fixture snapshot.
+observations = {
+    (thread_id, turn_id, item_id): NativeRead(
+        resource_id, revision_id, context_id, start, stop, purpose="normal"
+    )
+}
+replay_bytes = collect(stream, app_server=True, observations=observations)
+```
+
+| Observation | Evidence the client must verify |
+| --- | --- |
+| `NativeRead` | Successful unchanged byte slice with an inclusive start and exclusive stop. Identify the resource, full content revision and current context. Use `verification` only for an explicitly designated check. Change the context after confirmed compaction. |
+| `NativeTest` | Actual test execution, stable operation and relevant state. Provide a failure identity for a failed assertion or `None` for success. Supply `retry_kind` only when known. |
+| `NativeEdit` | Successful change independently confirmed by the client. An edit preserves unrelated test history. Supply updated state on subsequent affected tests. |
+
+Supply short session-local identifiers, never file paths, commands or output.
+The exporter keys each identity by field with a fresh in-memory key per call.
+An unmatched reference or conflicting outcome rejects the export. An unannotated
+command stays a shell item. Omit an observation if execution, purpose, revision
+or returned bytes are uncertain. Byte counts cover the verified payload only.
+They exclude shell framing and cannot establish token savings.
 
 An ephemeral home and a loopback model URL alone cannot establish network
 isolation for background processes. For live qualification, verify the

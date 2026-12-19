@@ -1,6 +1,6 @@
 # Agent self-analysis qualification
 
-**Decision on 19 December 2026.** The three analysis tools passed the controlled checks for a synthetic tool that recorded its own operations. Codex CLI 0.179.0 notifications alone provided insufficient evidence for general live use. Keep collection opt-in and retain the current detection thresholds.
+**Decision on 19 December 2026.** The three analysis tools passed the controlled checks with both client-provided tools and native shell commands verified by an instrumented fixture. Codex CLI 0.179.0 notifications alone provided insufficient evidence for general live use. Keep collection opt-in and retain the current detection thresholds.
 
 The [dated evidence](evidence/2026-12-19/agent-self-analysis.md) covers the original six isolated Linux sessions and a [Docker integration follow-up](evidence/2026-12-19/agent-self-analysis.md#docker-integration-follow-up-at-280fff1) with a scripted provider. The [offline guide](../guides/session-analysis.md) describes the replay contract and the commands for analyzing synthetic examples.
 
@@ -15,6 +15,8 @@ The [dated evidence](evidence/2026-12-19/agent-self-analysis.md) covers the orig
 ## Choosing an evidence source
 
 The [native execution follow-up](evidence/2026-12-19/agent-self-analysis.md#native-execution-follow-up) verified five shell operations with Codex 0.179.0 under external Docker isolation. Independent fixture checks distinguished actual command failures from launcher failures. Ordinary shell notifications alone still lack that distinction.
+
+The [native behavioral follow-up](evidence/2026-12-19/agent-self-analysis.md#native-behavioral-evidence) reproduced P01–P09 with 29 native command completions. A trusted client supplied [verified observations](../guides/session-analysis.md#verified-native-command-observations) for specific commands. The client knew which tests and files were relevant and when verification was intended. General shell use lacks that independent evidence. Autonomous behavior remains unqualified.
 
 The compact Codex export recorded tool calls even when the runtime rejected shell commands. Those items carried no reliable execution result. The app server supplied completion times and outcomes for client-provided tools. The client matched the results against its own fixture assertions before adding behavioral metadata.
 
