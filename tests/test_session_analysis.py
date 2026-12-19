@@ -19,6 +19,13 @@ def _tools() -> list[Row]:
     return [json.loads(line) for line in (FIX / "tools.jsonl").read_text().splitlines()]
 
 
+def _cycle_rows() -> list[Row]:
+    return [
+        json.loads(line)
+        for line in (FIX / "edit-cycles.jsonl").read_text().splitlines()
+    ]
+
+
 class SessionAnalysisTests(unittest.TestCase):
     def invoke(self, *args: str, code: int = 0) -> str:
         out, err = io.StringIO(), io.StringIO()
@@ -31,6 +38,103 @@ class SessionAnalysisTests(unittest.TestCase):
     def test_scoped_golden(self) -> None:
         result = self.invoke("retrospective", "--events", str(FIX / "events.jsonl"))
         self.assertEqual(result, (FIX / "expected.json").read_text())
+
+    def test_edit_cycle_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "checks.jsonl"
+            rows = _cycle_rows()
+            path.write_text(
+                "".join(json.dumps(r) + "\n" for r in [*reversed(rows), rows[0]])
+            )
+            args = ("--tools", str(path))
+            report = json.loads(self.invoke("retrospective", *args))
+            standalone = json.loads(self.invoke("dead-ends", *args))
+            self.assertEqual(report["dead_ends"], standalone["dead_ends"])
+            cycles = report["dead_ends"]["edit_cycles"]
+            self.assertEqual(cycles["comparisons"], 2)
+            self.assertEqual(
+                cycles["findings"],
+                [
+                    {
+                        "first": "E1",
+                        "last": "E9",
+                        "checks": 3,
+                        "resources": 2,
+                        "recovered_at": None,
+                    }
+                ],
+            )
+            self.assertIn("Review edits", report["next_actions"][0])
+            self.assertIn(
+                "edit cycles", self.invoke("dead-ends", *args, "--format", "md")
+            )
+            self.assertNotIn("edit_cycles", self.invoke("token-waste", *args))
+
+    def test_edit_cycle_boundaries(self) -> None:
+        for index, changes in (
+            (4, {"progress_id": "different"}),
+            (4, {"suite_id": "other"}),
+            (4, {"operation_id": "other"}),
+            (4, {"state_id": "s0"}),
+            (4, {"retry_kind": "automatic"}),
+            (4, {"purpose": "polling"}),
+            (4, {"outcome": "unknown"}),
+            (5, {"outcome": "failure"}),
+            (5, {"resource_id": "other"}),
+            (6, {"tool_family": "shell"}),
+            (6, {"completed_at": "2026-01-01T00:01:00Z"}),
+        ):
+            with self.subTest(index=index, changes=changes):
+                rows = _cycle_rows()
+                rows[index].update(changes)
+                self.assertFalse(
+                    dead_ends(replay(rows)[0], 3, 600)["edit_cycles"]["findings"]
+                )
+        rows = _cycle_rows()
+        self.assertFalse(dead_ends(replay(rows)[0], 4, 600)["edit_cycles"]["findings"])
+        self.assertFalse(dead_ends(replay(rows)[0], 3, 479)["edit_cycles"]["findings"])
+        self.assertTrue(dead_ends(replay(rows)[0], 3, 480)["edit_cycles"]["findings"])
+        del rows[2]
+        self.assertFalse(dead_ends(replay(rows)[0], 3, 600)["edit_cycles"]["findings"])
+
+    def test_edit_cycles_require_independent_evidence(self) -> None:
+        rows = _cycle_rows()
+        del rows[1]["resource_id"]
+        self.assertFalse(dead_ends(replay(rows)[0], 3, 600)["edit_cycles"]["findings"])
+        del rows[4]["progress_id"]
+        with self.assertRaises(ValueError):
+            replay(rows)
+        del rows[4]["suite_id"]
+        report = dead_ends(replay(rows)[0], 3, 600)
+        self.assertFalse(report["edit_cycles"]["available"])
+        self.assertIn("comparable suite", report["reason"])
+        self.assertNotIn("edit_cycles", dead_ends(replay(_tools())[0], 3, 600))
+
+    def test_edit_cycle_extends_once_and_resets_after_progress(self) -> None:
+        check = _cycle_rows()[0]
+        rows: list[Row] = []
+        for i in range(7):
+            if i:
+                rows.append(
+                    _cycle_rows()[1] | {"event_id": f"edit{i}", "sequence": 2 * i}
+                )
+            rows.append(
+                check
+                | {
+                    "state_id": str(i),
+                    "sequence": 2 * i + 1,
+                    "event_id": f"check{i}",
+                    "progress_id": "initial" if i < 4 else "changed",
+                }
+            )
+        for i, row in enumerate(rows):
+            row["completed_at"] = f"2026-01-01T00:00:{i:02}Z"
+        report = dead_ends(replay(rows)[0], 3, 600)["edit_cycles"]
+        self.assertEqual(report["comparisons"], 6)
+        self.assertEqual(
+            [(f["first"], f["last"], f["checks"]) for f in report["findings"]],
+            [("E1", "E7", 4), ("E9", "E13", 3)],
+        )
 
     def test_replay(self) -> None:
         args = ("--tools", str(FIX / "tools.jsonl"))

@@ -59,6 +59,80 @@ def _app_event(item: Row, **params: object) -> Row:
 
 
 class CodexCompletionTests(unittest.TestCase):
+    def test_edit_cycles_use_verified_case_results(self) -> None:
+        cases = {"PRIVATE_MARKER": False, "other": True}
+        proofs: list[adapter.Observation] = [
+            adapter.NativeTest("suite", "a", "error1", results=cases),
+            adapter.NativeEdit("edit1", resource="PRIVATE_MARKER"),
+            adapter.NativeTest(
+                "suite", "b", "error2", results=dict(reversed(cases.items()))
+            ),
+            adapter.NativeEdit("edit2", resource="PRIVATE_MARKER"),
+            adapter.NativeTest("suite", "c", "error3", results=cases),
+            adapter.NativeEdit("edit3", resource="PRIVATE_MARKER"),
+            adapter.NativeTest("suite", "d", None, results=dict.fromkeys(cases, True)),
+        ]
+        events = [_shell(i, int(i in (0, 2, 4))) for i in range(len(proofs))]
+        observations = {_ref(i): proof for i, proof in enumerate(proofs)}
+        exports = [
+            adapter.collect(
+                _stream(APP_START, *events), app_server=True, observations=observations
+            )
+            for _ in range(2)
+        ]
+        first, second = (json.loads(data.splitlines()[0]) for data in exports)
+        self.assertNotIn(b"PRIVATE_MARKER", exports[0])
+        self.assertNotIn(b"other", exports[0])
+        for field in ("suite_id", "progress_id"):
+            self.assertNotEqual(first[field], second[field])
+        rows, _ = replay([json.loads(line) for line in exports[0].splitlines()])
+        report = dead_ends(rows, 3, 600)
+        self.assertFalse(report["findings"])
+        self.assertEqual(
+            report["edit_cycles"]["findings"],
+            [
+                {
+                    "first": "E1",
+                    "last": "E5",
+                    "checks": 3,
+                    "resources": 1,
+                    "recovered_at": "E7",
+                }
+            ],
+        )
+
+    def test_progress_distinguishes_swapped_failures_and_changed_suites(self) -> None:
+        results = [
+            {"a": False, "b": True},
+            {"a": True, "b": False},
+            {"a": False, "c": True},
+        ]
+        observations = {
+            _ref(i): adapter.NativeTest("suite", str(i), "failed", results=cases)
+            for i, cases in enumerate(results)
+        }
+        data = adapter.collect(
+            _stream(APP_START, *(_shell(i, 1) for i in range(3))),
+            app_server=True,
+            observations=observations,
+        )
+        first, swapped, changed = (json.loads(row) for row in data.splitlines())
+        self.assertEqual(first["suite_id"], swapped["suite_id"])
+        self.assertNotEqual(first["progress_id"], swapped["progress_id"])
+        self.assertNotEqual(first["suite_id"], changed["suite_id"])
+
+    def test_verified_results_reject_conflicts_and_empty_suites(self) -> None:
+        for results, code in (({}, 1), ({"a": True}, 1), ({"a": False}, 0)):
+            test = adapter.NativeTest(
+                "test", "state", "error" if code else None, results=results
+            )
+            with self.assertRaises(ValueError):
+                adapter.collect(
+                    _stream(APP_START, _shell(1, code)),
+                    app_server=True,
+                    observations={_ref(1): test},
+                )
+
     def test_native_test_state_recovery_and_retry(self) -> None:
         failed = adapter.NativeTest("PRIVATE_MARKER", "before", "assertion")
         proofs: list[adapter.Observation] = [
