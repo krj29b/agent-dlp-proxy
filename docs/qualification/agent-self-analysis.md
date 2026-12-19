@@ -2,7 +2,7 @@
 
 **Decision on 19 December 2026.** The three analysis tools passed the controlled checks for a synthetic tool that recorded its own operations. Codex CLI 0.179.0 notifications alone provided insufficient evidence for general live use. Keep collection opt-in and retain the current detection thresholds.
 
-The [dated evidence](evidence/2026-12-19/agent-self-analysis.md) covers six isolated Linux sessions with a scripted provider. The [offline guide](../guides/session-analysis.md) describes the replay contract and the commands for analyzing synthetic examples.
+The [dated evidence](evidence/2026-12-19/agent-self-analysis.md) covers the original six isolated Linux sessions and a [Docker integration follow-up](evidence/2026-12-19/agent-self-analysis.md#docker-integration-follow-up-at-280fff1) with a scripted provider. The [offline guide](../guides/session-analysis.md) describes the replay contract and the commands for analyzing synthetic examples.
 
 ## What the evidence supports
 
@@ -18,11 +18,17 @@ The compact Codex export recorded tool calls even when the runtime rejected shel
 
 The same controlled session was analyzed twice, first with only the projected notifications and again with the independent metadata. The first analysis correctly reported insufficient evidence. Only the second could identify repeated failures and reads. An empty finding list from an unsupported source must not be interpreted as a clean session.
 
+## Delivery and privacy
+
+The instrumented client completed all six reads with a stalled sink and again with an unavailable sink. All 12 submissions were lost. Hook engine decisions and forwarding counts matched the collection-disabled baseline. No discarded marker appeared in the projections or the 12 reports. The analysis process opened no temporary files for writing during projection or rendering.
+
+These results qualify the isolated test client only. A complete turn can coexist with complete telemetry loss. Treat missing evidence as unknown.
+
 ## Conditions for wider use
 
 1. Establish command execution independently of shell startup and policy failures. Verify any native hook under its normal trust settings.
 2. Verify that a real tool can supply the required identities and distinguish verification reads, retries and changes in state or context. Keep missing observations unknown.
-3. Test slow and unavailable delivery during active work, check transient files for disclosures, and verify that enforcement and forwarding remain unchanged.
+3. Repeat delivery and privacy checks for any deployed collector, including its queue limits, loss accounting and native temporary files.
 4. Review both flagged and unflagged actions from an isolated autonomous session before changing thresholds. Scripted responses cannot establish natural false-positive or miss rates.
 
 ## Retention

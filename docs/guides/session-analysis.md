@@ -90,6 +90,10 @@ This mode checks thread scope, keys item identities by turn, and converts
 | `dynamicToolCall` | `completed` with boolean true or `failed` with boolean false | Describes the tool result. It cannot establish the enclosing task outcome. |
 | `commandExecution` | `completed` with exit code zero or `failed` with a positive exit code | Declined or inconsistent results stay unknown. A blocked attempt can be absent altogether. |
 
+Shell failure can describe sandbox startup. In the [Linux pilot](../qualification/evidence/2026-12-19/agent-self-analysis.md#native-execution),
+two failed command items had exit code 101 even though the turn completed.
+Neither establishes that the intended operation ran.
+
 Other items, including assistant text and compaction, produce no tool rows.
 Completion timestamps describe item lifecycles. No resource, state, failure,
 span, purpose or context IDs are inferred. Tool-specific instrumentation

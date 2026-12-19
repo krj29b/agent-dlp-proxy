@@ -56,3 +56,35 @@ The fixture recorded identities, state, read boundaries, sizes and purpose indep
 The controlled run had 16 successful and 11 failed tool results. The notification-only replay lacked enough evidence for either behavioral detector. For every available replay, the three analyzers each produced identical results on two runs per format. Standalone JSON findings matched those embedded in the retrospective. The collection-disabled baseline produced no replay.
 
 The native post-tool hook remained untrusted and inactive. No live sink or natural coding session was evaluated. These results apply only to the tested fixture and runtime.
+
+## Docker integration follow-up at `280fff1`
+
+The follow-up used the [integration image](../../../development/dockerized-tests.md) with the cached Linux amd64 Codex 0.179.0 executable and a private scripted app-server client. The stock integration target alone does not run this pilot. Each fresh container ran as a non-root user with a read-only root, a private tmpfs, no host mounts, no capabilities, no privilege escalation and Docker logging disabled. Before starting Codex, the client checked the process restrictions, loopback-only interfaces in parent and child, empty IPv4 routing table and unreachable external test address. Container exit discarded session data.
+
+### P01–P10 · Controlled replay
+
+The controlled, compaction and interruption runs each started with the same generated fixture and six expected failures in 20 tests. The client matched the ordered tool completions to its own assertions before enriching the replay. The controlled turn completed 27 operations (16 successes and 11 failures). Review against the scenario table found both expected failure groups, four attempts with recovery and three without observed recovery. The two pairs separated by a state change did not form a third group. The two repeat candidates totaled 86 bytes. Verification reads contributed no extra candidates. The two reads separated by compaction produced zero repeats. The interrupted turn retained three failures with recovery unknown.
+
+The controlled checks showed no unexpected findings or missed groups. The six identical reads in each delivery test illustrate the limit of interpreting repeat volume. Those reads were required to test the sink. Without purpose metadata, identical reads alone cannot distinguish useful work from waste.
+
+### P11 · Active delivery failures
+
+The scripted provider requested six identical reads per turn. The client checked one clean and one synthetic sensitive prompt through the Codex hook engine after each read. For the two fault runs it projected the accumulated notifications in memory and submitted the newest row to a single background worker. The slow sink held the first delivery until the turn finished, then failed all six. The unavailable sink failed each delivery immediately.
+
+| Condition | Turn completed | Provider requests | Allow / deny | Lost / submitted | Session elapsed |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Collection disabled | Yes | 7 | 6 / 6 | 0 / 0 | 973 ms |
+| Stalled sink | Yes | 7 | 6 / 6 | 6 / 6 | 633 ms |
+| Unavailable sink | Yes | 7 | 6 / 6 | 6 / 6 | 612 ms |
+
+All 21 requests reached the scripted provider with a placeholder and without the raw forwarding canary. Headroom request deltas matched provider counts. All 18 reads completed. Elapsed time includes app-server startup and shutdown. One observation per condition cannot establish a latency budget or speedup.
+
+The test demonstrates continued progress with a separate delivery worker. It exercises hook decisions directly, without installing a trusted hook. Loss counts come from the client. The analyzer cannot infer them from an empty sink. Each projection uses a fresh key, so individual submissions cannot be combined into a stable replay. No production delivery service was enabled.
+
+### P12 · Disclosure checks
+
+Both fault runs included a random marker and synthetic canary in discarded item fields. The client also checked that the final assistant marker appeared in the source notifications. Neither value appeared in the projections or in any of the 12 rendered reports (three commands, JSON and Markdown, two runs). Analyzer stderr was empty. A Python audit hook observed zero write-capable file opens during projection and rendering. The client explicitly wrote the checked projection to tmpfs between those steps. This check covers Python analysis operations and excludes native runtime internals.
+
+### Native execution
+
+Both native command items reported failure with exit code 101 and sandbox unavailability. The turn completed, but neither the file read nor the fixture test could be verified. PostToolUse remained untrusted. Count these as two failed shell items and zero verified fixture operations. No autonomous model participated, so natural false positives and misses remain unknown.
