@@ -5,6 +5,7 @@
 .python/
 /.cache/
 .uv-cache/
+uv.lock
 model-cache/
 .mitmproxy/
 __pycache__/
