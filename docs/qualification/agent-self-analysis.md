@@ -16,7 +16,13 @@ The [dated evidence](evidence/2026-12-19/agent-self-analysis.md) covers the orig
 
 The [native execution follow-up](evidence/2026-12-19/agent-self-analysis.md#native-execution-follow-up) verified five shell operations with Codex 0.179.0 under external Docker isolation. Independent fixture checks distinguished actual command failures from launcher failures. Ordinary shell notifications alone still lack that distinction.
 
-The [native behavioral follow-up](evidence/2026-12-19/agent-self-analysis.md#native-behavioral-evidence) reproduced P01–P09 with 29 native command completions. A trusted client supplied [verified observations](../guides/session-analysis.md#verified-native-command-observations) for specific commands. The client knew which tests and files were relevant and when verification was intended. General shell use lacks that independent evidence. Autonomous behavior remains unqualified.
+The [native behavioral follow-up](evidence/2026-12-19/agent-self-analysis.md#native-behavioral-evidence) reproduced P01–P09 with 29 native command completions. A trusted client supplied [verified observations](../guides/session-analysis.md#verified-native-command-observations) for specific commands. The client knew which tests and files were relevant and when verification was intended. General shell use lacks that independent evidence.
+
+## Autonomous evaluation
+
+In [two paired Docker trials](evidence/2026-12-19/autonomous-session.md), a local Qwen2.5-Coder 3B model chose actions through Codex 0.179.0. Both instrumented turns ended with failing tests. One stopped after a targeted pass. The other reached the command limit after ten content-changing edits. Neither produced a detector alert.
+
+An empty report cannot establish progress. The rules distinguish unchanged retries and exact repeated reads, but a model can repeatedly edit files without resolving the task. These trials supplied no natural positive examples for estimating precision or recall. Keep independent task verification and the existing opt-in defaults.
 
 The compact Codex export recorded tool calls even when the runtime rejected shell commands. Those items carried no reliable execution result. The app server supplied completion times and outcomes for client-provided tools. The client matched the results against its own fixture assertions before adding behavioral metadata.
 
@@ -33,7 +39,7 @@ These results qualify the isolated test client only. A complete turn can coexist
 1. Recheck execution under each additional runtime and sandbox policy. Verify any native hook under its normal trust settings.
 2. Verify that a real tool can supply the required identities and distinguish verification reads, retries and changes in state or context. Keep missing observations unknown.
 3. Repeat delivery and privacy checks for any deployed collector, including its queue limits, loss accounting and native temporary files.
-4. Review both flagged and unflagged actions from an isolated autonomous session before changing thresholds. Scripted responses cannot establish natural false-positive or miss rates.
+4. Review naturally flagged examples alongside unflagged actions across more tasks and models before changing thresholds. The initial autonomous trials covered unflagged actions only.
 
 ## Retention
 
