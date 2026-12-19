@@ -22,6 +22,8 @@ IDS = (
     "operation_id",
     "failure_id",
     "state_id",
+    "suite_id",
+    "progress_id",
     "resource_id",
     "revision_id",
     "range_id",
@@ -112,6 +114,9 @@ def _tool(row: Row) -> Row:
 
 def _normalize(row: Row) -> Row:
     result = _tool(row)
+    if "progress_id" in row or "suite_id" in row:
+        require(result["tool_family"] == "test")
+        require("progress_id" in row and "suite_id" in row)
     for key, choices in (
         ("retry_kind", ("automatic", "manual")),
         ("purpose", ("polling", "verification", "flaky_probe", "normal")),

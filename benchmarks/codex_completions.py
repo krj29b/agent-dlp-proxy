@@ -33,6 +33,7 @@ class NativeTest:
     state: str
     failure: str | None
     retry_kind: Literal["manual", "automatic"] | None = None
+    results: Mapping[str, bool] | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -40,6 +41,7 @@ class NativeEdit:
     """Independently confirmed successful edit."""
 
     operation: str
+    resource: str | None = None
 
 
 type CommandRef = tuple[str, str, str]  # Thread, turn and item, in memory only.
@@ -139,6 +141,25 @@ def _utc(milliseconds: object) -> str:
     ).isoformat()
 
 
+def _progress(results: Mapping[str, bool], outcome: str, key: bytes) -> Row:
+    """Project complete, independently checked case results without exporting case IDs."""
+    require(0 < len(results) <= MAX_RECORDS)
+    cases: list[tuple[str, bool]] = []
+    for case, passed in results.items():
+        require(type(passed) is bool)
+        cases.append((_identity(case, key, b"case:"), passed))
+    cases.sort()
+    require(all(passed for _, passed in cases) == (outcome == "success"))
+    return {
+        "suite_id": hmac.digest(
+            key, b"suite:" + b"".join(case.encode() for case, _ in cases), "sha256"
+        ).hex(),
+        "progress_id": hmac.digest(
+            key, b"results:" + json.dumps(cases).encode(), "sha256"
+        ).hex(),
+    }
+
+
 def _verified_fields(observation: Observation, outcome: str, key: bytes) -> Row:
     if isinstance(observation, NativeTest):
         require(outcome == ("success" if observation.failure is None else "failure"))
@@ -149,16 +170,21 @@ def _verified_fields(observation: Observation, outcome: str, key: bytes) -> Row:
         }
         if observation.failure is not None:
             fields["failure_id"] = _identity(observation.failure, key, b"failure:")
+        if observation.results is not None:
+            fields.update(_progress(observation.results, outcome, key))
         if observation.retry_kind is not None:
             require(observation.retry_kind in ("manual", "automatic"))
             fields["retry_kind"] = observation.retry_kind
         return fields
     require(outcome == "success")
     if isinstance(observation, NativeEdit):
-        return {
+        edit: Row = {
             "tool_family": "edit",
             "operation_id": _identity(observation.operation, key, b"edit:"),
         }
+        if observation.resource is not None:
+            edit["resource_id"] = _identity(observation.resource, key, b"resource:")
+        return edit
     if not isinstance(observation, NativeRead):
         raise ValueError("invalid observation")
     require(observation.purpose in ("normal", "verification"))

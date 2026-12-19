@@ -35,6 +35,36 @@ Identical normalized completions deduplicate. Conflicting IDs or sequences fail 
 
 The example yields four failures followed by recovery at E5 and two repeated reads totaling 800 measured tokens. A changed state between two pairs of failures suppresses the finding. Missing revisions can hide genuine repeats. A justified reread without a verification label can be flagged.
 
+### Repeated edit cycles
+
+Try the [synthetic example](../../tests/fixtures/session_analysis/edit-cycles.jsonl)
+to see one finding from E1 through E9. The two resources were edited in
+different orders. The test outcomes stayed the same.
+
+```sh
+python -m benchmarks.session_analysis dead-ends --tools tests/fixtures/session_analysis/edit-cycles.jsonl --format md
+```
+
+The `dead-ends` and `retrospective` commands add `dead_ends.edit_cycles` when a
+test event supplies both `suite_id` and `progress_id`. Older replays keep their
+existing output. The original unchanged-state rule still runs independently.
+
+A candidate starts when three failed checks of the same operation and test
+suite within 600 seconds have identical per-case outcomes. Each consecutive
+check must see a changed relevant state after successful edits to the same
+set of resources. Reads may occur between edits. File order and the number
+of edits to each file can differ. The rule uses `--window-seconds` and
+`--threshold` with a minimum of three checks, since two checks only establish
+one round of edits.
+
+Changed outcomes, a different suite or operation, missing or reversed times,
+sequence gaps, unverified actions and automatic test retries break the run.
+A later comparable passing check after verified edits records recovery.
+The report counts comparable pairs, including pairs where the results changed.
+Zero comparisons means the evidence was insufficient. A finding identifies
+unchanged test outcomes. Inspect the changes before deciding whether work was
+wasted. A useful refactor can leave the same tests failing.
+
 ## Opt-in Codex export
 
 For a consented, isolated synthetic session, feed a single ephemeral Codex JSON
@@ -126,6 +156,29 @@ replay_bytes = collect(stream, app_server=True, observations=observations)
 | `NativeRead` | Successful unchanged byte slice with an inclusive start and exclusive stop. Identify the resource, full content revision and current context. Use `verification` only for an explicitly designated check. Change the context after confirmed compaction. |
 | `NativeTest` | Actual test execution, stable operation and relevant state. Provide a failure identity for a failed assertion or `None` for success. Supply `retry_kind` only when known. |
 | `NativeEdit` | Successful change independently confirmed by the client. An edit preserves unrelated test history. Supply updated state on subsequent affected tests. |
+
+For edit-cycle analysis, pass a stable opaque `resource` to `NativeEdit`.
+Pass `results` to `NativeTest` only when the client independently verified
+the complete set of executed cases. Map stable, session-local case IDs to
+booleans (`True` for pass). Omit the mapping for incomplete, skipped or
+ambiguous runs. The client must check completeness against the expected
+suite. The exporter rejects empty mappings and results that contradict the
+overall outcome.
+
+```python
+from benchmarks.codex_completions import NativeEdit, NativeTest
+
+change = NativeEdit(edit_operation_id, resource=resource_id)
+check = NativeTest(
+    test_operation_id, state_id, failure_id,
+    results={case_a: True, case_b: False},
+)
+```
+
+The exporter emits only a keyed identity for suite membership and another for
+the complete case outcomes. Swapping which case fails changes `progress_id`
+even when the failure count stays constant. Case IDs and individual results
+stay in memory. A replay producer must maintain the same identity semantics.
 
 Supply short session-local identifiers, never file paths, commands or output.
 The exporter keys each identity by field with a fresh in-memory key per call.
