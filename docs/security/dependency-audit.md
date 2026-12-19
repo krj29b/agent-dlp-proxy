@@ -35,7 +35,7 @@ The release assets contain only this project's source archive and its `agent_dlp
 | `mitmproxy` 12.3.2 | DLP | MIT |
 | `psutil` 7.2.2 | DLP | BSD-3-Clause |
 | `certifi` 2026.11.20 | DLP, Headroom | MPL-2.0 |
-| `backports.zstd` 1.7.0 (Python below 3.14) | DLP | PSF-2.0 |
+| `backports.zstd` 1.7.0 (Python below 3.14) | DLP (imported directly; resolved via `mitmproxy`) | PSF-2.0 |
 | `headroom-ai[proxy]` 0.45.0 | Headroom | Apache-2.0 |
 | `meteorjson[orjson]` 3.13.0 | Headroom | MPL-2.0 AND (Apache-2.0 OR MIT) |
 

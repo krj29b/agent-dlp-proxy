@@ -67,7 +67,7 @@ The installer provisions the selected runtimes, installs wrappers and starts the
 | Other agents and gateways | Operator-owned route packs |
 | ChatGPT subscription OAuth and Antigravity / Cloud Code Assist | Excluded from built-in support |
 
-Supported platforms include Linux x64 and ARM64, Apple silicon macOS, and Windows x64 with Git Bash. Support is based on offline protocol fixtures and CI, not verified live providers or specific coding-agent versions. See the [compatibility policy](docs/reference/compatibility-policy.md) for the full proxy matrix and [runtime hook adapter tiers](docs/reference/compatibility-policy.md#runtime-hook-adapters).
+Supported platforms include Linux x64 and ARM64, Apple silicon macOS, and Windows x64 with Git Bash. Support is based on offline protocol fixtures and clean-install CI ([P1 installation qualification](docs/qualification/p1-qualification.md)), not verified live providers or specific coding-agent versions. See the [compatibility policy](docs/reference/compatibility-policy.md) for the full proxy matrix and [runtime hook adapter tiers](docs/reference/compatibility-policy.md#runtime-hook-adapters).
 
 ## How it works
 
@@ -80,7 +80,7 @@ flowchart LR
     B <--> V[In-memory session vault]
 ```
 
-In combined mode, deterministic secret and structured PII detection plus optional local policy run before compression. The original-value mapping stays in the local session vault. See [system architecture](docs/development/architecture.md) and [detection scope](docs/security/detection.md).
+In combined mode, deterministic secret and structured PII detection plus optional local policy run before compression. The original-value mapping stays in the local session vault ([ADR-005](docs/development/adr/ADR-005-deterministic-session-placeholders.md)). See [system architecture](docs/development/architecture.md), [detection scope](docs/security/detection.md), and the offline [benchmark](docs/development/benchmarks.md) and [performance regression](docs/qualification/performance-regressions.md) suites (deterministic synthetic corpus and loopback fixtures, not live model quality).
 
 | Mode | Behavior |
 | --- | --- |
@@ -88,7 +88,7 @@ In combined mode, deterministic secret and structured PII detection plus optiona
 | `dlp-only` | DLP masking and restoration without Headroom |
 | `compression-only` | Compression only; **DLP disabled** |
 
-Select the mode using `--mode`, `DLP_MODE`, or runtime TOML. See [operating modes](docs/guides/user-guide.md#operating-modes).
+Select the mode using `--mode`, `DLP_MODE`, or runtime TOML. See [operating modes](docs/guides/user-guide.md#operating-modes) and [ADR-001](docs/development/adr/ADR-001-independent-operating-modes.md).
 
 ## Protection boundary
 
@@ -101,7 +101,7 @@ This tool reduces accidental disclosure; it is not network-wide DLP or a guarant
 - `agent-dlp stats` reports expected mapping misses when a response echoes a recently evicted placeholder from its active scope. The placeholder stays in the response. Re-send the original input in the active session to recreate the mapping, or start a fresh conversation. The in-memory diagnostic history holds up to 256 evicted placeholders of up to 128 bytes per scope for up to one hour. Removing the scope or restarting clears that history along with the mappings.
 - The optional prose NER profile is excluded from the qualified release. See [dependency audit](docs/security/dependency-audit.md).
 
-Read the [threat model](docs/security/threat-model.md) for the authoritative trust boundary, [protocol qualification](docs/qualification/protocol-compatibility.md) for test evidence, and [SECURITY.md](.github/SECURITY.md) for private vulnerability reporting.
+Read the [threat model](docs/security/threat-model.md) for the authoritative trust boundary, [P0 security invariants](docs/qualification/p0-requirements.md) and [protocol qualification](docs/qualification/protocol-compatibility.md) for test evidence, and [SECURITY.md](.github/SECURITY.md) for private vulnerability reporting.
 
 ## Documentation
 

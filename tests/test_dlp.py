@@ -129,7 +129,7 @@ class SkillPackageTests(unittest.TestCase):
         self.assertIn("explicitly", manifest["description"])
         policy = yaml.load((skill / "agents" / "openai.yaml").read_text(encoding="utf-8"))
         self.assertIs(policy["policy"]["allow_implicit_invocation"], False)
-        links = quality_gate.MD_LINK_RE.findall(body)
+        links = [target for target, _ in quality_gate.MD_LINK_RE.findall(body)]
         self.assertCountEqual(links, ["references/scanner-contract.md", "references/safe-workflows.md"])
         for link in links:
             self.assertTrue((skill / link).is_file())
@@ -6549,6 +6549,38 @@ class QualityGateTests(unittest.TestCase):
             with redirect_stderr(exp_err := StringIO()):
                 self.assertIsNone(quality_gate._active_audit_ignores(".venvs/runtime", today=expires + timedelta(days=1)))
             self.assertIn("FAIL: expired pip-audit exception for .venvs/runtime", exp_err.getvalue())
+
+    def test_check_doc_links_validates_files_and_heading_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "docs").mkdir()
+            (root / "docs" / "guide.md").write_text(
+                "# Guide\n\n## `API` Setup\n\n## Repeated\n\n## Repeated\n\n```md\n# Fake Heading\n```\n",
+                encoding="utf-8",
+            )
+            readme = root / "README.md"
+            readme.write_text(
+                "# Intro\n\n"
+                "[Self](#intro)\n"
+                "[Code heading](docs/guide.md#api-setup)\n"
+                "[Second](docs/guide.md#repeated-1)\n"
+                "```md\n[Ignored](missing.md#nope)\n```\n",
+                encoding="utf-8",
+            )
+            with redirect_stdout(ok_out := StringIO()):
+                self.assertTrue(quality_gate.check_doc_links(root))
+            self.assertIn("2 tracked Markdown file(s) have zero broken local links or anchors", ok_out.getvalue())
+
+            readme.write_text(
+                "# Intro\n\n[Bad self](#missing)\n[Bad target](docs/guide.md#fake-heading)\n[Bad file](docs/none.md)\n",
+                encoding="utf-8",
+            )
+            with redirect_stdout(bad_out := StringIO()):
+                self.assertFalse(quality_gate.check_doc_links(root))
+            output = bad_out.getvalue()
+            self.assertIn("README.md: broken anchor -> #missing", output)
+            self.assertIn("README.md: broken anchor -> docs/guide.md#fake-heading", output)
+            self.assertIn("README.md: broken link -> docs/none.md", output)
 
 
 class RepositoryToolTests(unittest.TestCase):

@@ -7,6 +7,7 @@ Choose a guide for a task, a reference for a contract, or a qualification record
 ## Guides
 
 - [Getting started](guides/getting-started.md)
+- [Offline session analysis](guides/session-analysis.md)
 - [Troubleshooting and diagnostics](guides/troubleshooting.md)
 - [User guide](guides/user-guide.md)
 
@@ -30,6 +31,8 @@ Choose a guide for a task, a reference for a contract, or a qualification record
 - [Repository navigation map](development/architecture-map.md)
 - [System Architecture](development/architecture.md)
 - [Offline benchmarks](development/benchmarks.md)
+- [Dockerized tests](development/dockerized-tests.md)
+- [Maintenance operations and cadence](development/maintenance.md)
 - [Release checklist](development/release-checklist.md)
 - [Targeted testing](development/test-impact-map.md)
 - [Architecture decision records](development/adr/)
@@ -39,6 +42,8 @@ Choose a guide for a task, a reference for a contract, or a qualification record
 - [P0 Security and Correctness Qualification (`STAB-05`)](qualification/p0-requirements.md)
 - [P1 installation and lifecycle qualification](qualification/p1-qualification.md)
 - [Agent self-analysis qualification](qualification/agent-self-analysis.md)
+- [Audit 004 evidence index](qualification/audit-004-evidence.md)
+- [Development session results](qualification/development-session-results.md)
 - [Performance regression qualification](qualification/performance-regressions.md)
 - [Provider protocol compatibility](qualification/protocol-compatibility.md)
 - [Release Baseline Qualification Evidence (`v0.2.0`)](qualification/release-evidence.md)

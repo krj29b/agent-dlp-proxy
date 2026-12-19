@@ -36,7 +36,11 @@ RUFF_PER_FILE_IGNORES: dict[str, tuple[str, ...]] = {
 }
 MIN_BRANCH_COVERAGE = int(TOOL_CONFIG.get("coverage", {}).get("report", {}).get("fail_under", 80))
 MIN_CORE_BRANCH_COVERAGE = int(GATE_CONFIG.get("core_branch_coverage", 85))
-MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)#\s]*)(?:#([^)\s]+))?\)")
+MD_HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+MD_FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
+MD_INLINE_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+MD_SLUG_STRIP_RE = re.compile(r"[^\w\s-]")
 FORBIDDEN_TRACKED_RE = re.compile(r"(?i)(?:^|/)(?:dlp-policy\.toml|ca-bundle\.pem|mitmproxy-ca\.pem|logs/|\.mitmproxy/|.*\.key$)")
 UNREF_INLINE_RE = re.compile(r"#[ \t]*unref[ \t]*:[ \t]*ignore(?![A-Za-z0-9_])(?:\[([^\]]+)\])?")
 NOQA_INLINE_RE = re.compile(
@@ -437,30 +441,104 @@ def check_import_boundaries() -> bool:
     return not violations
 
 
-def check_doc_links() -> bool:
-    print("\n[Docs] Local Markdown link integrity", flush=True)
-    doc_files = [
+def _strip_fenced_lines(text: str) -> list[str]:
+    lines: list[str] = []
+    fence: str | None = None
+    for line in text.splitlines():
+        match = MD_FENCE_RE.match(line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = marker
+            elif fence == marker:
+                fence = None
+            continue
+        if fence is None:
+            lines.append(line)
+    return lines
+
+
+def _heading_slug(raw_heading: str) -> str:
+    cleaned = MD_INLINE_LINK_RE.sub(r"\1", raw_heading)
+    cleaned = cleaned.replace("`", "").replace("*", "").strip().lower()
+    cleaned = MD_SLUG_STRIP_RE.sub("", cleaned)
+    return cleaned.replace(" ", "-")
+
+
+def _extract_heading_anchors(text: str) -> frozenset[str]:
+    counts: Counter[str] = Counter()
+    anchors: set[str] = set()
+    for line in _strip_fenced_lines(text):
+        match = MD_HEADING_RE.match(line)
+        if not match:
+            continue
+        slug = _heading_slug(match.group(1))
+        if not slug:
+            continue
+        seen = counts[slug]
+        counts[slug] = seen + 1
+        anchors.add(slug if seen == 0 else f"{slug}-{seen}")
+    return frozenset(anchors)
+
+
+def _doc_markdown_files(root: Path) -> list[Path]:
+    return [
         *(
-            ROOT / name
+            root / name
             for name in ("README.md", "AGENTS.md", ".github/SECURITY.md", ".github/CONTRIBUTING.md")
-            if (ROOT / name).is_file()
+            if (root / name).is_file()
         ),
-        *sorted((ROOT / "docs").rglob("*.md")),
-        *sorted((ROOT / "skills").rglob("*.md")),
+        *sorted((root / "docs").rglob("*.md")),
+        *sorted((root / "skills").rglob("*.md")),
     ]
+
+
+def _check_doc_anchor(
+    rel: str, target: str, anchor: str, resolved: Path, anchor_cache: dict[Path, frozenset[str]],
+) -> str | None:
+    if not anchor or not resolved.is_file() or resolved.suffix.lower() != ".md":
+        return None
+    anchors = anchor_cache.get(resolved)
+    if anchors is None:
+        anchors = _extract_heading_anchors(resolved.read_text(encoding="utf-8"))
+        anchor_cache[resolved] = anchors
+    if anchor.lower() not in anchors:
+        return f"{rel}: broken anchor -> {target}#{anchor}"
+    return None
+
+
+def _check_doc_file_links(
+    doc: Path, root: Path, anchor_cache: dict[Path, frozenset[str]],
+) -> list[str]:
+    broken: list[str] = []
+    rel = doc.relative_to(root).as_posix()
+    text = "\n".join(_strip_fenced_lines(doc.read_text(encoding="utf-8")))
+    for match in MD_LINK_RE.finditer(text):
+        target = match.group(1).strip()
+        anchor = (match.group(2) or "").strip()
+        if target.startswith(("http://", "https://", "mailto:")) or (not target and not anchor):
+            continue
+        resolved = doc.resolve() if not target else (doc.parent / target).resolve()
+        if not resolved.exists():
+            broken.append(f"{rel}: broken link -> {target}")
+            continue
+        anchor_error = _check_doc_anchor(rel, target, anchor, resolved, anchor_cache)
+        if anchor_error is not None:
+            broken.append(anchor_error)
+    return broken
+
+
+def check_doc_links(root: Path = ROOT) -> bool:
+    print("\n[Docs] Local Markdown link and heading-anchor integrity", flush=True)
+    doc_files = _doc_markdown_files(root)
+    anchor_cache: dict[Path, frozenset[str]] = {}
     broken: list[str] = []
     for doc in doc_files:
-        text = doc.read_text(encoding="utf-8")
-        for match in MD_LINK_RE.finditer(text):
-            target = match.group(1).strip()
-            if not target or target.startswith(("http://", "https://", "mailto:")):
-                continue
-            if not (doc.parent / target).resolve().exists():
-                broken.append(f"{doc.relative_to(ROOT).as_posix()}: broken link -> {target}")
+        broken.extend(_check_doc_file_links(doc, root, anchor_cache))
     for item in broken:
         print(f"FAIL: {item}")
     if not broken:
-        print(f"PASS: {len(doc_files)} tracked Markdown file(s) have zero broken local links")
+        print(f"PASS: {len(doc_files)} tracked Markdown file(s) have zero broken local links or anchors")
     return not broken
 
 
