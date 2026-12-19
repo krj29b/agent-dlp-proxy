@@ -46,6 +46,24 @@ NIP_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(\d{10}|\d{3}-\d{2}-\d{2}-\d{3}|\d{3}-\d{3}-\d{2}-\d{2})(?![A-Za-z0-9_])"
 )
 NIP_CONTEXT = re.compile(r"(?i)\b(?:nip|vat|tax|podat|regon|faktura|invoice)\b")
+US_SSN_PATTERN = re.compile(r"(?<![A-Za-z0-9_-])(\d{3}-\d{2}-\d{4})(?![A-Za-z0-9_-])")
+US_ITIN_CONTEXT = re.compile(r"(?i)\b(?:itin|ssn|social[ \t]+security|taxpayer|tax[ \t]*id|tin|podat\w*)\b")
+US_ITIN_GROUPS = frozenset({
+    *range(50, 66), *range(70, 89), *range(90, 93), *range(94, 100),
+})
+US_EIN_PATTERN = re.compile(r"(?<![A-Za-z0-9_-])(\d{2}-\d{7})(?![A-Za-z0-9_-])")
+US_EIN_CONTEXT = re.compile(r"(?i)\b(?:ein|fein|employer[ \t]+id(?:entification)?|tax[ \t]*id|tin|podat\w*|nip)\b")
+US_EIN_PREFIXES = frozenset({
+    *range(1, 7), *range(10, 17), *range(20, 28), *range(30, 40), *range(40, 49),
+    *range(50, 60), *range(60, 69), *range(71, 78), *range(80, 89), *range(90, 96), 98, 99,
+})
+US_ABA_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(\d{9})(?![A-Za-z0-9_])")
+US_ABA_CONTEXT = re.compile(r"(?i)\b(?:aba|routing|rtn|transit|ach|wire|bank|konto)\b")
+US_ABA_PREFIXES = frozenset({*range(13), *range(21, 33), *range(61, 73), 80})
+PL_ID_CARD_PATTERN = re.compile(r"(?<![A-Za-z0-9_])([A-Z]{3}[ -]?\d{6})(?![A-Za-z0-9_])")
+PL_ID_CARD_CONTEXT = re.compile(
+    r"(?i)\b(?:dow[oó]d\w*|osobist\w*|dokument\w*|seria|id[ \t]+card|identity[ \t]+(?:card|document)|licen[cs]e)\b"
+)
 INTL_PHONE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9+])(\+[1-9]\d{0,2}[ \t.-]?(?:\(\d{1,4}\)[ \t.-]?)?\d{2,4}(?:[ \t.-]?\d{2,4}){1,3})(?![A-Za-z0-9])"
 )
@@ -193,6 +211,36 @@ def _valid_nip(digits: str) -> bool:
     return rem != 10 and rem == int(digits[9])
 
 
+def _classify_us_ssn(raw: str) -> str | None:
+    area = int(raw[:3])
+    group = int(raw[4:6])
+    serial = int(raw[7:11])
+    if group == 0 or serial == 0 or area in {0, 666}:
+        return None
+    if area < 900:
+        return "US_SSN"
+    return "US_ITIN" if group in US_ITIN_GROUPS else None
+
+
+def _valid_us_ein(raw: str) -> bool:
+    return int(raw[:2]) in US_EIN_PREFIXES and raw[3:] != "0000000"
+
+
+def _valid_us_aba(digits: str) -> bool:
+    if int(digits[:2]) not in US_ABA_PREFIXES:
+        return False
+    nums = [int(ch) for ch in digits]
+    checksum = 3 * (nums[0] + nums[3] + nums[6]) + 7 * (nums[1] + nums[4] + nums[7]) + nums[2] + nums[5] + nums[8]
+    return checksum % 10 == 0
+
+
+def _valid_pl_id_card(raw: str) -> bool:
+    compact = raw.replace(" ", "").replace("-", "")
+    weights = (7, 3, 1, 9, 7, 3, 1, 7, 3)
+    values = [ord(ch) - 55 if ch.isalpha() else int(ch) for ch in compact]
+    return sum(val * weight for val, weight in zip(values, weights, strict=True)) % 10 == 0
+
+
 def _scan_ibans(text: str) -> list[Span]:
     return [
         Span(match.start(1), match.end(1), "IBAN_CODE", PRIO_PII, 1.0)
@@ -229,6 +277,61 @@ def _scan_nips(text: str) -> list[Span]:
             if not NIP_CONTEXT.search(window):
                 continue
         spans.append(Span(match.start(1), match.end(1), "NIP", PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_us_ssns(text: str) -> list[Span]:
+    if "-" not in text:
+        return []
+    spans: list[Span] = []
+    for match in US_SSN_PATTERN.finditer(text):
+        kind = _classify_us_ssn(match.group(1))
+        if kind is None:
+            continue
+        if kind == "US_ITIN":
+            window = text[max(0, match.start() - 40):match.end() + 24]
+            if not US_ITIN_CONTEXT.search(window):
+                continue
+        spans.append(Span(match.start(1), match.end(1), kind, PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_us_eins(text: str) -> list[Span]:
+    if "-" not in text or not US_EIN_CONTEXT.search(text):
+        return []
+    spans: list[Span] = []
+    for match in US_EIN_PATTERN.finditer(text):
+        if not _valid_us_ein(match.group(1)):
+            continue
+        window = text[max(0, match.start() - 48):match.end() + 24]
+        if US_EIN_CONTEXT.search(window):
+            spans.append(Span(match.start(1), match.end(1), "US_EIN", PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_us_abas(text: str) -> list[Span]:
+    if not US_ABA_CONTEXT.search(text):
+        return []
+    spans: list[Span] = []
+    for match in US_ABA_PATTERN.finditer(text):
+        if not _valid_us_aba(match.group(1)):
+            continue
+        window = text[max(0, match.start() - 40):match.end() + 24]
+        if US_ABA_CONTEXT.search(window):
+            spans.append(Span(match.start(1), match.end(1), "US_ABA_ROUTING", PRIO_PII, 1.0))
+    return spans
+
+
+def _scan_pl_id_cards(text: str) -> list[Span]:
+    if not PL_ID_CARD_CONTEXT.search(text):
+        return []
+    spans: list[Span] = []
+    for match in PL_ID_CARD_PATTERN.finditer(text):
+        if not _valid_pl_id_card(match.group(1)):
+            continue
+        window = text[max(0, match.start() - 48):match.end() + 24]
+        if PL_ID_CARD_CONTEXT.search(window):
+            spans.append(Span(match.start(1), match.end(1), "PL_ID_CARD", PRIO_PII, 1.0))
     return spans
 
 
@@ -270,6 +373,10 @@ def scan_pii(text: str, policy: Policy) -> list[Span]:
         *_scan_cards(text),
         *_scan_pesels(text),
         *_scan_nips(text),
+        *_scan_us_ssns(text),
+        *_scan_us_eins(text),
+        *_scan_us_abas(text),
+        *_scan_pl_id_cards(text),
         *_scan_phones(text),
     ]
     if "sp." in text.lower():
