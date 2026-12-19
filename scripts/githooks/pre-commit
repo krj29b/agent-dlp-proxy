@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opt-in pre-commit hook. Enable with: git config core.hooksPath .githooks
+# Opt-in pre-commit hook. Enable with: git config core.hooksPath scripts/githooks
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
@@ -10,7 +10,7 @@ if [[ -x .venvs/quality/Scripts/python.exe ]]; then
     python=.venvs/quality/Scripts/python.exe
 fi
 if [[ ! -x $python ]]; then
-    printf 'pre-commit: %s is missing. Create .venvs/quality as described in CONTRIBUTING.md.\n' "$python" >&2
+    printf 'pre-commit: %s is missing. Create .venvs/quality as described in .github/CONTRIBUTING.md.\n' "$python" >&2
     exit 1
 fi
 

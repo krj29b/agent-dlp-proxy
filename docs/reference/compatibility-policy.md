@@ -11,7 +11,7 @@ This policy applies to `agent-dlp-proxy` 0.9.x and is versioned with the reposit
 | **Operator-owned** | Configured and maintained by the operator. The project validates the input and enforces its safety limits, but does not verify behavior against third-party services. |
 | **Excluded** | Not part of the release. The project rejects it where possible or documents that it is unprotected. |
 
-Only the latest release receives fixes. Security fixes follow [SECURITY.md](../../SECURITY.md).
+Only the latest release receives fixes. Security fixes follow [SECURITY.md](../../.github/SECURITY.md).
 
 ## Support matrix
 

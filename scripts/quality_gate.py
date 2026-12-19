@@ -279,7 +279,7 @@ def _run_shellcheck(shellcheck: str) -> bool:
         for base in (ROOT, ROOT / "scripts", ROOT / "tests", ROOT / "tests" / "docker")
         for path in base.glob("*.sh")
     )
-    scripts += sorted(str(path.relative_to(ROOT)) for path in (ROOT / ".githooks").glob("*") if path.is_file())
+    scripts += sorted(str(path.relative_to(ROOT)) for path in (ROOT / "scripts" / "githooks").glob("*") if path.is_file())
     if not scripts:
         print("PASS: no shell scripts found")
         return True
@@ -366,7 +366,8 @@ def _run_branch_coverage() -> bool:
         print("Runtime .venvs/runtime not found; cannot run coverage.", file=sys.stderr)
         return False
     quality_site = sysconfig.get_path("purelib")
-    cov_file = ROOT / ".coverage.quality-gate"
+    cov_file = ROOT / ".build" / ".coverage.quality-gate"
+    cov_file.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
     extra_paths = [quality_site, str(ROOT / "src")]
@@ -439,7 +440,11 @@ def check_import_boundaries() -> bool:
 def check_doc_links() -> bool:
     print("\n[Docs] Local Markdown link integrity", flush=True)
     doc_files = [
-        *(ROOT / name for name in ("README.md", "SECURITY.md", "AGENTS.md", "CONTRIBUTING.md") if (ROOT / name).is_file()),
+        *(
+            ROOT / name
+            for name in ("README.md", "AGENTS.md", ".github/SECURITY.md", ".github/CONTRIBUTING.md")
+            if (ROOT / name).is_file()
+        ),
         *sorted((ROOT / "docs").rglob("*.md")),
         *sorted((ROOT / "skills").rglob("*.md")),
     ]

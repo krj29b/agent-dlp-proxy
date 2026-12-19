@@ -4,7 +4,7 @@
 
 1. End active agent sessions and run `agent-dlp stop`. Confirm `agent-dlp status --json` reports `STOPPED`. Keep agents stopped until the intended protection is verified again.
 2. Record the affected release, mode, routes, and approximate time window. Keep evidence in restricted local storage. Exclude credentials, CA private keys, policy values, raw payloads, and restoration mappings from reports and attachments. Use a clean machine for recovery if the original machine or account was compromised.
-3. If credentials may have reached an unintended recipient, revoke or rotate them through the issuing provider. Review the provider's access logs and any affected organization accounts. Rotating the interception CA addresses TLS trust, while provider-side revocation addresses exposed API credentials. [Private reporting](../../SECURITY.md#reporting-a-vulnerability)
+3. If credentials may have reached an unintended recipient, revoke or rotate them through the issuing provider. Review the provider's access logs and any affected organization accounts. Rotating the interception CA addresses TLS trust, while provider-side revocation addresses exposed API credentials. [Private reporting](../../.github/SECURITY.md#reporting-a-vulnerability)
 
 ## Rotate the interception CA
 

@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for helping improve `agent-dlp-proxy`. This guide covers everything needed to set up a checkout, make a change, and get a pull request merged. [AGENTS.md](AGENTS.md) holds the same rules in the form used by coding agents, including the exception register.
+Thank you for helping improve `agent-dlp-proxy`. This guide covers everything needed to set up a checkout, make a change, and get a pull request merged. [AGENTS.md](../AGENTS.md) holds the same rules in the form used by coding agents, including the exception register.
 
 ## Ground rules
 
@@ -35,14 +35,14 @@ uv venv --python 3.12 .venvs/quality
 uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/quality/bin/python constraints/quality.txt
 ```
 
-On Windows, replace `bin/python` with `Scripts/python.exe` in every command in this guide. The manual runtime setup is described in the [installation guide](docs/guides/getting-started.md#installation-from-scratch).
+On Windows, replace `bin/python` with `Scripts/python.exe` in every command in this guide. The manual runtime setup is described in the [installation guide](../docs/guides/getting-started.md#installation-from-scratch).
 
 ### Optional pre-commit hook
 
 The repository includes an opt-in hook that runs the quality gate before each commit:
 
 ```bash
-git config core.hooksPath .githooks
+git config core.hooksPath scripts/githooks
 ```
 
 The hook checks the working tree, including unstaged edits. Disable it with `git config --unset core.hooksPath`.
@@ -52,10 +52,10 @@ On Windows, set `git config core.autocrlf false` in this checkout. Otherwise Git
 ## Make a change
 
 1. Cut a short-lived branch from an up-to-date `main`: `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `test/<topic>`, or `chore/<topic>`. `main` is protected and accepts changes only through pull requests.
-2. Write typed Python 3.12+ code that follows the conventions in [AGENTS.md](AGENTS.md#code-conventions). Keep cyclomatic complexity at 10 or below and leave no dead code. The default DLP layers in `src/agent_dlp/dlp/` (excluding `src/agent_dlp/dlp/prose.py`) use only the standard library.
+2. Write typed Python 3.12+ code that follows the conventions in [AGENTS.md](../AGENTS.md#code-conventions). Keep cyclomatic complexity at 10 or below and leave no dead code. The default DLP layers in `src/agent_dlp/dlp/` (excluding `src/agent_dlp/dlp/prose.py`) use only the standard library.
 3. Never log, persist, or print raw secret values. Keep placeholder restoration scoped to the request that created the mapping.
 4. Add tests with the change. Detector or route changes need canary round-trip, clean-code false-positive, and ReDoS latency tests in `tests/test_dlp.py`.
-5. Before trying a non-obvious workaround, check [DEAD_ENDS.md](DEAD_ENDS.md). Record any approach you abandon there.
+5. Before trying a non-obvious workaround, check [dead-ends.md](../docs/development/dead-ends.md). Record any approach you abandon there.
 
 ## Test and check
 
@@ -67,11 +67,11 @@ On Windows, set `git config core.autocrlf false` in this checkout. Otherwise Git
 bash tests/docker/run.sh all                                   # optional Linux parity, integration, and hermetic E2E in Docker
 ```
 
-See [dockerized tests](docs/development/dockerized-tests.md) for individual Docker targets (`clean-install`, `integration`, `e2e`, and opt-in offline `prose`).
+See [dockerized tests](../docs/development/dockerized-tests.md) for individual Docker targets (`clean-install`, `integration`, `e2e`, and opt-in offline `prose`).
 
-The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `scripts/quality_gate.py --audit` to also audit the installed runtimes with `pip-audit` and scan Git history reachable from `HEAD` and staged changes when Gitleaks is on PATH. CI scans the pull request commit range with a checksum-pinned Gitleaks binary and redacted output. Keep any [scanner allowlist](.gitleaks.toml) entry limited to an exact synthetic value, fixture path, and rule. Revoke a detected real credential through its issuing provider and report it privately. [Security policy](SECURITY.md)
+The quality gate runs `unref`, Ruff, Radon, Pyright, ShellCheck, branch coverage, the import boundary check, local Markdown link checks, the exception register sync, and repository hygiene checks. Run `scripts/quality_gate.py --audit` to also audit the installed runtimes with `pip-audit` and scan Git history reachable from `HEAD` and staged changes when Gitleaks is on PATH. CI scans the pull request commit range with a checksum-pinned Gitleaks binary and redacted output. Keep any [scanner allowlist](../.gitleaks.toml) entry limited to an exact synthetic value, fixture path, and rule. Revoke a detected real credential through its issuing provider and report it privately. [Security policy](SECURITY.md)
 
-Suppressions such as `# noqa`, `# type: ignore`, and `# unref: ignore` must be listed in the [AGENTS.md exception register](AGENTS.md#exception-register) in the same commit, with the tool, rule, exact scope, and rationale. The gate fails if the register and the code disagree.
+Suppressions such as `# noqa`, `# type: ignore`, and `# unref: ignore` must be listed in the [AGENTS.md exception register](../AGENTS.md#exception-register) in the same commit, with the tool, rule, exact scope, and rationale. The gate fails if the register and the code disagree.
 
 ## Commit messages
 
@@ -99,9 +99,9 @@ Record durable architecture decisions as numbered ADRs in `docs/development/adr/
 
 ## Dependencies and licenses
 
-Runtime dependencies are pinned exactly in `pyproject.toml` and hash-locked in `constraints/`. Regenerate the locks with `bash scripts/compile-locks.sh update` after changing a pin, and follow the [dependency audit](docs/security/dependency-audit.md) process. A new runtime dependency must use a license accepted by `scripts/check-licenses.py`. Adding a license label to that list needs maintainer review in the pull request. See [third-party licenses](docs/security/dependency-audit.md#third-party-licenses-and-attribution) for distribution obligations.
+Runtime dependencies are pinned exactly in `pyproject.toml` and hash-locked in `constraints/`. Regenerate the locks with `bash scripts/compile-locks.sh update` after changing a pin, and follow the [dependency audit](../docs/security/dependency-audit.md) process. A new runtime dependency must use a license accepted by `scripts/check-licenses.py`. Adding a license label to that list needs maintainer review in the pull request. See [third-party licenses](../docs/security/dependency-audit.md#third-party-licenses-and-attribution) for distribution obligations.
 
-By contributing, you agree that your contributions are licensed under the project's [MIT License](LICENSE).
+By contributing, you agree that your contributions are licensed under the project's [MIT License](../LICENSE).
 
 ## Review and maintainership
 

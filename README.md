@@ -101,7 +101,7 @@ This tool reduces accidental disclosure; it is not network-wide DLP or a guarant
 - `agent-dlp stats` reports expected mapping misses when a response echoes a recently evicted placeholder from its active scope. The placeholder stays in the response. Re-send the original input in the active session to recreate the mapping, or start a fresh conversation. The in-memory diagnostic history holds up to 256 evicted placeholders of up to 128 bytes per scope for up to one hour. Removing the scope or restarting clears that history along with the mappings.
 - The optional prose NER profile is excluded from the qualified release. See [dependency audit](docs/security/dependency-audit.md).
 
-Read the [threat model](docs/security/threat-model.md) for the authoritative trust boundary, [protocol qualification](docs/qualification/protocol-compatibility.md) for test evidence, and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+Read the [threat model](docs/security/threat-model.md) for the authoritative trust boundary, [protocol qualification](docs/qualification/protocol-compatibility.md) for test evidence, and [SECURITY.md](.github/SECURITY.md) for private vulnerability reporting.
 
 ## Documentation
 
@@ -117,4 +117,4 @@ See the [complete documentation index](docs/README.md).
 
 ## Contributing and license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, tests and required quality gates. The code is licensed under the [MIT License](LICENSE). Third-party optional model licenses are described in [detection scope](docs/security/detection.md#optional-model-licenses).
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for development setup, tests and required quality gates. The code is licensed under the [MIT License](LICENSE). Third-party optional model licenses are described in [detection scope](docs/security/detection.md#optional-model-licenses).

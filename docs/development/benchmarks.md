@@ -25,4 +25,4 @@ The [performance regression qualification guide](../qualification/performance-re
 
 ## Local tests
 
-For the current test commands and quality gate, see [Contributing](../../CONTRIBUTING.md#test-and-check) and [targeted testing](test-impact-map.md).
+For the current test commands and quality gate, see [Contributing](../../.github/CONTRIBUTING.md#test-and-check) and [targeted testing](test-impact-map.md).
