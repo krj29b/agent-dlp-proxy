@@ -30,6 +30,12 @@ The compact Codex export recorded tool calls even when the runtime rejected shel
 
 The same controlled session was analyzed twice, first with only the projected notifications and again with the independent metadata. The first analysis correctly reported insufficient evidence. Only the second could identify repeated failures and reads. An empty finding list from an unsupported source must not be interpreted as a clean session.
 
+## Independent edit-cycle review
+
+The [independent evaluation](evidence/2026-12-19/independent-edit-cycles.md) crossed two local models with new text and interval tasks. Five eligible sequences were correctly left unflagged. No qualifying positive occurred, so the model trials cannot establish edit-cycle precision or recall. The unchanged-state detector separately identified three groups of six failed checks without an edit.
+
+In the controlled enumeration, intermediate improvements could be undone before the next visible check, and editing then restoring an extra resource could hide a cycle. Keep the finding scoped to the visible checks. Use independent tests to establish progress and task success.
+
 ## Delivery and privacy
 
 The instrumented client completed all six reads with a stalled sink and again with an unavailable sink. All 12 submissions were lost. Hook engine decisions and forwarding counts matched the collection-disabled baseline. No discarded marker appeared in the projections or the 12 reports. The analysis process opened no temporary files for writing during projection or rendering.
@@ -41,7 +47,7 @@ These results qualify the isolated test client only. A complete turn can coexist
 1. Recheck execution under each additional runtime and sandbox policy. Verify any native hook under its normal trust settings.
 2. Verify that a real tool can supply the required identities and distinguish verification reads, retries and changes in state or context. Keep missing observations unknown.
 3. Repeat delivery and privacy checks for any deployed collector, including its queue limits, loss accounting and native temporary files.
-4. Review naturally flagged examples alongside unflagged actions across more tasks and models before changing thresholds. The initial autonomous trials covered unflagged actions only.
+4. Review naturally occurring edit-cycle positives on additional tasks before changing thresholds. The independent model trials supplied positive examples for unchanged-state retries only.
 
 ## Retention
 
