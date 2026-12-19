@@ -270,7 +270,7 @@ jobs:
       - name: Install deployed runtimes
         run: |
           uv venv --python 3.12 .venvs/runtime
-          uv venv --python 3.11 .venvs/headroom
+          uv venv --python 3.12 .venvs/headroom
           uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/runtime/bin/python constraints/dlp.txt
           uv pip install --offline --no-deps --python .venvs/runtime/bin/python -e .
           uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/headroom/bin/python constraints/headroom.txt
@@ -306,7 +306,7 @@ jobs:
         run: |
           git rev-parse HEAD
           uv venv --python 3.12 .venvs/runtime
-          uv venv --python 3.11 .venvs/headroom
+          uv venv --python 3.12 .venvs/headroom
           uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/runtime/${{ matrix.python }} constraints/dlp.txt
           uv pip install --offline --no-deps --python .venvs/runtime/${{ matrix.python }} -e .
           uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/headroom/${{ matrix.python }} constraints/headroom.txt
@@ -330,7 +330,7 @@ jobs:
             python: '3.12'
           - profile: headroom
             environment: .venvs/headroom
-            python: '3.11'
+            python: '3.12'
     env:
       AUDIT_PROFILE: ${{ matrix.profile }}
       AUDIT_RUNTIME: ${{ matrix.environment }}

@@ -33,7 +33,7 @@ The [CI workflow](../../.github/workflows/ci.yml) lists these jobs. See the [ins
 | Component | Supported version | Notes |
 | --- | --- | --- |
 | DLP runtime (`.venvs/runtime`) | CPython 3.12 (managed by `uv`) | `requires-python = ">=3.12"`. CI and the installer use 3.12. Later 3.x versions are best effort until CI adopts them. |
-| Headroom runtime (`.venvs/headroom`) | CPython 3.11 (managed by `uv`) | Required in `combined` and `compression-only` modes. Not used in `dlp-only` mode. |
+| Headroom runtime (`.venvs/headroom`) | CPython 3.12 (managed by `uv`) | Required in `combined` and `compression-only` modes. Not used in `dlp-only` mode. |
 | Quality tools (`.venvs/quality`) | CPython 3.12 | Contributor tooling only |
 | `mitmproxy` | `12.3.2` | Exact pin in `pyproject.toml` and the hash-locked `constraints/dlp.txt` |
 | `headroom-ai[proxy]` | `0.45.0` | Exact pin in the `headroom` dependency group and `constraints/headroom.txt` |

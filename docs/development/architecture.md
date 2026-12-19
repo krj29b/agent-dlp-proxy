@@ -22,7 +22,7 @@ flowchart LR
             SSE["JSON / SSE Restorer (dlp/sse.py)"]
             Stats["DLPStats (logs/dlp-stats.json)"]
         end
-        subgraph Headroom["Headroom Backends (.venvs/headroom, Python 3.11)"]
+        subgraph Headroom["Headroom Backends (.venvs/headroom, Python 3.12)"]
             HAnth["Anthropic :8781"]
             HOpen["OpenAI :8782"]
             HGoog["Google :8783"]
@@ -58,7 +58,7 @@ flowchart LR
 | Environment | Python | Purpose |
 | --- | --- | --- |
 | `.venvs/runtime` | 3.12+ | `agent-dlp` CLI, `src/agent_dlp/stack/manager.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
-| `.venvs/headroom` | 3.11 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
+| `.venvs/headroom` | 3.12 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
 | `.venvs/quality` | 3.12+ | Development and pre-commit checks (`scripts/quality_gate.py`, Ruff, Pyright, Radon, unref, coverage, import/link checks; see [ADR-004](adr/ADR-004-quality-gate-tier1.md)). |
 
 ---
