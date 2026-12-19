@@ -25,12 +25,22 @@ class TestPlan:
     fallback: str = ""
 
 
+def _git_env() -> dict[str, str] | None:
+    if os.name != "nt":
+        return None
+    env = dict(os.environ)
+    for key in ("MSYS", "CYGWIN"):
+        existing = env.get(key, "").strip()
+        env[key] = f"{existing} noglob".strip()
+    return env
+
+
 def _git(root: Path, *args: str) -> bytes:
     executable = which("git")
     if executable is None:
         raise FileNotFoundError("Git executable not found")
     result = subprocess.run(  # noqa: S603
-        [str(Path(executable).resolve()), *args], cwd=root, capture_output=True, check=False,
+        [str(Path(executable).resolve()), *args], cwd=root, env=_git_env(), capture_output=True, check=False,
     )
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace").strip() or f"Git exited {result.returncode}")
