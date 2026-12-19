@@ -6437,10 +6437,28 @@ class RepositoryToolTests(unittest.TestCase):
                 select_tests.changed_paths(root, "HEAD~1"),
                 {"old.py", "new.py", "staged.py", "unstaged.py", "untracked file.py"},
             )
+            with patch.dict(os.environ, {"MSYS": "glob", "CYGWIN": "glob"}):
+                self.assertEqual(
+                    select_tests.changed_paths(root, "HEAD~1"),
+                    {"old.py", "new.py", "staged.py", "unstaged.py", "untracked file.py"},
+                )
             plan = select_tests.build_plan(root, root / "missing.toml", "invalid-ref")
             self.assertIn("Git change detection failed", plan.fallback)
             plan = select_tests.build_plan(root, root / "missing.toml", None)
             self.assertIn("impact mapping unavailable", plan.fallback)
+
+    def test_git_env_disables_msys_and_cygwin_globbing_on_windows(self) -> None:
+        with patch.object(select_tests.os, "name", "posix"):
+            self.assertIsNone(select_tests._git_env())
+        with (
+            patch.object(select_tests.os, "name", "nt"),
+            patch.dict(os.environ, {"MSYS": "winsymlinks:nativestrict", "CYGWIN": ""}, clear=True),
+        ):
+            env = select_tests._git_env()
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(env["MSYS"], "winsymlinks:nativestrict noglob")
+        self.assertEqual(env["CYGWIN"], "noglob")
 
     def test_dry_run_and_failure_propagation(self) -> None:
         with patch.object(select_tests.subprocess, "run", return_value=SimpleNamespace(returncode=7)) as child:
