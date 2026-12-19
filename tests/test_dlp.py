@@ -6332,21 +6332,35 @@ class QualityGateTests(unittest.TestCase):
                 self.assertFalse(quality_gate.check_exception_register(["sample.py"], root=root, per_file_ignores={}))
             self.assertIn("STALE in AGENTS.md: ruff S603 in sample.py", stale_out.getvalue())
 
-        entry = quality_gate.GATE_CONFIG["audit_exceptions"][0]
-        expires = date.fromisoformat(str(entry["expires"]))
-        expected_ids = [str(item) for item in entry["ids"]]
-        with redirect_stderr(active_err := StringIO()):
-            self.assertEqual(quality_gate._active_audit_ignores(".venvs/runtime", today=expires - timedelta(days=30)), expected_ids)
-        self.assertEqual(active_err.getvalue(), "")
+        expires = date(2027, 3, 31)
+        expected_ids = ["CVE-2026-000001"]
+        fixture_exceptions = [
+            {
+                "runtime": ".venvs/runtime",
+                "package": "example",
+                "expires": expires.isoformat(),
+                "ids": expected_ids,
+            }
+        ]
+        with patch.dict(quality_gate.GATE_CONFIG, {"audit_exceptions": fixture_exceptions}):
+            with redirect_stderr(active_err := StringIO()):
+                self.assertEqual(
+                    quality_gate._active_audit_ignores(".venvs/runtime", today=expires - timedelta(days=30)),
+                    expected_ids,
+                )
+            self.assertEqual(active_err.getvalue(), "")
 
-        with redirect_stderr(warn_err := StringIO()):
-            self.assertEqual(quality_gate._active_audit_ignores(".venvs/runtime", today=expires - timedelta(days=7)), expected_ids)
-        self.assertIn("WARN: pip-audit exception for .venvs/runtime", warn_err.getvalue())
-        self.assertIn("7 day(s) left", warn_err.getvalue())
+            with redirect_stderr(warn_err := StringIO()):
+                self.assertEqual(
+                    quality_gate._active_audit_ignores(".venvs/runtime", today=expires - timedelta(days=7)),
+                    expected_ids,
+                )
+            self.assertIn("WARN: pip-audit exception for .venvs/runtime", warn_err.getvalue())
+            self.assertIn("7 day(s) left", warn_err.getvalue())
 
-        with redirect_stderr(exp_err := StringIO()):
-            self.assertIsNone(quality_gate._active_audit_ignores(".venvs/runtime", today=expires + timedelta(days=1)))
-        self.assertIn("FAIL: expired pip-audit exception for .venvs/runtime", exp_err.getvalue())
+            with redirect_stderr(exp_err := StringIO()):
+                self.assertIsNone(quality_gate._active_audit_ignores(".venvs/runtime", today=expires + timedelta(days=1)))
+            self.assertIn("FAIL: expired pip-audit exception for .venvs/runtime", exp_err.getvalue())
 
 
 class RepositoryToolTests(unittest.TestCase):
