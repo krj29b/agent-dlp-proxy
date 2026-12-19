@@ -24,6 +24,7 @@
 | scripts/repo_map.py, scripts/select_tests.py | Symbol locations and test planning |
 | scripts/quality_gate.py | Full local quality gate |
 | benchmarks/ | Accuracy, fidelity and performance |
+| benchmarks/session_analysis.py, session_schema.py, behavioral_metrics.py | [Offline session reports and replay](../guides/session-analysis.md) |
 
 ## Documentation routing
 
