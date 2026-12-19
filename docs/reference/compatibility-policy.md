@@ -1,6 +1,6 @@
 # Compatibility, support, and deprecation policy
 
-This policy applies to `agent-dlp-proxy` 0.8.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
+This policy applies to `agent-dlp-proxy` 0.9.x and is versioned with the repository. It defines what each release supports, what operators own, and how breaking changes are announced. The [release versioning rules](release-verification.md#what-a-version-change-means) define which version increment a change requires. This document defines the support scope and the notice given before removal.
 
 ## Support levels
 
