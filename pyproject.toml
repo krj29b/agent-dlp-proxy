@@ -17,7 +17,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
-    "mitmproxy==12.3.1",
+    "mitmproxy==12.3.2",
     "psutil==7.2.2",
     "certifi==2026.11.20",
 ]
@@ -89,16 +89,3 @@ core_branch_coverage = 85
 shellcheck_severity = "warning"
 required_gitignore = ["dlp-policy.toml", "ca-bundle.pem", "logs/", ".mitmproxy/"]
 audited_runtimes = [".venvs/runtime", ".venvs/headroom"]
-
-[[tool.quality-gate.audit_exceptions]]
-runtime = ".venvs/runtime"
-package = "tornado"
-expires = "2027-03-31"
-owner = "Maintainer"
-ids = [
-    "CVE-2026-116577",
-    "CVE-2026-115927",
-    "CVE-2026-116578",
-    "CVE-2026-126347",
-]
-rationale = "mitmproxy==12.3.1 caps tornado<=6.5.10; agent-dlp-proxy runs mitmdump only (never mitmweb), so tornado is not imported at runtime."
