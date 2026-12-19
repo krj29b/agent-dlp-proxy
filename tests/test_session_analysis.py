@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from benchmarks import session_analysis, session_schema
+from benchmarks import edit_cycle_review, session_analysis, session_schema
 from benchmarks.behavioral_metrics import dead_ends, repeated_reads
 from benchmarks.session_schema import Row, replay
 
@@ -27,6 +27,25 @@ def _cycle_rows() -> list[Row]:
 
 
 class SessionAnalysisTests(unittest.TestCase):
+    def test_controlled_edit_cycle_review(self) -> None:
+        # Two broken slug implementations fail identical cases. The third fixes them.
+        a, b, fixed = (1, 0, 0), (1, 0, 1), (1, 0, 2)
+        paths = {
+            "tp": [a, b, a],
+            "tn": [a, fixed, b],
+            "fp": [a, fixed, a, b, a],
+            "fn": [a, b, (0, 0, 1), b, a],
+            "excluded": [a, b, fixed, a, b],
+        }
+        for expected, path in paths.items():
+            with self.subTest(expected=expected):
+                self.assertEqual(edit_cycle_review.classify("text", path), expected)
+        with self.assertRaises(ValueError):
+            edit_cycle_review.classify("text", [a, a, b])
+        with self.assertRaises(ValueError):
+            edit_cycle_review.classify("text", [a, (1, 0, -1), b])
+        self.assertEqual(edit_cycle_review.score("interval", 1)["tn"], 27 * 6 * 6)
+
     def invoke(self, *args: str, code: int = 0) -> str:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):

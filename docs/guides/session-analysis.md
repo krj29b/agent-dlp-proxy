@@ -65,6 +65,11 @@ Zero comparisons means the evidence was insufficient. A finding identifies
 unchanged test outcomes. Inspect the changes before deciding whether work was
 wasted. A useful refactor can leave the same tests failing.
 
+The [independent review](../qualification/evidence/2026-12-19/independent-edit-cycles.md)
+shows two limits of this evidence. Progress can happen and be undone between
+visible checks. Editing and restoring an extra file can also break the match.
+Run `python -m benchmarks.edit_cycle_review` to reproduce the controlled scores offline.
+
 ## Opt-in Codex export
 
 For a consented, isolated synthetic session, feed a single ephemeral Codex JSON
