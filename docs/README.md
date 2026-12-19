@@ -38,6 +38,7 @@ Choose a guide for a task, a reference for a contract, or a qualification record
 
 - [P0 Security and Correctness Qualification (`STAB-05`)](qualification/p0-requirements.md)
 - [P1 installation and lifecycle qualification](qualification/p1-qualification.md)
+- [Agent self-analysis qualification](qualification/agent-self-analysis.md)
 - [Performance regression qualification](qualification/performance-regressions.md)
 - [Provider protocol compatibility](qualification/protocol-compatibility.md)
 - [Release Baseline Qualification Evidence (`v0.2.0`)](qualification/release-evidence.md)

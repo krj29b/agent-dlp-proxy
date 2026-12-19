@@ -35,6 +35,75 @@ Identical normalized completions deduplicate. Conflicting IDs or sequences fail 
 
 The example yields four failures followed by recovery at E5 and two repeated reads totaling 800 measured tokens. A changed state between two pairs of failures suppresses the finding. Missing revisions can hide genuine repeats. A justified reread without a verification label can be flagged.
 
+## Opt-in Codex export
+
+For a consented, isolated synthetic session, feed a single ephemeral Codex JSON
+stream directly to the exporter. Prepare a private local directory first.
+The example assumes the model provider and workspace are already isolated.
+The exporter does not configure Codex, the provider, hooks or the proxy.
+
+```sh
+codex exec --ephemeral --json --sandbox read-only "Check the synthetic fixture" | python -m benchmarks.codex_completions --collect --output .build/private/tools.jsonl
+python -m benchmarks.session_analysis retrospective --tools .build/private/tools.jsonl --format md
+```
+
+Keep stderr separate and check both process statuses. Avoid teeing or saving
+the raw stream. The exporter waits for EOF before writing a new file and
+refuses overwrites. It rejects malformed JSON, multiple thread starts,
+conflicting projections, empty exports and streams over 16 MiB or 20,000
+lines. For a post-run integration, pass an isolated in-memory binary stream
+to `benchmarks.codex_completions.collect`. Keep it outside forwarding and
+hook decisions. The CLI has no retention scheduler.
+
+Each export gets a fresh memory-only key. It projects thread and item IDs
+into opaque identifiers, deduplicates matching completions and assigns
+sequence numbers in observed order. These numbers cannot reveal upstream
+loss. In exec mode only the schema version, IDs, sequence, coarse tool family and outcome
+are exported. A valid prefix ending after a complete event can yield a
+partial report even when Codex exits unsuccessfully.
+
+Codex CLI 0.179.0 on Windows emitted compact `tool_call` items for shell
+attempts that the runtime blocked. Their outcomes remain unknown even if
+the turn completes. The alternate `command_execution` shape requires both
+a matching status and exit code for success or failure. That mapping has
+synthetic test coverage only. No command parsing, output inspection or
+turn-level token allocation is used. Neither shape supplies qualified
+state, timing, read span or context evidence for behavioral findings.
+
+### App-server notifications
+
+An existing [app-server client](https://developers.openai.com/codex/app-server/)
+can opt in by selecting the `thread/started` notification for one ephemeral
+thread followed by its `item/completed` notifications. Send these as UTF-8
+JSON lines to the exporter with `--source app-server --collect --output`
+or pass the in-memory stream to `collect(stream, app_server=True)`.
+The client must handle the bidirectional protocol and keep other messages
+out of this input. The exporter never connects to a server. Keep raw
+notifications in memory because they can include commands, paths and output.
+Avoid depending on the exporter for any reply to the server.
+
+This mode checks thread scope, keys item identities by turn, and converts
+`completedAtMs` to UTC. It projects only these two item types.
+
+| Item | Evidence used | Limit |
+|---|---|---|
+| `dynamicToolCall` | `completed` with boolean true or `failed` with boolean false | Describes the tool result. It cannot establish the enclosing task outcome. |
+| `commandExecution` | `completed` with exit code zero or `failed` with a positive exit code | Declined or inconsistent results stay unknown. A blocked attempt can be absent altogether. |
+
+Other items, including assistant text and compaction, produce no tool rows.
+Completion timestamps describe item lifecycles. No resource, state, failure,
+span, purpose or context IDs are inferred. Tool-specific instrumentation
+would need to establish those facts independently. Without them the
+behavioral reports remain partial. No raw fields or tool token estimates
+are copied into the replay.
+
+An ephemeral home and a loopback model URL alone cannot establish network
+isolation for background processes. For live qualification, verify the
+network boundary for the entire process tree before starting a session.
+Native [PostToolUse hooks](https://developers.openai.com/codex/hooks/) need
+separate trust review and can receive sensitive tool output. This exporter
+does not install or trust hooks.
+
 ## Privacy and limits
 
 Keep exports and reports under a private, access-controlled directory such as a private subdirectory of ignored `.build/`. Never store raw commands, prompts, tool output, credentials, mappings or reasoning in replay files. Delete files after review according to local retention requirements. Only synthetic examples belong in Git.
