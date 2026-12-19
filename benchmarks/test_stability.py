@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import benchmarks.property_fuzz as property_fuzz
 import benchmarks.stability as stability
 
 
@@ -56,6 +57,17 @@ class StabilitySuiteTests(unittest.TestCase):
         self.assertTrue(stability.run_addon_faults(cfg)["passed"])
         self.assertTrue(stability.run_log_churn()["passed"])
         self.assertTrue(stability.run_lifecycle_cycles(cfg)["passed"])
+
+    def test_property_fuzz_cli_passes_types_and_sse_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            out_dir = Path(folder)
+            with redirect_stdout(StringIO()):
+                rc = property_fuzz.main(["--seed", "42", "--cases", "25", "--output-dir", str(out_dir)])
+            self.assertEqual(rc, 0)
+            report = json.loads((out_dir / "property-fuzz-results.json").read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["types"]["cases"], 25)
+            self.assertEqual(report["sse"]["cases"], 25)
 
 
 if __name__ == "__main__":
