@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 from tempfile import NamedTemporaryFile
 
 
@@ -43,15 +44,23 @@ def _session_path(state_dir: Path, scope_id: str) -> Path | None:
 
 
 def _chmod_owner(path: Path, mode: int) -> None:
-    if os.name != "nt":
-        with suppress(OSError):
-            path.chmod(mode)
+    if os.name == "nt":
+        return
+    expected = stat.S_IFDIR if mode == 0o700 else stat.S_IFREG
+    before = path.lstat()
+    if before.st_uid != os.geteuid() or stat.S_IFMT(before.st_mode) != expected:
+        raise PermissionError("Unsafe session storage owner or file type")
+    with suppress(OSError):
+        path.chmod(mode)
+    after = path.lstat()
+    if after.st_uid != os.geteuid() or after.st_mode != expected | mode:
+        raise PermissionError("Session storage requires owner-only permissions")
 
 
 def create_session(state_dir: Path) -> SessionCredentials:
     """Create and persist a hashed local session record, returning bearer credentials."""
     directory = sessions_dir(state_dir)
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     _chmod_owner(directory, 0o700)
     scope_id = secrets.token_hex(16)
     token = secrets.token_urlsafe(24)

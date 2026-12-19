@@ -42,6 +42,14 @@ Scan reports contain categories, line numbers, counts, and fixed diagnostics. Sa
 - **Controlled failures & strict gating:** In `enforce` mode, malformed, oversized, deeply nested, or failing policy/scanner checks produce fixed safe denial wire responses without echoing raw payloads or exceptions. Crash/timeout fail-closed guarantees depend on the host runtime (verified via `onFailure: "block"` on `claude-code`; `--mode strict` is refused where unverified).
 - **Settings & metrics hygiene:** `agent-dlp hooks` commands reject symlink/reparse settings files, write JSON atomically (`0600`), omit existing user secrets/env entries from `--dry-run` output, and leave aggregate-only metrics (`--metrics-file`) disabled by default.
 
+Hook processes coordinate metrics updates through a persistent sibling lock file. A process skips an update if it cannot acquire the lock within one second. Metrics failures produce a generic warning and preserve the hook decision.
+
+The event log queue holds at most 1,024 entries and 1 MiB of encoded data. Writes use batches of up to 64 KiB. When the queue is full or an entry exceeds the batch limit, the proxy discards the new entry and increments `event_log_dropped` in DLP stats. Slow writes may finish after a flow ends.
+
+Body transformations remove obsolete digest headers and HTTP message signature fields. The proxy also removes strong response ETags. Streaming restoration clears these fields before sending headers because the final bytes are unknown. The proxy cannot re-sign transformed messages. Use a separate route for workflows requiring end-to-end signatures.
+
+On Unix, session creation requires owner-controlled session directories and records with modes `0700` and `0600` respectively. The proxy verifies ownership and modes even if a permission change fails.
+
 ## Local diagnostics and verification
 
 The stack writes service logs and DLP statistics locally. Service logs are opened afresh at launch and retain up to two 1 MiB segments per managed service after shutdown. The v2 statistics snapshot records session start time and elapsed seconds, in-flight flows, request outcomes, redaction categories, vault and span-cache counts, scanned bytes and latency, response restoration and fallback counts, and a policy summary containing a 12-character fingerprint prefix, term counts, and flags. The snapshot uses fixed route labels derived from built-in operation templates or static route metadata. Dynamic path segments, query strings, policy literals, raw sensitive values, cache digests, and restoration mappings are excluded.

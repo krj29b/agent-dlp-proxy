@@ -3,6 +3,7 @@
 import asyncio
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -39,6 +40,9 @@ ENDPOINTS: dict[str, tuple[re.Pattern[str], str]] = {
 }
 STATS_FILE = DEFAULT_CONFIG.stats_file
 MAX_EVENT_LOG_BYTES = 5 * 1024 * 1024
+MAX_PENDING_EVENTS = 1024
+MAX_PENDING_EVENT_BYTES = 1024 * 1024
+MAX_EVENT_BATCH_BYTES = 64 * 1024
 FLOW_EVENT_META = "agent_dlp_flow_event"
 MAX_RECENT_EVENTS = 15
 MAX_EVENT_TOKENS = 8
@@ -350,23 +354,34 @@ class EventLogWriter:
     def __init__(self, path: Path, *, max_bytes: int = MAX_EVENT_LOG_BYTES) -> None:
         self.path = path
         self.max_bytes = max(1, max_bytes)
-        self._pending: list[str] = []
+        self._pending: deque[bytes] = deque()
+        self._pending_bytes = 0
+        self._batch_limit = min(self.max_bytes, MAX_EVENT_BATCH_BYTES)
         self._warned = False
 
-    def enqueue(self, line: str) -> None:
-        self._pending.append(line)
+    def enqueue(self, line: str) -> bool:
+        entry = line.encode("utf-8")
+        if (len(entry) > self._batch_limit or len(self._pending) >= MAX_PENDING_EVENTS
+                or self._pending_bytes + len(entry) > MAX_PENDING_EVENT_BYTES):
+            return False
+        self._pending.append(entry)
+        self._pending_bytes += len(entry)
+        return True
 
-    def drain(self) -> list[str]:
-        if not self._pending:
-            return []
-        lines = self._pending
-        self._pending = []
+    def drain(self) -> list[bytes]:
+        lines: list[bytes] = []
+        size = 0
+        while self._pending and size + len(self._pending[0]) <= self._batch_limit:
+            entry = self._pending.popleft()
+            lines.append(entry)
+            size += len(entry)
+        self._pending_bytes -= size
         return lines
 
-    def write_lines(self, lines: Sequence[str]) -> None:
+    def write_lines(self, lines: Sequence[bytes]) -> None:
         if not lines:
             return
-        payload = "".join(lines).encode("utf-8")
+        payload = b"".join(lines)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.path.exists():
@@ -418,6 +433,7 @@ class DLPStats:
             "started_at": _utc_now_iso(),
             "uptime_seconds": 0,
             "in_flight": 0,
+            "event_log_dropped": 0,
             "requests": 0,
             "requests_with_redactions": 0,
             "rejected": 0,
@@ -583,13 +599,15 @@ class DLPStats:
         except Exception:
             self._warn_write_failure()
             return False
-        self._event_writer.enqueue(line)
+        if not self._event_writer.enqueue(line):
+            self.data["event_log_dropped"] += 1
+            return False
         self._generation += 1
         return True
 
     def _stage_snapshot_and_event(self, event: FlowEvent | None) -> bool:
-        snapshot_ok = self._stage_snapshot()
         event_ok = self._stage_event(event)
+        snapshot_ok = self._stage_snapshot()
         return snapshot_ok or event_ok
 
     def _take_pending(self) -> tuple[int, str] | None:
@@ -619,11 +637,26 @@ class DLPStats:
     def _flush_pending(self) -> None:
         with self._io_lock:
             self._flush_snapshot()
-            if self._event_writer is not None:
+            if self._event_writer is None:
+                return
+            with self.lock:
+                remaining = len(self._event_writer._pending)
+            while remaining > 0:
                 with self.lock:
                     lines = self._event_writer.drain()
-                if lines:
-                    self._event_writer.write_lines(lines)
+                remaining -= len(lines)
+                self._event_writer.write_lines(lines)
+
+    async def _flush_async(self) -> None:
+        if self._event_writer is None:
+            await asyncio.to_thread(self._flush_pending)
+            return
+        # Share a single writer under load. A slow disk must not stall flows.
+        if self._background_flush is not None and not self._background_flush.done():
+            return
+        self._schedule_flush()
+        if self._background_flush is not None:
+            await asyncio.wait((self._background_flush,), timeout=0.05)
 
     def reset(
         self,
@@ -658,7 +691,7 @@ class DLPStats:
             self._apply_request(mapping, endpoint=endpoint, client_http=client_http)
             staged = self._stage_snapshot()
         if staged:
-            await asyncio.to_thread(self._flush_pending)
+            await self._flush_async()
 
     def record_outcome(
         self, field: str, *, reason: str | None = None, status: int = 422, event: FlowEvent | None = None,
@@ -685,7 +718,7 @@ class DLPStats:
             self._apply_outcome(field, reason=reason, status=status)
             staged = self._stage_snapshot_and_event(event)
         if staged:
-            await asyncio.to_thread(self._flush_pending)
+            await self._flush_async()
 
     def _apply_usage(self, usage: UsageSnapshot, *, scope: str | None) -> None:
         if not usage.has_tokens:
@@ -750,7 +783,7 @@ class DLPStats:
         event: FlowEvent | None = None,
     ) -> None:
         if self._stage_terminal(mime, result, scope=scope, transport=transport, event=event):
-            await asyncio.to_thread(self._flush_pending)
+            await self._flush_async()
 
     async def _flush_background(self) -> None:
         while True:
@@ -1008,9 +1041,22 @@ async def _scan_request(
     return result
 
 
+def _invalidate_body_headers(message: http.Message) -> None:
+    for name in ("content-md5", "digest", "content-digest", "repr-digest", "signature", "signature-input"):
+        message.headers.pop(name, None)
+    if isinstance(message, http.Response) and not message.headers.get("etag", "").startswith("W/"):
+        message.headers.pop("etag", None)
+
+
+def _replace_body(message: http.Message, content: bytes) -> None:
+    if message.raw_content != content or message_encoding(message) != "identity":
+        _invalidate_body_headers(message)
+    message.headers.pop("content-encoding", None)
+    message.content = content
+
+
 def prepare_origin(request: http.Request, _port: int, content: bytes, _spec: RouteSpec | None = None) -> None:
-    request.headers.pop("content-encoding", None)
-    request.content = content
+    _replace_body(request, content)
     request.headers.pop("x-headroom-base-url", None)
     request.headers.pop("x-headroom-original-path", None)
     request.headers["accept-encoding"] = "identity"
@@ -1663,6 +1709,7 @@ class DLP:
                 _write_restoration_error(flow.response, "restoration_limit")
                 return
             self._stream_snapshot_bytes[flow.id] = snap_bytes
+            _invalidate_body_headers(flow.response)
             flow.response.headers.pop("content-length", None)
             protocol = flow.metadata.get(STREAM_PROTOCOL, StreamProtocol.GENERIC)
             flow.response.stream = _SSEStream(SSE(
@@ -1672,6 +1719,7 @@ class DLP:
 
     async def _restore_buffered(
         self,
+        cleanup: ExitStack,
         response: http.Response,
         mime: str,
         mapping: dict[str, str],
@@ -1683,30 +1731,44 @@ class DLP:
         encoding = message_encoding(response)
         raw = response.raw_content
         if _should_offload_response(raw, encoding):
-            restored, result = await asyncio.to_thread(
+            worker = asyncio.create_task(asyncio.to_thread(
                 _restore_response_body, raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing,
-            )
+            ))
+            try:
+                restored, result = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                deferred = cleanup.pop_all()
+
+                def finish(task: asyncio.Task[tuple[bytes, Restoration]]) -> None:
+                    deferred.close()
+                    if not task.cancelled():
+                        task.exception()
+
+                worker.add_done_callback(finish)
+                raise
         else:
             restored, result = _restore_response_body(
                 raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing,
             )
-        response.headers.pop("content-encoding", None)
-        response.content = restored
+        _replace_body(response, restored)
         return result
 
     async def _restore_flow_response(
         self, response: http.Response, mime: str, flow_mapping: dict[str, str], *, scope: str | None, protocol: StreamProtocol,
     ) -> Restoration:
-        mapping: dict[str, str] = {}
-        snap_bytes = 0
+        cleanup = ExitStack()
         try:
             lost: set[str] = set()
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope, lost=lost)
+            cleanup.callback(mapping.clear)
             snap_bytes = self._reserve_snapshot(mapping, lost)
+            cleanup.callback(self._snapshot_budget.release, snap_bytes)
             expected_missing = frozenset(lost)
             if not mapping and mime != "text/event-stream":
                 return await _inspect_unmapped_response(response, expected_missing)
-            return await self._restore_buffered(response, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing)
+            return await self._restore_buffered(
+                cleanup, response, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing,
+            )
         except (ValueError, TypeError, RecursionError) as exc:
             LOG.warning("DLP response restoration failed")
             limited = isinstance(exc, (OutputLimit, RequestTooLarge))
@@ -1718,8 +1780,7 @@ class DLP:
                 decode_errors=int(not limited), sse_abort=mime == "text/event-stream", output_limit=limited,
             )
         finally:
-            self._snapshot_budget.release(snap_bytes)
-            mapping.clear()
+            cleanup.close()
 
     async def response(self, flow: http.HTTPFlow) -> None:
         owned = bool(flow.metadata.pop(PROTECTED_FLOW, False))

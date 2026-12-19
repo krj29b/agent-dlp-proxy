@@ -2,7 +2,7 @@ import argparse
 import asyncio
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import date, timedelta
@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 from runpy import run_path
 from shutil import copyfile, which
+import stat
 from subprocess import Popen, run
 import sys
 import tempfile
@@ -28,7 +29,7 @@ import zlib
 
 from backports import zstd as zstd_codec
 from mitmproxy import connection, ctx, exceptions, options
-from mitmproxy.http import HTTPFlow, Request
+from mitmproxy.http import HTTPFlow, Request, Response
 from mitmproxy.proxy import commands, events
 from mitmproxy.proxy.context import Context
 from mitmproxy.proxy.layers import http as proxy_http
@@ -2715,6 +2716,134 @@ class TransportTests(unittest.TestCase):
 
 
 class DlpHookTests(unittest.TestCase):
+    def test_cancelled_response_keeps_snapshot_until_worker_done(self) -> None:
+        async def scenario(folder: str, fail: bool) -> None:
+            addon = self._make_addon(folder)
+            started, resume = Event(), Event()
+            snapshots: list[dict[str, str]] = []
+
+            def paused(*args: Any) -> tuple[bytes, dlp_headroom_addon.Restoration]:
+                snapshots.append(args[3])
+                started.set()
+                if not resume.wait(5) or fail:
+                    raise ValueError("fixture")
+                return b"{}", dlp_headroom_addon.Restoration()
+
+            response = Response.make(200, b"{}")
+            response.encode("gzip")
+            with patch.object(dlp_headroom_addon, "_restore_response_body", side_effect=paused):
+                task = asyncio.create_task(addon._restore_flow_response(
+                    response, "application/json", {"placeholder": "fixture"}, scope=None,
+                    protocol=sse_module.StreamProtocol.GENERIC,
+                ))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                    charged = addon.resource_metrics()["restoration_snapshot_bytes"]
+                    self.assertGreater(charged, 0)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertEqual(addon.resource_metrics()["restoration_snapshot_bytes"], charged)
+                    self.assertEqual(snapshots[0]["placeholder"], "fixture")
+                finally:
+                    resume.set()
+                for _ in range(100):
+                    if not snapshots[0]:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertFalse(snapshots[0])
+                self.assertEqual(addon.resource_metrics()["restoration_snapshot_bytes"], 0)
+
+        with tempfile.TemporaryDirectory() as folder:
+            for fail in (True, False):
+                asyncio.run(scenario(folder, fail))
+
+    def test_stalled_event_writer_does_not_block_flows(self) -> None:
+        async def scenario(root: Path) -> None:
+            path = root / "events.jsonl"
+            stats = DLPStats(root / "stats.json", event_log=path)
+            started, resume = Event(), Event()
+            writer = dlp_headroom_addon.EventLogWriter
+            write = writer.write_lines
+
+            def paused(target: dlp_headroom_addon.EventLogWriter, lines: Sequence[bytes]) -> None:
+                started.set()
+                if not resume.wait(5):
+                    raise TimeoutError
+                write(target, lines)
+
+            with patch.object(writer, "write_lines", paused), patch.object(dlp_headroom_addon, "MAX_PENDING_EVENTS", 2):
+                event = dlp_headroom_addon.FlowEvent(outcome="protected")
+                try:
+                    await asyncio.wait_for(stats.record_outcome_async("requests", event=event), 1)
+                    self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                    for _ in range(4):
+                        await stats.record_outcome_async("requests", event=event)
+                    self.assertEqual(stats.data["event_log_dropped"], 2)
+                finally:
+                    resume.set()
+                    if stats._background_flush is not None:
+                        await stats._background_flush
+                self.assertEqual(len(path.read_bytes().splitlines()), 3)
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(scenario(Path(folder)))
+
+    def test_event_log_backlog_limits_and_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "events.jsonl"
+            stats = DLPStats(root / "stats.json", event_log=path, max_event_log_bytes=600)
+            event = dlp_headroom_addon.FlowEvent(outcome="protected")
+            with (
+                patch.object(dlp_headroom_addon, "MAX_PENDING_EVENTS", 2),
+                patch.object(stats, "_schedule_flush"),
+            ):
+                for _ in range(4):
+                    stats.record_outcome_deferred("requests", event=event)
+                self.assertEqual(stats.data["event_log_dropped"], 2)
+            stats._flush_pending()
+            self.assertLessEqual(path.stat().st_size, 600)
+            self.assertTrue(path.with_name("events.jsonl.1").exists())
+            with patch.object(dlp_headroom_addon, "MAX_PENDING_EVENT_BYTES", 10):
+                stats.record_outcome("requests", event=event)
+            stats.record_outcome("requests", event=replace(event, endpoint="recovered"))
+            self.assertIn("recovered", path.read_text(encoding="utf-8"))
+            self.assertEqual(json.loads(stats.path.read_text(encoding="utf-8"))["event_log_dropped"], 3)
+
+    def test_rewrites_invalidate_body_metadata_only_when_changed(self) -> None:
+        headers = dict.fromkeys(("Content-Digest", "Content-MD5", "Signature", "Signature-Input"), "fixture")
+        request = Request.make("POST", "https://example.invalid/", b"before", {**headers})
+        dlp_headroom_addon.prepare_origin(request, 443, b"before")
+        self.assertTrue(all(name in request.headers for name in headers))
+        dlp_headroom_addon.prepare_origin(request, 443, b"after")
+        self.assertFalse(any(name in request.headers for name in headers))
+        response = Response.make(200, b"before", {**headers, "ETag": '"original"'})
+        dlp_headroom_addon._replace_body(response, b"before")
+        self.assertIn("etag", response.headers)
+        dlp_headroom_addon._replace_body(response, b"after")
+        self.assertNotIn("etag", response.headers)
+        self.assertFalse(any(name in response.headers for name in headers))
+        self.assertEqual(response.headers["content-length"], "5")
+
+    def test_session_chmod_failure_checks_actual_permissions(self) -> None:
+        from agent_dlp.proxy import session
+
+        path = Path("sessions")
+        with (
+            patch.object(session, "os", SimpleNamespace(name="posix", geteuid=lambda: 42)),
+            patch.object(Path, "chmod", side_effect=PermissionError),
+            patch.object(Path, "lstat") as info,
+        ):
+            info.return_value = SimpleNamespace(st_uid=42, st_mode=0o40700)
+            session._chmod_owner(path, 0o700)
+            info.return_value.st_mode = 0o40755
+            with self.assertRaisesRegex(PermissionError, "owner-only"):
+                session._chmod_owner(path, 0o700)
+            info.return_value.st_uid = 77
+            with self.assertRaisesRegex(PermissionError, "owner"):
+                session._chmod_owner(path, 0o700)
+
     def test_stats_warmup_and_overlapping_terminal_hooks(self) -> None:
         async def exercise(addon: DLP) -> None:
             body = b'{"password":"synthetic fixture"}'
@@ -3920,6 +4049,63 @@ class DlpHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             addon = self._make_addon(folder)
             asyncio.run(exercise(addon))
+
+    @unittest.skipUnless(os.name == "posix", "Requires Unix filesystem permissions")
+    def test_session_directory_chmod_failure_uses_disk_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = sessions_dir(root)
+            directory.mkdir()
+            directory.chmod(0o755)
+            with patch.object(Path, "chmod", autospec=True, side_effect=PermissionError) as chmod:
+                with self.assertRaisesRegex(PermissionError, "owner-only"):
+                    create_session(root)
+                chmod.assert_called_once_with(directory, 0o700)
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+            self.assertEqual(list(directory.iterdir()), [])
+
+            directory.chmod(0o700)
+            with patch.object(Path, "chmod", autospec=True, side_effect=PermissionError) as chmod:
+                credentials = create_session(root)
+                chmod.assert_any_call(directory, 0o700)
+            record = directory / f"{credentials.scope_id}.json"
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(os.name == "posix", "Requires Unix filesystem permissions")
+    def test_session_record_chmod_failure_uses_disk_mode(self) -> None:
+        from agent_dlp.proxy import session
+
+        with tempfile.TemporaryDirectory() as folder:
+            record = Path(folder) / "fixture.json"
+            record.touch()
+            for mode in (0o600, 0o644):
+                with self.subTest(mode=oct(mode)):
+                    record.chmod(mode)
+                    expected = nullcontext() if mode == 0o600 else self.assertRaisesRegex(PermissionError, "owner-only")
+                    with patch.object(Path, "chmod", autospec=True, side_effect=PermissionError) as chmod, expected:
+                        session._chmod_owner(record, 0o600)
+                    chmod.assert_called_once_with(record, 0o600)
+                    self.assertEqual(stat.S_IMODE(record.stat().st_mode), mode)
+
+    @unittest.skipUnless(os.name == "posix", "Requires Unix filesystem permissions")
+    def test_session_repairs_directory_and_record_permissions(self) -> None:
+        from agent_dlp.proxy import session
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = sessions_dir(root)
+            directory.mkdir()
+            directory.chmod(0o755)
+            credentials = create_session(root)
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            record = directory / f"{credentials.scope_id}.json"
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            fixture = directory / "fixture.json"
+            fixture.touch()
+            fixture.chmod(0o644)
+            session._chmod_owner(fixture, 0o600)
+            self.assertEqual(stat.S_IMODE(fixture.stat().st_mode), 0o600)
 
     def test_session_scope_registry_auth_and_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -7348,6 +7534,45 @@ class RuntimeHooksTests(unittest.TestCase):
         ):
             code = agent_dlp.main(list(argv))
         return code, out.getvalue(), err.getvalue()
+
+    def test_metrics_errors_preserve_hook_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "metrics.json"
+            args = ("hook", "claude-code", "--mode", "enforce")
+            for prompt in ("hello", self.CANARY):
+                raw = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": prompt}).encode()
+                baseline = self._invoke_cli(*args, data=raw)
+                path.write_text('{"by_runtime":[],"by_category":null}', encoding="utf-8")
+                with self.assertLogs("agent_dlp.hooks.engine") as logs:
+                    self.assertEqual(self._invoke_cli(*args, "--metrics-file", str(path), data=raw), baseline)
+                    with patch.object(Path, "replace", side_effect=PermissionError(self.CANARY)):
+                        self.assertEqual(self._invoke_cli(*args, "--metrics-file", str(path), data=raw), baseline)
+                self.assertNotIn(self.CANARY, str(logs.output))
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["by_runtime"], {"claude-code": 1})
+
+    def test_metrics_merge_concurrent_processes(self) -> None:
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+        from agent_dlp.hooks.engine import execute_hook_stream, record_hook_metric
+        from agent_dlp.hooks.types import HookMode
+
+        raw = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": self.CANARY}).encode()
+        decision, _ = execute_hook_stream(
+            DEFAULT_HOOK_REGISTRY.get("claude-code"), BytesIO(raw), scanner=Scanner(Policy()), mode=HookMode.ENFORCE,
+        )
+        with tempfile.TemporaryDirectory() as folder, ProcessPoolExecutor(3) as pool:
+            path = Path(folder) / "metrics.json"
+            jobs = [pool.submit(
+                record_hook_metric, path, runtime="claude-code", event_name="UserPromptSubmit",
+                decision=decision, elapsed_ms=1,
+            ) for _ in range(24)]
+            for job in jobs:
+                job.result(timeout=30)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["total_events"], 24)
+            self.assertEqual(data["by_runtime"], {"claude-code": 24})
+            self.assertEqual(data["by_action"], {"deny": 24})
+            self.assertTrue(decision.categories)
+            self.assertEqual(data["by_category"], dict.fromkeys(decision.categories, 24))
 
     def test_builtin_adapters_events_envelope_isolation_and_strict_gating(self) -> None:
         from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
