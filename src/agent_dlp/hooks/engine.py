@@ -2,6 +2,8 @@
 
 from contextlib import suppress
 import json
+import logging
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 import time
@@ -270,7 +272,46 @@ def _load_metrics(metrics_file: Path) -> dict[str, Any]:
     return {"schema_version": HOOK_SCHEMA_VERSION, "total_events": 0}
 
 
+def _lock_metrics(file: BinaryIO) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        file.seek(0)
+        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _wait_for_metrics_lock(file: BinaryIO) -> None:
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            _lock_metrics(file)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def record_hook_metric(
+    metrics_file: Path,
+    *,
+    runtime: str,
+    event_name: str,
+    decision: NormalizedDecision,
+    elapsed_ms: float,
+) -> None:
+    # Lock a stable sibling because replacing the JSON changes its file identity.
+    metrics_file.parent.mkdir(parents=True, exist_ok=True)
+    with metrics_file.with_name(f".{metrics_file.name}.lock").open("a+b") as lock:
+        _wait_for_metrics_lock(lock)
+        _update_metrics(metrics_file, runtime=runtime, event_name=event_name, decision=decision, elapsed_ms=elapsed_ms)
+
+
+def _update_metrics(
     metrics_file: Path,
     *,
     runtime: str,
@@ -280,6 +321,10 @@ def record_hook_metric(
 ) -> None:
     """Persist aggregate-only hook counters atomically without raw payloads or paths."""
     data = _load_metrics(metrics_file)
+    for group in ("by_runtime", "by_event", "by_action", "by_reason", "duration_buckets_ms", "by_category"):
+        if not isinstance(data.get(group, {}), dict):
+            logging.getLogger(__name__).warning("Reset invalid hook metrics group")
+            data[group] = {}
     total = data.get("total_events", 0)
     data["schema_version"] = HOOK_SCHEMA_VERSION
     data["total_events"] = (total if type(total) is int else 0) + 1
@@ -298,7 +343,6 @@ def _write_metrics_atomic(metrics_file: Path, data: dict[str, Any]) -> None:
     body = json.dumps(data, indent=2, sort_keys=True) + "\n"
     temporary: Path | None = None
     try:
-        metrics_file.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(
             mode="w", encoding="utf-8", dir=metrics_file.parent,
             prefix=f".{metrics_file.name}.", suffix=".tmp", delete=False,
@@ -308,8 +352,6 @@ def _write_metrics_atomic(metrics_file: Path, data: dict[str, Any]) -> None:
         with suppress(OSError):
             temporary.chmod(0o600)
         temporary.replace(metrics_file)
-    except OSError:
-        pass
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -349,11 +391,14 @@ def execute_hook_stream(
             decision = evaluate_event(scanner, adapter, event, mode=mode)
     if metrics_file is not None:
         elapsed_ms = max(0.0, (time.monotonic() - started) * 1000.0)
-        record_hook_metric(
-            metrics_file,
-            runtime=adapter.runtime,
-            event_name=event.event.value if event is not None else "Invalid",
-            decision=decision,
-            elapsed_ms=elapsed_ms,
-        )
+        try:
+            record_hook_metric(
+                metrics_file,
+                runtime=adapter.runtime,
+                event_name=event.event.value if event is not None else "Invalid",
+                decision=decision,
+                elapsed_ms=elapsed_ms,
+            )
+        except Exception:
+            logging.getLogger(__name__).warning("Could not update hook metrics")
     return decision, _bound_stderr(adapter.format_response(event, decision))
