@@ -1,6 +1,6 @@
 # Agent DLP Proxy documentation
 
-[Project overview](../README.md) · [Contributing](../CONTRIBUTING.md) · [Security reporting](../SECURITY.md)
+[Project overview](../README.md) · [Contributing](../.github/CONTRIBUTING.md) · [Security reporting](../.github/SECURITY.md)
 
 Choose a guide for a task, a reference for a contract, or a qualification record for evidence. Commands assume the repository root unless stated otherwise.
 

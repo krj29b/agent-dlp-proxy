@@ -36,4 +36,4 @@
 - [Architecture decision records](adr/)
 - [Test selection and fallback](test-impact-map.md)
 - [Dockerized Linux parity and hermetic E2E tests](dockerized-tests.md)
-- [Failed approaches](../../DEAD_ENDS.md)
+- [Failed approaches](dead-ends.md)

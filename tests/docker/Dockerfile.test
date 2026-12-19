@@ -31,7 +31,7 @@ WORKDIR /workspace
 FROM base AS clean-install
 
 COPY --chown=tester:tester . /workspace
-# Ensure positive mtimes so mitmproxy's script watcher never skips addon.py (see DEAD_ENDS.md).
+# Ensure positive mtimes so mitmproxy's script watcher never skips addon.py (see docs/development/dead-ends.md).
 RUN find /workspace/src /workspace/tests -type f -exec touch {} +
 
 USER tester
