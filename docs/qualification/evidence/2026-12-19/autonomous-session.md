@@ -55,3 +55,18 @@ All 28 instrumented commands matched observations. The three commands rendered i
 Provider counts matched the isolated Headroom request deltas, and each upstream request passed the forwarding canary check. Timings cover app-server startup through shutdown, excluding model loading, proxy startup and independent final testing. Collection changed elapsed time by −0.901 s and +1.859 s respectively. One pair per instruction cannot establish overhead or an effect on behavior. Collection-disabled runs still used the client checks necessary to give the model feedback.
 
 Model decisions used greedy decoding with a 4,096-token context and a 12-token action limit. This was a small local model with constrained choices, synthetic modules and a private provider bridge. The [session-free probe](../../../development/dockerized-tests.md#native-command-execution) cannot reproduce the model trials. The private sessions and replays expired at container exit. Only reviewed results are retained.
+
+## Follow-up with verified edit cycles
+
+The [edit-cycle rule](../../../guides/session-analysis.md#repeated-edit-cycles) was designed after reviewing the second pair above. A fresh baseline and instrumented run used that pair's task, model and limits with the candidate based on `92fa993`. The client requested verbose unit-test results. It verified all 20 case identities and outcomes at every suite check against the generated modules. Only the instrumented run projected session-keyed suite and outcome identities. An edit required a confirmed content change and a stable opaque resource identity.
+
+| Condition | Commands | Confirmed edits | Provider requests | Final tests passed | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Collection disabled | 24 | 10 | 25 | 16/20 | 68.104 s |
+| Instrumented | 24 | 10 | 25 | 16/20 | 69.790 s |
+
+Both runs reached the action limit and fixed one original fault with no new regressions. Provider counts matched the isolated request deltas. The instrumented run produced 24 observations. JSON and Markdown reports matched on repeated rendering and standalone findings agreed with the retrospective. Checked markers were absent and the analysis audit observed no write-capable opens during projection and rendering.
+
+**Manual review.** The same six tests failed at E1, E8 and E15. Each intervening round changed the same three modules, with a different relevant state at each check. The detector reported one candidate covering those three checks. At E22, only four tests failed. The changed results ended the sequence. That improvement was outside the finding and did not establish full recovery. A final edit received no further agent check. The unchanged-state and repeated-read rules produced zero findings.
+
+This verifies one model-selected example of the targeted pattern. It does not show that the edits were wasted or that the rule generalizes to other projects. This task informed the rule's design. Evaluate on independent tasks before estimating accuracy, changing thresholds or enabling live alerts.

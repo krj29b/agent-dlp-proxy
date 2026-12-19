@@ -24,6 +24,8 @@ In [two paired Docker trials](evidence/2026-12-19/autonomous-session.md), a loca
 
 An empty report cannot establish progress. The rules distinguish unchanged retries and exact repeated reads, but a model can repeatedly edit files without resolving the task. These trials supplied no natural positive examples for estimating precision or recall. Keep independent task verification and the existing opt-in defaults.
 
+A [fresh paired evaluation](evidence/2026-12-19/autonomous-session.md#follow-up-with-verified-edit-cycles) verified one edit-cycle candidate across three revisions. The same six cases failed after two rounds of edits to the same three modules. The next check improved to four failures and ended the sequence. The rule requires independently verified case outcomes and edit identities. The same task informed its design, so wider accuracy remains unknown.
+
 The compact Codex export recorded tool calls even when the runtime rejected shell commands. Those items carried no reliable execution result. The app server supplied completion times and outcomes for client-provided tools. The client matched the results against its own fixture assertions before adding behavioral metadata.
 
 The same controlled session was analyzed twice, first with only the projected notifications and again with the independent metadata. The first analysis correctly reported insufficient evidence. Only the second could identify repeated failures and reads. An empty finding list from an unsupported source must not be interpreted as a clean session.

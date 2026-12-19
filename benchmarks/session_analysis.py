@@ -164,6 +164,11 @@ def _actions(failures: Row, reads: Row) -> list[str]:
         if not item["recovered_at"]
     ]
     actions.extend(
+        f"Review edits from {item['first']} to {item['last']}. The same tests still failed"
+        for item in failures.get("edit_cycles", {}).get("findings", [])
+        if not item["recovered_at"]
+    )
+    actions.extend(
         f"Reuse unchanged context or narrow the read at {item['last']} ({item['resource']})"
         for item in reads["resources"]
     )
