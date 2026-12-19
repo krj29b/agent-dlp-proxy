@@ -11,7 +11,7 @@ Native runs remain the default for fast unit tests (`tests.test_dlp`), Windows C
 
 ## Commands
 
-Run from the repository root via `tests/docker/run.sh`. Output logs are written under `.build/docker-tests/`.
+Run from the repository root via `tests/docker/run.sh`. Output logs are written under `.build/docker-tests/` except for the session-free native probe.
 
 ```bash
 bash tests/docker/run.sh clean-install dlp-only          # clean checkout install + POSIX CA access check
@@ -21,6 +21,20 @@ bash tests/docker/run.sh integration                     # transport + loopback 
 bash tests/docker/run.sh e2e combined                    # hermetic two-container E2E (combined or dlp-only)
 bash tests/docker/run.sh all                             # clean-install (dlp-only), integration, and e2e
 ```
+
+## Native command execution
+
+The optional `native-exec` target requires a trusted Codex CLI 0.179.0 Linux executable matching the container architecture. Supply a directory containing only `usr/local/bin/codex` under its root, or replace the named build context value with `docker-image://` followed by a trusted image reference containing the same path. The probe was verified on Linux amd64. Build from the repository root.
+
+```bash
+docker build --build-context codex-source=./.build/codex-source \
+    -f tests/docker/Dockerfile.native -t agent-dlp-qualification:native-probe tests/docker
+bash tests/docker/run.sh native-exec
+```
+
+The build installs Bubblewrap and copies only the executable from the supplied source. The offline run passes the probe on stdin without mounting the checkout. It starts no model session and needs no credentials. It checks the nested read-only sandbox first. A verified read or a Bubblewrap namespace denial is a known control outcome. The second check requires actual execution under the app-server's restricted external sandbox policy. Docker provides that boundary. Use the launcher with its isolation flags intact.
+
+The probe checks exact file contents, a passing test, an assertion failure and a deliberate exit 101 with a marker. Only check summaries are printed on success. A missing dependency, unexpected control result or failed external check exits nonzero. See the [native execution evidence](../qualification/evidence/2026-12-19/agent-self-analysis.md#native-execution-follow-up) for the separate scripted turn.
 
 ## Targets and isolation model
 

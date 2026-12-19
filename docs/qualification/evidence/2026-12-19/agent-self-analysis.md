@@ -88,3 +88,23 @@ Both fault runs included a random marker and synthetic canary in discarded item 
 ### Native execution
 
 Both native command items reported failure with exit code 101 and sandbox unavailability. The turn completed, but neither the file read nor the fixture test could be verified. PostToolUse remained untrusted. Count these as two failed shell items and zero verified fixture operations. No autonomous model participated, so natural false positives and misses remain unknown.
+
+### Native execution follow-up
+
+The original Linux image lacked Bubblewrap. A direct Codex sandbox check reproduced the launcher failure. Adding Bubblewrap 0.12.0 exposed a second constraint. Under the container's existing restrictions, Bubblewrap could not create a nested namespace. In a fresh read-only control turn, Codex returned one failed command with exit 1. The expected file contents never arrived. The turn still completed.
+
+The follow-up used Codex 0.179.0 with the integration image built at `280fff1`, a private scripted provider and freshly generated synthetic fixtures. For the second turn the client explicitly selected the app-server's `externalSandbox` policy with restricted networking. Docker supplied the isolation boundary for the entire process tree. Both runs retained the non-root user, read-only container root, private writable tmpfs, disabled external networking, default seccomp filter, zero capabilities and no privilege escalation. No host paths were mounted. The Codex home was separate from the temporary directory.
+
+| Native operation | Exit | Independent check |
+| --- | ---: | --- |
+| Read a synthetic module | 0 | Tool output contained the generated module text |
+| Run a passing unit test | 0 | One test ran and passed |
+| Run a failing unit test | 1 | One test ran and produced the expected assertion failure |
+| Exit deliberately after printing a marker | 101 | The marker reached the client |
+| Check the child environment | 0 | The command verified its user, read-only root and loopback-only interfaces before emitting a marker |
+
+All five command completions included timestamps. The exporter reported three successes and two failures in order. All six provider requests passed the forwarding canary check. The control had two requests. For both turns, the three analyzers rendered JSON and Markdown without the synthetic marker or canary. Only aggregates were retained.
+
+**Decision.** Native command execution is verified for these operations in this external Docker sandbox. Exit 1 occurred both before execution and inside a running test. Exit 101 also occurred at startup and in a running program. Neither code identifies the failure stage. The client checked synthetic output in memory and discarded it. The exporter cannot infer equivalent operations, relevant state or actual read ranges from these notifications. PostToolUse remained untrusted and unused.
+
+The [session-free Docker probe](../../../development/dockerized-tests.md#native-command-execution) repeats the command checks via `command/exec`. It does not replay the scripted provider, exercise forwarding or capture model sessions.

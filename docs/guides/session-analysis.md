@@ -92,7 +92,9 @@ This mode checks thread scope, keys item identities by turn, and converts
 
 Shell failure can describe sandbox startup. In the [Linux pilot](../qualification/evidence/2026-12-19/agent-self-analysis.md#native-execution),
 two failed command items had exit code 101 even though the turn completed.
-Neither establishes that the intended operation ran.
+In the [external Docker sandbox](../qualification/evidence/2026-12-19/agent-self-analysis.md#native-execution-follow-up),
+a program deliberately returned the same code after emitting a verified marker.
+Treat the exported outcome as the shell item's status. Establish execution independently.
 
 Other items, including assistant text and compaction, produce no tool rows.
 Completion timestamps describe item lifecycles. No resource, state, failure,
