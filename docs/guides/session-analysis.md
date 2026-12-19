@@ -1,5 +1,11 @@
 # Offline session analysis
 
+Run `python scripts/analyze_session.py` from the checkout with Python 3.12+ for a Polish summary.
+It reads `.build/private/tools.jsonl` if present and otherwise shows a labeled synthetic demo.
+Pass a normalized export directly with `python scripts/analyze_session.py path/to/tools.jsonl`.
+Use `--demo` to force the example or `--output report.txt` to create a new UTF-8 file.
+The launcher does not record sessions or read Codex chat history.
+
 Use the repository runtime from the checkout root. These commands exercise the three skills with synthetic inputs.
 
 ```sh

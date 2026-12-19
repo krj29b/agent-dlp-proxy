@@ -11,6 +11,7 @@ from unittest.mock import patch
 from benchmarks import edit_cycle_review, session_analysis, session_schema
 from benchmarks.behavioral_metrics import dead_ends, repeated_reads
 from benchmarks.session_schema import Row, replay
+from scripts import analyze_session
 
 FIX = Path(__file__).parent / "fixtures" / "session_analysis"
 
@@ -27,6 +28,40 @@ def _cycle_rows() -> list[Row]:
 
 
 class SessionAnalysisTests(unittest.TestCase):
+    def test_launcher_default_and_private_export(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, redirect_stderr(io.StringIO()):
+            path = Path(folder) / "tools.jsonl"
+            with patch.object(analyze_session, "PRIVATE", path):
+                with redirect_stdout(io.StringIO()) as demo:
+                    self.assertEqual(analyze_session.main([]), 0)
+                self.assertIn("DEMO", demo.getvalue())
+                self.assertIn("800", demo.getvalue())
+                path.write_bytes((FIX / "edit-cycles.jsonl").read_bytes())
+                with redirect_stdout(io.StringIO()) as report:
+                    self.assertEqual(analyze_session.main([]), 0)
+                self.assertNotIn("DEMO", report.getvalue())
+                self.assertIn("E1-E9", report.getvalue())
+                self.assertIn("za mało danych", report.getvalue())
+
+    def test_launcher_explicit_input_and_output(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            target = Path(folder) / "report.txt"
+            args = [str(FIX / "tools.jsonl"), "--output", str(target)]
+            self.assertEqual(analyze_session.main(args), 0)
+            self.assertIn("E1-E4", target.read_text(encoding="utf-8"))
+            self.assertEqual(analyze_session.main(["--demo", *args[1:]]), 1)
+            self.assertNotIn("DEMO", target.read_text(encoding="utf-8"))
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(
+                    analyze_session.main([str(target.parent / "PRIVATE_MARKER")]), 1
+                )
+                self.assertEqual(analyze_session.main([str(target)]), 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("PRIVATE_MARKER", err.getvalue())
+
     def test_controlled_edit_cycle_review(self) -> None:
         # Two broken slug implementations fail identical cases. The third fixes them.
         a, b, fixed = (1, 0, 0), (1, 0, 1), (1, 0, 2)
