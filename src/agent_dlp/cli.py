@@ -1,4 +1,10 @@
-"""Management CLI for the local agent-dlp-proxy checkout."""
+"""Management CLI for the local agent-dlp-proxy checkout.
+
+Provides subcommands for stack lifecycle management (``start``, ``stop``,
+``restart``, ``status``, ``stats``, ``doctor``, ``config``), launching coding
+agents through the proxy (``run``), offline text scanning (``scan``,
+``sanitize``), and agent-native runtime hooks (``hook``, ``hooks``).
+"""
 
 import argparse
 from collections.abc import Iterator, Mapping, Sequence
@@ -54,25 +60,31 @@ LOCAL_USAGE_ERROR = "specify --stdin or one file path. See the command's --help.
 
 
 class _ArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass returning a concise usage error for local scan commands."""
+
     def error(self, message: str) -> Never:
+        """Override error formatting for ``scan`` and ``sanitize`` subcommands."""
         if self.prog.rsplit(" ", 1)[-1] in LOCAL_COMMANDS:
             message = LOCAL_USAGE_ERROR
         super().error(message)
 
 
 def _add_local_arguments(command: argparse.ArgumentParser) -> None:
+    """Attach the mutually exclusive ``--stdin`` / file path input arguments."""
     source = command.add_mutually_exclusive_group(required=True)
     source.add_argument("--stdin", action="store_true", help="Read UTF-8 bytes from standard input")
     source.add_argument("path", nargs="?", help="Read a single local file")
 
 
 def _add_hooks_output_flags(subparser: argparse.ArgumentParser) -> None:
+    """Attach ``--json``, ``--format``, and hidden ``--home`` options to a hooks subcommand."""
     subparser.add_argument("--json", action="store_true", help="Print versioned JSON")
     subparser.add_argument("--format", choices=("text", "json"), default="text", help="Output format")
     subparser.add_argument("--home", type=Path, help=argparse.SUPPRESS)
 
 
 def _add_hook_commands(commands: Any) -> None:
+    """Register the synchronous ``hook`` adapter and ``hooks`` lifecycle subcommands."""
     hook = commands.add_parser("hook", help="Run a synchronous agent runtime DLP hook adapter on stdin")
     hook.add_argument("runtime", choices=HOOK_RUNTIMES, help="Target agent runtime")
     hook.add_argument("--mode", choices=HOOK_MODES, default="enforce", help="Hook enforcement mode")
@@ -102,6 +114,7 @@ def _add_hook_commands(commands: Any) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
+    """Construct the top-level ``agent-dlp`` CLI argument parser."""
     parser = _ArgumentParser(prog="agent-dlp", description="Scan local text or manage the DLP and Headroom stack.")
     parser.add_argument("--version", action="store_true", help="Show the project version")
     parser.add_argument("--config-file", help="Select the runtime configuration TOML file")
@@ -164,6 +177,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _npm_command(shim: Path, agent: str) -> list[str]:
+    """Resolve a Windows npm ``.cmd`` shim to a direct native or Node.js argv list."""
     # Stdlib subprocess can hand a Windows batch file to cmd.exe implicitly.
     # Resolve the standard npm shim to its Node entry point instead.
     try:
@@ -177,6 +191,7 @@ def _npm_command(shim: Path, agent: str) -> list[str]:
 
 
 def _node_command(shim: Path, source: str) -> list[str]:
+    """Extract a ``[node.exe, script]`` command from a standard npm ``.cmd`` shim."""
     match = NPM_TARGET.search(source)
     if match is None:
         return []
@@ -192,6 +207,7 @@ def _node_command(shim: Path, source: str) -> list[str]:
 
 
 def _agent_command(agent: str) -> list[str]:
+    """Locate an allowlisted coding agent executable on PATH safely on all platforms."""
     found = which(agent)
     if found is None:
         raise AgentUnavailable(f"{agent} was not found on PATH.")
@@ -206,6 +222,7 @@ def _agent_command(agent: str) -> list[str]:
 
 
 def _agent_environment(config: RuntimeConfig, session: SessionCredentials | None = None) -> dict[str, str]:
+    """Build the child process environment with proxy URL and CA bundle variables."""
     env = os.environ.copy()
     proxy = session.proxy_url(LOOPBACK, config.proxy_port) if session is not None else config.proxy_url
     bundle = str(config.ca_bundle)
@@ -221,6 +238,7 @@ def _agent_environment(config: RuntimeConfig, session: SessionCredentials | None
 
 @contextmanager
 def _launcher_session(config: RuntimeConfig) -> Iterator[SessionCredentials | None]:
+    """Create and clean up an isolated proxy session credential for one agent launch."""
     if not config.mode.dlp_enabled or config.vault_scope != VaultScope.SESSION:
         yield None
         return
@@ -232,6 +250,7 @@ def _launcher_session(config: RuntimeConfig) -> Iterator[SessionCredentials | No
 
 
 def _capture_stats_safe(config: RuntimeConfig) -> dict[str, Any] | None:
+    """Capture a combined stats snapshot, suppressing errors during report handling."""
     from agent_dlp.stack import manager as stack
 
     with suppress(Exception):
@@ -250,6 +269,7 @@ def _persist_session_report(
     before_stats: Mapping[str, Any] | None,
     agent_hook: Mapping[str, Any] | None = None,
 ) -> None:
+    """Build and atomically write a session evaluation report on agent exit."""
     from agent_dlp.stack.report import build_session_report, collect_provenance, route_profile_for, write_session_report
 
     ended_at = datetime.now(UTC)
@@ -276,6 +296,7 @@ def _persist_session_report(
 def _prepare_eval_hooks(
     agent: str, launch_args: list[str], eval_dir: Path, hook_file: Path,
 ) -> tuple[list[str], dict[str, str]]:
+    """Inject eval lifecycle hook arguments and env vars for supported agents."""
     eval_dir.mkdir(parents=True, exist_ok=True)
     extra_env = {"AGENT_DLP_HOOK_FILE": str(hook_file), "AGENT_DLP_SCOPE_ID": eval_dir.name}
     base_cmd = [sys.executable, "-m", "agent_dlp.stack.report", "--hook"]
@@ -297,6 +318,7 @@ def _prepare_eval_hooks(
 
 
 def _self_report_args(agent: str, hook_state: Mapping[str, Any], self_report_file: Path) -> list[str] | None:
+    """Return follow-up CLI args asking Claude or Codex to write a brief self-report."""
     session_id = hook_state.get("session_id")
     sid = session_id if isinstance(session_id, str) and session_id else None
     prompt = (
@@ -311,6 +333,7 @@ def _self_report_args(agent: str, hook_state: Mapping[str, Any], self_report_fil
 
 
 def _prepare_run_stack(agent: str, config: RuntimeConfig, *, legacy_wrapper: bool) -> list[str]:
+    """Resolve the agent command, ensure the stack is ready, and verify the CA bundle."""
     from agent_dlp.stack import manager as stack
 
     command = _agent_command(agent)
@@ -328,6 +351,7 @@ def _prepare_run_stack(agent: str, config: RuntimeConfig, *, legacy_wrapper: boo
 
 
 def _skill_manifest(skill_dir: Path | None) -> Path:
+    """Resolve and validate a regular non-symlink ``SKILL.md`` manifest path."""
     error = "Skill directory must contain a regular, non-symlink SKILL.md file."
     try:
         directory = (skill_dir or ROOT / "skills" / "agent-dlp").expanduser().resolve(strict=True)
@@ -343,6 +367,7 @@ def _skill_manifest(skill_dir: Path | None) -> Path:
 def _resolve_skill_args(
     agent: str, config: RuntimeConfig, *, with_skill: bool, skill_dir: Path | None,
 ) -> list[str]:
+    """Expand configured ``--with-skill`` CLI argument templates for ``agent``."""
     if not with_skill:
         return []
     spec = next((item for item in config.routes.agents if item.name == agent), None)
@@ -358,6 +383,7 @@ def _resolve_skill_args(
 
 
 def _opencode_foreground_serve(options: Sequence[str]) -> bool:
+    """Return True if OpenCode arguments select the foreground ``serve`` subcommand."""
     # Only global flags can precede this subcommand. Interactive flags such as
     # --prompt and -p select the root command even when their value is "serve".
     flags = iter(options)
@@ -372,6 +398,7 @@ def _opencode_foreground_serve(options: Sequence[str]) -> bool:
 
 
 def _opencode_args(arguments: list[str]) -> list[str]:
+    """Ensure OpenCode runs standalone inside this launch's managed proxy session."""
     # A shared or remote service would run outside this launch's proxy session.
     options = arguments[:arguments.index("--")] if "--" in arguments else arguments
     for argument in options:
@@ -506,6 +533,7 @@ def _run_agent(
 
 
 def _child_exit_status(returncode: int) -> int:
+    """Normalize a child process return code to a platform-appropriate exit status."""
     if sys.platform == "win32":
         # Windows reports a DWORD. SystemExit accepts its signed equivalent.
         return returncode - (1 << 32) if returncode >= (1 << 31) else returncode
@@ -515,6 +543,7 @@ def _child_exit_status(returncode: int) -> int:
 
 
 def _show_status(config: RuntimeConfig, json_output: bool, *, protocol_probe: bool) -> int:
+    """Print stack lifecycle status and optional synthetic functional health results."""
     from agent_dlp.diagnostics import print_status_health, status_health
     from agent_dlp.stack import manager as stack
 
@@ -540,6 +569,7 @@ def _show_status(config: RuntimeConfig, json_output: bool, *, protocol_probe: bo
 
 
 def _show_config(config: RuntimeConfig, json_output: bool) -> None:
+    """Print the resolved runtime configuration as text or versioned JSON."""
     data = {**config.settings(), "dlp_enabled": config.mode.dlp_enabled}
     if json_output:
         agents = [agent.to_dict() for agent in config.routes.agents]
@@ -550,6 +580,7 @@ def _show_config(config: RuntimeConfig, json_output: bool) -> None:
 
 
 def _inspect_config(args: argparse.Namespace, config: RuntimeConfig) -> int:
+    """Handle ``config show`` and ``config explain-route`` subcommands."""
     if args.config_action == "show":
         _show_config(config, args.json)
         return 0
@@ -559,6 +590,7 @@ def _inspect_config(args: argparse.Namespace, config: RuntimeConfig) -> int:
 
 
 def _cli_overrides(args: argparse.Namespace) -> dict[str, str]:
+    """Collect explicit CLI flag overrides into a string dict keyed by config field."""
     overrides: dict[str, str] = {}
     for key in ENV_KEYS:
         value = getattr(args, key)
@@ -606,6 +638,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 
 def _write_local_stdout(output: str) -> None:
+    """Write UTF-8 text to stdout cleanly, flushing unbuffered bytes on failure."""
     buffer = getattr(sys.stdout, "buffer", None)
     if buffer is None:
         print(output, end="", flush=True)
@@ -790,6 +823,7 @@ def _run_stack(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
 
 
 def _cli_version() -> str:
+    """Read the project version from ``pyproject.toml`` or installed metadata."""
     # Editable installs can retain stale distribution metadata after a version bump.
     try:
         with (ROOT / "pyproject.toml").open("rb") as metadata:
@@ -801,6 +835,7 @@ def _cli_version() -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Parse CLI arguments and dispatch to local, hooks, or stack command handlers."""
     parser = _parser()
     args, unrecognized = parser.parse_known_args(argv)
     if unrecognized:
