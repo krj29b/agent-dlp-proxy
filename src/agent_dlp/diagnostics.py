@@ -1,4 +1,9 @@
-"""Read-only preflight and opt-in loopback protocol diagnostics."""
+"""Read-only preflight and opt-in loopback protocol diagnostics.
+
+Checks runtime virtualenv executables, dependencies, and DLP policy validity,
+and optionally executes isolated synthetic JSON/SSE probes against a local
+fixture stack to verify routing, forwarding, and placeholder restoration.
+"""
 
 from __future__ import annotations
 
@@ -30,6 +35,8 @@ PROBE_KEY = "diagnostic-arbitrary-key"
 
 @dataclass(frozen=True)
 class Diagnostic:
+    """Single preflight or protocol-probe diagnostic check result."""
+
     id: str
     status: str
     count: int
@@ -38,6 +45,8 @@ class Diagnostic:
 
 @dataclass(frozen=True)
 class RouteResult:
+    """Ordered stage diagnostics for one probed route and transport format."""
+
     route: str
     transport: Transport
     stages: tuple[Diagnostic, ...]
@@ -45,6 +54,8 @@ class RouteResult:
 
 @dataclass(frozen=True)
 class FunctionalHealth:
+    """Aggregate functional health summary returned by ``status`` checks."""
+
     status: Literal["pass", "fail", "not_run", "not_applicable"]
     mode: Mode
     route_policy: RoutePolicy
@@ -54,14 +65,17 @@ class FunctionalHealth:
 
 
 def _check(id: str, passed: bool, count: int, remedy: str) -> Diagnostic:
+    """Build a passing or failing Diagnostic record with optional remediation text."""
     return Diagnostic(id, "pass" if passed else "fail", count, "" if passed else remedy)
 
 
 def _stage(id: str, reached: bool, passed: bool, count: int, remedy: str) -> Diagnostic:
+    """Build a stage Diagnostic, reporting ``not_run`` when an earlier stage stopped the flow."""
     return _check(id, passed, count, remedy) if reached else Diagnostic(id, "not_run", 0)
 
 
 def _has_module(name: str) -> bool:
+    """Return True if module ``name`` can be located without importing it."""
     try:
         return find_spec(name) is not None
     except ModuleNotFoundError:
@@ -69,6 +83,7 @@ def _has_module(name: str) -> bool:
 
 
 def _runtime(config: RuntimeConfig) -> Diagnostic:
+    """Verify required virtualenv executables and core Python packages are installed."""
     executables = [stack.executable(".venvs/runtime", name) for name in ("mitmdump", "python")]
     if config.mode.uses_headroom:
         executables.extend(stack.executable(".venvs/headroom", name) for name in ("headroom", "python"))
@@ -81,6 +96,7 @@ def _runtime(config: RuntimeConfig) -> Diagnostic:
 
 
 def _policy(config: RuntimeConfig) -> Diagnostic:
+    """Validate the selected DLP policy file when DLP is enabled."""
     if not config.mode.dlp_enabled:
         return Diagnostic("POLICY_INVALID", "not_applicable", 0)
     try:
@@ -159,6 +175,7 @@ def _restoration(mode: Mode, forwarded: bool, echo: tuple[str, ...] | None) -> D
 
 
 def probe_route(services: RunningStack, case: ProviderCase, transport: Transport, mode: Mode) -> RouteResult:
+    """Execute one synthetic fixture request and record per-stage diagnostic outcomes."""
     event_offset, provider_offset = len(services.events()), len(services.provider.requests())
     echo = _response_echo(services, case, transport)
     events = services.events()[event_offset:]
@@ -228,6 +245,7 @@ def _probe_failed(checks: list[Diagnostic], routes: list[RouteResult]) -> bool:
 
 
 def status_health(config: RuntimeConfig, *, protocol_probe: bool) -> FunctionalHealth:
+    """Evaluate functional DLP health for ``status``, running the isolated probe when requested."""
     mode, policy = config.mode, config.route_policy
     if not mode.dlp_enabled:
         return FunctionalHealth("not_applicable", mode, policy)
@@ -270,6 +288,7 @@ def _emit_text(mode: Mode | None, checks: list[Diagnostic], routes: list[RouteRe
 
 
 def print_status_health(health: FunctionalHealth) -> None:
+    """Render a human-readable summary of ``FunctionalHealth`` diagnostics."""
     label = health.status.replace("_", " ")
     if health.status == "not_run":
         print(f"Functional DLP health {label}. Use status --protocol-probe for the isolated check.")
@@ -297,6 +316,7 @@ def _print_check(check: Diagnostic) -> None:
 def doctor(
     *, config_file: str | None, overrides: Mapping[str, str], protocol_probe: bool, json_output: bool,
 ) -> int:
+    """Run preflight checks and optional loopback probes, returning a CLI exit code."""
     try:
         config = load_runtime_config(config_file=config_file, overrides=overrides)
     except ConfigError:
