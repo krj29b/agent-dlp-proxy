@@ -1,5 +1,6 @@
 """Local TOML policy loading and custom deny/domain scanning."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -25,6 +26,7 @@ DEFAULT_ALLOW_TERMS = frozenset(
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})
 MAX_POLICY_BYTES = 256 * 1024
+MAX_VALIDATION_ERRORS = 16
 POLICY_KEYS = frozenset({
     "mask_local_usernames", "mask_private_ips", "allow_terms", "internal_domains",
     "deny_terms", "prose_ner",
@@ -35,6 +37,43 @@ DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 
 class PolicyError(RuntimeError):
     """Policy configuration error safe to display to the operator."""
+
+    def __init__(self, message: str, *, errors: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.errors: tuple[str, ...] = errors or (message,)
+
+
+class _PolicyProblems:
+    """Collect bounded, safe policy validation diagnostics without echoing raw values."""
+
+    def __init__(self, limit: int = MAX_VALIDATION_ERRORS) -> None:
+        self._limit = limit
+        self._items: list[str] = []
+        self.truncated = False
+
+    def add(self, message: str) -> None:
+        if len(self._items) < self._limit:
+            self._items.append(message)
+        else:
+            self.truncated = True
+
+    def collect[T](self, check: Callable[[], T], fallback: T) -> T:
+        try:
+            return check()
+        except PolicyError as exc:
+            for item in exc.errors:
+                self.add(item)
+            return fallback
+
+    def raise_if_any(self) -> None:
+        if not self._items:
+            return
+        if len(self._items) == 1 and not self.truncated:
+            raise PolicyError(self._items[0], errors=(self._items[0],))
+        details = list(self._items)
+        if self.truncated:
+            details.append(f"additional validation errors omitted (limit {self._limit})")
+        raise PolicyError("; ".join(details), errors=tuple(self._items))
 
 
 @dataclass(frozen=True)
@@ -139,12 +178,13 @@ def _parse_domains(value: object) -> tuple[str, ...]:
     return domains
 
 
-def _parse_deny_terms(section: dict[str, object]) -> tuple[tuple[str, str], ...]:
+def _parse_deny_terms(section: dict[str, object], problems: _PolicyProblems) -> tuple[tuple[str, str], ...]:
     """Flatten ``deny_terms`` category tables into ``(UPPER_KIND, term)`` pairs."""
     pairs: list[tuple[str, str]] = []
     for kind, values in section.items():
         clean_kind = re.sub(r"[^A-Z0-9_]", "_", kind.upper()).strip("_") or "CUSTOM"
-        pairs.extend((clean_kind, term) for term in _terms(values, "deny_terms category"))
+        entries = problems.collect(lambda values=values: _terms(values, "deny_terms category"), ())
+        pairs.extend((clean_kind, term) for term in entries)
     return tuple(pairs)
 
 
@@ -155,19 +195,21 @@ def _threshold(value: object) -> float:
     return float(value)
 
 
-def _parse_prose_config(section: dict[str, object]) -> ProseNerConfig:
+def _parse_prose_config(section: dict[str, object], problems: _PolicyProblems) -> ProseNerConfig:
     """Parse ``[prose_ner]`` settings and apply environment variable overrides."""
     if section.keys() - PROSE_KEYS:
-        raise PolicyError("prose_ner contains an unknown key. See dlp-policy.example.toml")
-    threshold = _threshold(section.get("threshold", 0.80))
-    enabled = _boolean(section.get("enabled", False), "prose_ner.enabled")
-    use_onnx = _boolean(section.get("use_onnx", True), "prose_ner.use_onnx")
-    english = _string(section.get("english_model", ""), "prose_ner.english_model")
-    polish = _string(section.get("polish_model", ""), "prose_ner.polish_model")
+        problems.add("prose_ner contains an unknown key. See dlp-policy.example.toml")
+    threshold = problems.collect(lambda: _threshold(section.get("threshold", 0.80)), 0.80)
+    enabled = problems.collect(lambda: _boolean(section.get("enabled", False), "prose_ner.enabled"), False)
+    use_onnx = problems.collect(lambda: _boolean(section.get("use_onnx", True), "prose_ner.use_onnx"), True)
+    english = problems.collect(lambda: _string(section.get("english_model", ""), "prose_ner.english_model"), "")
+    polish = problems.collect(lambda: _string(section.get("polish_model", ""), "prose_ner.polish_model"), "")
+    env_enabled = problems.collect(lambda: _env_bool("DLP_PROSE_NER", enabled), enabled)
+    env_onnx = problems.collect(lambda: _env_bool("DLP_ONNX", use_onnx), use_onnx)
     return ProseNerConfig(
-        enabled=_env_bool("DLP_PROSE_NER", enabled),
+        enabled=env_enabled,
         threshold=threshold,
-        use_onnx=_env_bool("DLP_ONNX", use_onnx),
+        use_onnx=env_onnx,
         english_model=os.getenv("DLP_PROSE_EN_MODEL", english).strip(),
         polish_model=os.getenv("DLP_PROSE_PL_MODEL", polish).strip(),
     )
@@ -194,18 +236,32 @@ def _read_toml(path: Path, source: str, *, optional: bool) -> dict[str, object]:
 
 def _parse_policy(data: dict[str, object]) -> Policy:
     """Validate top-level policy keys and construct a Policy instance."""
+    problems = _PolicyProblems()
     if data.keys() - POLICY_KEYS:
-        raise PolicyError("Unknown policy key. See dlp-policy.example.toml")
+        problems.add("Unknown policy key. See dlp-policy.example.toml")
     allow_terms = DEFAULT_ALLOW_TERMS
     if "allow_terms" in data:
-        allow_terms = frozenset(term.lower() for term in _terms(data["allow_terms"], "allow_terms"))
+        terms = problems.collect(lambda: _terms(data["allow_terms"], "allow_terms"), ())
+        allow_terms = frozenset(term.lower() for term in terms)
+    mask_local = problems.collect(
+        lambda: _boolean(data.get("mask_local_usernames", True), "mask_local_usernames"), True,
+    )
+    mask_private = problems.collect(
+        lambda: _boolean(data.get("mask_private_ips", True), "mask_private_ips"), True,
+    )
+    domains = problems.collect(lambda: _parse_domains(data.get("internal_domains", [])), ())
+    deny_table = problems.collect(lambda: _table(data.get("deny_terms", {}), "deny_terms"), None)
+    deny_terms = _parse_deny_terms(deny_table, problems) if deny_table is not None else ()
+    prose_table = problems.collect(lambda: _table(data.get("prose_ner", {}), "prose_ner"), None)
+    prose_ner = _parse_prose_config(prose_table, problems) if prose_table is not None else ProseNerConfig()
+    problems.raise_if_any()
     return Policy(
-        mask_local_usernames=_boolean(data.get("mask_local_usernames", True), "mask_local_usernames"),
-        mask_private_ips=_boolean(data.get("mask_private_ips", True), "mask_private_ips"),
+        mask_local_usernames=mask_local,
+        mask_private_ips=mask_private,
         allow_terms=allow_terms,
-        internal_domains=_parse_domains(data.get("internal_domains", [])),
-        deny_terms=_parse_deny_terms(_table(data.get("deny_terms", {}), "deny_terms")),
-        prose_ner=_parse_prose_config(_table(data.get("prose_ner", {}), "prose_ner")),
+        internal_domains=domains,
+        deny_terms=deny_terms,
+        prose_ner=prose_ner,
     )
 
 
@@ -223,7 +279,7 @@ def load_policy(path: Path | None = None) -> Policy:
     try:
         return _parse_policy(data)
     except PolicyError as exc:
-        raise PolicyError(f"{source}: {exc}") from None
+        raise PolicyError(f"{source}: {exc}", errors=exc.errors) from None
 
 
 def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern[str]]], re.Pattern[str] | None]:

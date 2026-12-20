@@ -29,6 +29,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
+from agent_dlp.dlp.provenance import EVALUATION_STATUSES, LAYER_NAMES, detector_provenance
 from agent_dlp.dlp.usage import usage_by_model, usage_counts
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from agent_dlp.proxy.session import SCOPE_ID_RE, clear_sessions
@@ -1091,8 +1092,33 @@ def _project_transport(transport: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _valid_layer_list(value: object) -> list[str]:
+    """Validate that value is a list of known detector layer names."""
+    if not isinstance(value, list) or not all(isinstance(item, str) and item in LAYER_NAMES for item in value):
+        raise ValueError
+    return list(value)
+
+
+def _project_detector(detector: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize detector-set identity and execution provenance."""
+    version = _project_stat(detector.get("version"), str)
+    digest = _project_stat(detector.get("digest"), str)
+    digest_prefix = _project_stat(detector.get("digest_prefix"), str)
+    status = _project_stat(detector.get("evaluation_status"), str)
+    if status not in EVALUATION_STATUSES:
+        raise ValueError
+    return {
+        "version": version,
+        "digest": digest,
+        "digest_prefix": digest_prefix,
+        "enabled_layers": _valid_layer_list(detector.get("enabled_layers")),
+        "executed_layers": _valid_layer_list(detector.get("executed_layers")),
+        "evaluation_status": status,
+    }
+
+
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
-    """Populate optional v2 DLP stats sections (limits, budgets, transport, usage)."""
+    """Populate optional v2 DLP stats sections (limits, budgets, detector, transport, usage)."""
     if out["restoration"] is not None:
         count = data["restoration"]["fallbacks"].get("output_limit", 0)
         out["restoration"]["fallbacks"]["output_limit"] = _project_stat(count, int)
@@ -1103,6 +1129,11 @@ def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> Non
         _project_optional_ints(data["performance"]["span_cache"], out["performance"]["span_cache"], BYTE_BUDGET_FIELDS)
     resources = data.get("resources")
     out["resources"] = _project_stat(resources, RESOURCE_FIELDS) if resources else None
+    detector = data.get("detector")
+    if isinstance(detector, Mapping):
+        out["detector"] = _project_detector(detector)
+    elif detector is not None:
+        raise ValueError
     if isinstance(transport := data.get("transport"), Mapping):
         out["transport"] = _project_transport(transport)
     if isinstance(usage := data.get("upstream_usage"), Mapping):
@@ -1255,9 +1286,12 @@ def _collect_stats(recent_limit: int, config: RuntimeConfig) -> dict[str, Any]:
         with ThreadPoolExecutor(max_workers=len(items)) as pool:
             entries = list(pool.map(lambda item: _probe_headroom_entry(item[0], item[1], config), items))
         headroom = _headroom_report(entries)
+    detector = (
+        dlp.get("detector") if isinstance(dlp, Mapping) else None
+    ) if config.mode.dlp_enabled else detector_provenance(disabled=True).to_dict()
     return {
         "schema_version": 1, "mode": config.mode.value, "dlp_enabled": config.mode.dlp_enabled,
-        "uses_headroom": config.mode.uses_headroom, "headroom": headroom, "dlp": dlp,
+        "uses_headroom": config.mode.uses_headroom, "detector": detector, "headroom": headroom, "dlp": dlp,
     }
 
 

@@ -1,8 +1,10 @@
 # ADR-005: Deterministic Session-Scoped DLP Placeholders
 
-- **Status:** Accepted (implemented on `feat/deterministic-session-placeholders`)
-- **Date:** 2026-12-02
-- **Related:** [System Architecture](../architecture.md) · [Threat Model](../../security/threat-model.md) · [P0 Requirements](../../qualification/p0-requirements.md) · [dlp/engine.py](../../../src/agent_dlp/dlp/engine.py) · [dlp/sse.py](../../../src/agent_dlp/dlp/sse.py) · [dlp_headroom_addon.py](../../../src/agent_dlp/proxy/addon.py)
+- **Status:** Accepted — vault scoping amended by [ADR-006](ADR-006-session-scoped-vault-isolation.md) (implemented on `feat/deterministic-session-placeholders`)
+- **Date:** 2026-12-02 (amended 2026-12-20)
+- **Related:** [ADR-006](ADR-006-session-scoped-vault-isolation.md) · [System Architecture](../architecture.md) · [Threat Model](../../security/threat-model.md) · [P0 Requirements](../../qualification/p0-requirements.md) · [dlp/engine.py](../../../src/agent_dlp/dlp/engine.py) · [dlp/sse.py](../../../src/agent_dlp/dlp/sse.py) · [dlp_headroom_addon.py](../../../src/agent_dlp/proxy/addon.py)
+
+> **Amendment note ([ADR-006](ADR-006-session-scoped-vault-isolation.md)):** Deterministic HMAC placeholder derivation, deferred commit, cached snapshots, single-pass `PRIO_LITERAL` isolation, and per-flow cleanup remain in effect. Vault scoping was amended to default to authenticated launcher-session isolation (`proxy.vault_scope = "session"`), with stack-wide scoping retained as an explicit compatibility option (`proxy.vault_scope = "shared"`). This document is preserved below as historical context.
 
 ---
 

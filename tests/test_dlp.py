@@ -56,7 +56,11 @@ from agent_dlp.dlp.local import (
     MAX_INPUT_BYTES, MAX_REPORTED_FINDINGS, UnsupportedInputError, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
 )
-from agent_dlp.dlp.policy import MAX_POLICY_BYTES, POLICY_FINGERPRINT_ENV, Policy, PolicyError, ProseNerConfig, load_policy
+from agent_dlp.dlp.policy import (
+    MAX_POLICY_BYTES, MAX_VALIDATION_ERRORS as MAX_POLICY_ERRORS, POLICY_FINGERPRINT_ENV, Policy, PolicyError,
+    ProseNerConfig, load_policy,
+)
+from agent_dlp.dlp.provenance import DETECTOR_SET_VERSION, detector_provenance, detector_set_digest
 from agent_dlp.dlp.prose import extract_prose_segments
 from agent_dlp.dlp.secrets import _scan_structured, scan_secrets
 from agent_dlp.dlp.sse import split_safe_and_hold
@@ -995,6 +999,54 @@ class RuntimeConfigTests(unittest.TestCase):
             state.write_text('[{"pid": true, "created": 1}]', encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Invalid stack process state"):
                 read_state(state)
+
+    def test_runtime_config_aggregates_multiple_safe_validation_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            config_file = Path(folder) / "bad.toml"
+            config_file.write_text(
+                'schema_version = 9\n'
+                'private_top_key = "private-secret-val"\n'
+                'mode = "private-mode"\n'
+                '[proxy]\n'
+                'port = 99999\n'
+                'private_proxy_key = 1\n'
+                '[lifecycle]\n'
+                'startup_timeout_seconds = -5\n'
+                '[observability]\n'
+                'event_log = "private-bool"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as exc_info:
+                load_runtime_config(
+                    config_file=str(config_file),
+                    environ={"DLP_OPENAI_PORT": "private-port"},
+                    overrides={"private_override": "private-value"},
+                )
+            exc = exc_info.exception
+            message = str(exc)
+            self.assertGreaterEqual(len(exc.errors), 7)
+            for snippet in (
+                "schema_version must be 1.",
+                "unknown top-level setting",
+                "Invalid table or unknown setting in [proxy].",
+                "unknown setting",
+                "openai_port must be numeric.",
+                "mode must be",
+                "proxy.port must be",
+                "lifecycle.startup_timeout_seconds must be",
+                "observability.event_log must be",
+            ):
+                self.assertIn(snippet, message)
+            self.assertNotIn("private", message)
+
+    def test_runtime_config_bounds_validation_errors(self) -> None:
+        problems = runtime_config._ConfigProblems(limit=3)
+        for idx in range(5):
+            problems.add(f"field_{idx} is invalid.")
+        with self.assertRaises(ConfigError) as exc_info:
+            problems.raise_if_any()
+        self.assertEqual(len(exc_info.exception.errors), 3)
+        self.assertIn("Additional configuration errors omitted (limit 3).", str(exc_info.exception))
 
 
 class RouteRegistryTests(unittest.TestCase):
@@ -6049,6 +6101,101 @@ class PolicyLoadingTests(unittest.TestCase):
                         addon.running()
                     output.assert_not_called()
                     self.assertIsNone(addon.scanner)
+
+    def test_policy_aggregates_multiple_safe_errors_and_bounds_count(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "multi.toml"
+            path.write_text(
+                'canary_unknown = true\n'
+                'mask_private_ips = "canary-val"\n'
+                'internal_domains = ["*.canary-val"]\n'
+                '[prose_ner]\n'
+                'canary_nested = 1\n'
+                'threshold = 2.5\n'
+                'enabled = "canary-val"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(PolicyError) as exc_info:
+                load_policy(path)
+            exc = exc_info.exception
+            message = str(exc)
+            self.assertGreaterEqual(len(exc.errors), 6)
+            for snippet in (
+                "Unknown policy key",
+                "mask_private_ips must be a boolean",
+                "internal_domains entries must be literal DNS suffixes",
+                "prose_ner contains an unknown key",
+                "prose_ner.threshold must be a number",
+                "prose_ner.enabled must be a boolean",
+            ):
+                self.assertIn(snippet, message)
+            self.assertNotIn("canary", message)
+
+            many_lines = ["[deny_terms]"] + [f"private_cat_{idx} = 42" for idx in range(MAX_POLICY_ERRORS + 4)]
+            path.write_text("\n".join(many_lines) + "\n", encoding="utf-8")
+            with self.assertRaises(PolicyError) as bounded_info:
+                load_policy(path)
+            self.assertEqual(len(bounded_info.exception.errors), MAX_POLICY_ERRORS)
+            self.assertIn(f"additional validation errors omitted (limit {MAX_POLICY_ERRORS})", str(bounded_info.exception))
+            self.assertNotIn("private_cat", str(bounded_info.exception))
+
+    def test_detector_provenance_identity_execution_and_reports(self) -> None:
+        from agent_dlp.stack.report import _diff_dlp
+
+        digest = detector_set_digest()
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(digest, detector_set_digest())
+
+        base_scanner = Scanner(Policy())
+        custom_policy = Policy(deny_terms=(("PROJECT", "PrivateCodename"),), internal_domains=("corp.internal",))
+        custom_scanner = Scanner(custom_policy)
+        self.assertNotEqual(base_scanner.policy.fingerprint(), custom_policy.fingerprint())
+        self.assertEqual(base_scanner.detector_provenance().digest, custom_scanner.detector_provenance().digest)
+
+        idle = custom_scanner.detector_provenance()
+        self.assertEqual(idle.version, DETECTOR_SET_VERSION)
+        self.assertEqual(idle.digest_prefix, digest[:12])
+        self.assertEqual(idle.enabled_layers, ("secrets", "pii", "policy"))
+        self.assertEqual(idle.executed_layers, ())
+        self.assertEqual(idle.evaluation_status, "complete")
+
+        report = scan_text_input(custom_scanner, "Contact PrivateCodename")
+        serialized = report.to_dict()
+        self.assertEqual(serialized["detector"]["executed_layers"], ["secrets", "pii", "policy"])
+        self.assertEqual(serialized["detector"]["digest"], digest)
+        self.assertNotIn("PrivateCodename", json.dumps(serialized))
+        self.assertNotIn("detector", local_dlp.error_report("invalid_utf8", "bad").to_dict())
+
+        custom_scanner.reset_metrics()
+        self.assertEqual(custom_scanner.detector_provenance().executed_layers, ())
+        disabled = detector_provenance(disabled=True)
+        self.assertEqual((disabled.enabled_layers, disabled.executed_layers, disabled.evaluation_status), ((), (), "disabled"))
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(stack, "headroom_live_stats", return_value=None):
+            root = Path(folder)
+            stats = DLPStats(root / "dlp-stats.json")
+            stats.reset(policy=custom_policy, scanner=custom_scanner)
+            stats._flush_pending()
+            cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=root)
+            live = stack.stats_report(config=cfg)
+            self.assertEqual(live["detector"]["digest_prefix"], digest[:12])
+            self.assertEqual(live["detector"]["executed_layers"], [])
+            self.assertEqual(live["dlp"]["detector"], live["detector"])
+            diff = _diff_dlp(None, live["dlp"])
+            assert diff is not None
+            self.assertEqual(diff["detector"], live["detector"])
+
+            comp_cfg = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY, state_dir=root)
+            comp = stack.stats_report(config=comp_cfg)
+            self.assertIsNone(comp["dlp"])
+            self.assertEqual(comp["detector"]["evaluation_status"], "disabled")
+            self.assertEqual(comp["detector"]["enabled_layers"], [])
+
+            bad_payload = json.loads((root / "dlp-stats.json").read_text(encoding="utf-8"))
+            bad_payload["detector"]["enabled_layers"] = ["unknown_layer"]
+            (root / "dlp-stats.json").write_text(json.dumps(bad_payload), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "unreadable or corrupt"):
+                stack._read_dlp_report(root / "dlp-stats.json", 4)
 
 
 class RegressionGateTests(unittest.TestCase):

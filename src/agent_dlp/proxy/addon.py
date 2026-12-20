@@ -488,6 +488,7 @@ class DLPStats:
             },
             "resources": {},
             "policy": None,
+            "detector": None,
             "transport": {
                 "client_http": {},
                 "response_framing": {},
@@ -582,6 +583,8 @@ class DLPStats:
         performance = self.data["performance"]
         performance["span_cache"] = {**asdict(cache), "hit_rate_pct": cache.hit_rate_pct}
         self.data["resources"] = self._resources_provider() if self._resources_provider is not None else {}
+        if scanner is not None:
+            self.data["detector"] = scanner.detector_provenance().to_dict()
         latency = performance["scan_latency_ms"]
         samples = sorted(self._scan_samples)
         if samples:
