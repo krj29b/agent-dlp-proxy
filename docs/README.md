@@ -46,7 +46,7 @@ Choose a guide for a task, a reference for a contract, or a qualification record
 - [Development session results](qualification/development-session-results.md)
 - [Performance regression qualification](qualification/performance-regressions.md)
 - [Provider protocol compatibility](qualification/protocol-compatibility.md)
-- [Release Baseline Qualification Evidence (`v0.2.0`)](qualification/release-evidence.md)
+- [Release qualification evidence for v0.9.2 and the v0.2.0 baseline](qualification/release-evidence.md)
 - [Upgrade and rollback qualification](qualification/upgrade-rollback.md)
 
 Qualification documents record evidence for particular revisions; they are not current-release certification.
