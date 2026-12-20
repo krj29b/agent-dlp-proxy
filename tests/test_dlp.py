@@ -50,7 +50,8 @@ from agent_dlp.dlp import local as local_dlp
 from agent_dlp.dlp import policy as policy_module
 from agent_dlp.dlp import sse as sse_module
 from agent_dlp.dlp.engine import (
-    BudgetExceeded, DEFAULT_SCOPE, MAX_MAPPINGS, MAX_SESSION_MAPPINGS, SensitiveJsonField, SessionVault, walk,
+    BudgetExceeded, DEFAULT_SCOPE, IncompleteEvaluation, MAX_MAPPINGS, MAX_SESSION_MAPPINGS,
+    SensitiveJsonField, SessionVault, walk,
 )
 from agent_dlp.dlp.local import (
     MAX_INPUT_BYTES, MAX_REPORTED_FINDINGS, UnsupportedInputError, read_bounded_file, read_bounded_stdin,
@@ -101,7 +102,7 @@ from agent_dlp.stack import manager as stack
 from agent_dlp.stack import runner as service_runner
 from agent_dlp.stack.manager import format_dlp_stats, format_headroom_stats
 from agent_dlp.stack.state import Phase, StackState, read_state, write_state
-from benchmarks import accuracy, eval_report
+from benchmarks import accuracy, conformance, eval_report
 from tests.test_codex_completions import CodexCompletionTests
 from tests.test_session_analysis import SessionAnalysisTests
 from benchmarks.corpus import build_corpus, corpus_manifest
@@ -6197,6 +6198,134 @@ class PolicyLoadingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "unreadable or corrupt"):
                 stack._read_dlp_report(root / "dlp-stats.json", 4)
 
+    def test_explicit_incomplete_and_failed_evaluation_semantics(self) -> None:
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+        from agent_dlp.hooks.engine import evaluate_event
+        from agent_dlp.hooks.types import DecisionKind, EventKind, HookMode, NormalizedEvent, ReasonCode
+
+        scanner = Scanner(Policy())
+        text = "Contact sample@fixture.invalid with key AKIA" + "Z" * 16
+
+        def raise_incomplete(_text: str, _policy: Policy) -> list[Span]:
+            raise IncompleteEvaluation("budget exhausted", status="incomplete")
+
+        def raise_failed(_text: str, _deny: Any, _dom: Any) -> list[Span]:
+            raise RuntimeError("boom")
+
+        with patch.object(engine_module, "scan_pii", side_effect=raise_incomplete):
+            ev = scanner.evaluate_text(text)
+            self.assertFalse(ev.is_complete)
+            self.assertEqual(ev.status, "incomplete")
+            self.assertEqual(ev.executed_layers, ("secrets", "policy"))
+            self.assertEqual(ev.incomplete_layers, ("pii",))
+            self.assertEqual([span.kind for span in ev.spans], ["SECRET"])
+            with self.assertRaises(IncompleteEvaluation) as info:
+                scanner.detect_text(text)
+            self.assertEqual(info.exception.status, "incomplete")
+            self.assertEqual(info.exception.incomplete_layers, ("pii",))
+
+            # Incomplete evaluation must never populate sanitize_cache.
+            with self.assertRaises(IncompleteEvaluation):
+                scanner.sanitize({"text": "clean text"}, commit=False)
+            self.assertEqual(scanner.cache_metrics().entries, 0)
+
+            local_rep = scan_text_input(scanner, text)
+            self.assertEqual((local_rep.status, local_rep.decision), ("error", "indeterminate"))
+            self.assertEqual(local_rep.errors[0].code, "incomplete_evaluation")
+            assert local_rep.detector is not None
+            self.assertEqual(local_rep.detector.evaluation_status, "incomplete")
+            self.assertEqual(local_rep.detector.incomplete_layers, ("pii",))
+            self.assertEqual(local_rep.to_dict()["detector"]["incomplete_layers"], ["pii"])
+            self.assertNotIn("sample@fixture.invalid", json.dumps(local_rep.to_dict()))
+            self.assertIsNone(sanitize_text_input(scanner, text).output)
+
+            adapter = DEFAULT_HOOK_REGISTRY.get("claude-code")
+            assert adapter is not None
+            hook_event = NormalizedEvent("claude-code", EventKind.USER_PROMPT_SUBMIT, "UserPromptSubmit", texts=(text,))
+            hook_res = evaluate_event(scanner, adapter, hook_event, mode=HookMode.ENFORCE)
+            self.assertEqual((hook_res.status, hook_res.decision, hook_res.enforced_action), ("error", DecisionKind.INDETERMINATE, "deny"))
+            self.assertEqual(hook_res.reason_code, ReasonCode.SCANNER_ERROR)
+
+            with tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / "sample.txt"
+                src.write_text(text, encoding="utf-8")
+                out, err = StringIO(), StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(agent_dlp.main(["scan", "--json", str(src)]), 2)
+                parsed = json.loads(out.getvalue())
+                self.assertEqual(parsed["errors"][0]["code"], "incomplete_evaluation")
+                self.assertEqual(parsed["detector"]["evaluation_status"], "incomplete")
+                out2, err2 = StringIO(), StringIO()
+                with redirect_stdout(out2), redirect_stderr(err2):
+                    self.assertEqual(agent_dlp.main(["sanitize", str(src)]), 2)
+                self.assertEqual(out2.getvalue(), "")
+                self.assertIn("did not complete", err2.getvalue())
+
+        # Subsequent call after transient incomplete failure scans fresh and caches normally.
+        sanitized, mapping = scanner.sanitize({"text": "clean text"}, commit=False)
+        self.assertEqual((sanitized, mapping), ({"text": "clean text"}, {}))
+        self.assertEqual(scanner.cache_metrics().entries, 1)
+
+        # Failed layer takes precedence over incomplete layer.
+        with (
+            patch.object(engine_module, "scan_pii", side_effect=raise_incomplete),
+            patch.object(engine_module, "scan_policy", side_effect=raise_failed),
+        ):
+            ev_failed = scanner.evaluate_text(text)
+            self.assertEqual(ev_failed.status, "failed")
+            self.assertEqual(ev_failed.incomplete_layers, ("pii", "policy"))
+            rep_failed = scan_text_input(scanner, text)
+            self.assertEqual(rep_failed.errors[0].code, "internal_error")
+            assert rep_failed.detector is not None
+            self.assertEqual(rep_failed.detector.evaluation_status, "failed")
+
+        # Findings truncation stays orthogonal to evaluation completeness.
+        with patch.object(local_dlp, "MAX_REPORTED_FINDINGS", 1):
+            trunc_rep = scan_text_input(scanner, "a@fixture.invalid b@fixture.invalid")
+            self.assertTrue(trunc_rep.summary.truncated)
+            self.assertEqual(trunc_rep.summary.findings, 2)
+            assert trunc_rep.detector is not None
+            self.assertEqual(trunc_rep.detector.evaluation_status, "complete")
+
+        # Stack stats projection validates optional incomplete_layers.
+        projected = stack._project_detector(detector_provenance(incomplete_layers=("pii",)).to_dict())
+        self.assertEqual(projected["incomplete_layers"], ["pii"])
+        with self.assertRaises(ValueError):
+            stack._project_detector({**detector_provenance().to_dict(), "incomplete_layers": ["bogus"]})
+
+    def test_proxy_incomplete_and_failed_evaluation_fail_closed(self) -> None:
+        async def scenario(exc: IncompleteEvaluation, expected_reason: str, expected_body: bytes) -> None:
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                events_path = root / "dlp-events.jsonl"
+                addon = DLP(root / "dlp-stats.json")
+                addon.stats = DLPStats(root / "dlp-stats.json", event_log=events_path)
+                addon.scanner = Scanner(Policy())
+                flow = FakeFlow(request=FakeRequest(content=json.dumps({"input": "hello"}).encode("utf-8")))
+                with patch.object(engine_module, "scan_pii", side_effect=exc):
+                    await addon.request(cast(HTTPFlow, flow))
+                addon.stats._flush_pending()
+                assert flow.response is not None
+                self.assertEqual(flow.response.status_code, 422)
+                self.assertEqual(flow.response.raw_content, expected_body)
+                self.assertEqual(addon.stats.data["blocked"], 1)
+                self.assertEqual(addon.stats.data["blocked_by_status"]["422"], 1)
+                self.assertEqual(addon.stats.data["requests"], 0)
+                self.assertEqual(addon.scanner.cache_metrics().entries, 0)
+                logged = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line]
+                self.assertEqual(logged[-1]["reason"], expected_reason)
+
+        asyncio.run(scenario(
+            IncompleteEvaluation("budget", status="incomplete"),
+            "incomplete_evaluation",
+            b"DLP evaluation did not complete",
+        ))
+        asyncio.run(scenario(
+            IncompleteEvaluation("boom", status="failed"),
+            "sanitize_error",
+            b"DLP could not sanitize the request",
+        ))
+
 
 class RegressionGateTests(unittest.TestCase):
     def test_deterministic_smoke(self) -> None:
@@ -6510,6 +6639,108 @@ class DetectorAccuracyTests(unittest.TestCase):
         self.assertEqual(report["suites"]["evaluation"]["revision"], accuracy.CORPUS_REVISIONS["evaluation"])
         self.assertNotIn("[REDACTED_", reports)
         self.assertIn("Overlapping spans", markdown)
+
+
+class DetectorConformanceTests(unittest.TestCase):
+    def test_corpus_passes_all_surfaces_and_covers_default_categories(self) -> None:
+        cases = conformance.load_conformance_cases()
+        self.assertGreaterEqual(len(cases), 60)
+        covered_default = {
+            span.category for case in cases if case.profile == "default" for span in case.spans
+        }
+        self.assertEqual(covered_default, accuracy.DEFAULT_CATEGORIES)
+        report = conformance.run_conformance(cases=cases)
+        self.assertEqual(report.cases_failed, 0, report.to_dict()["failures"])
+        self.assertEqual(report.cases_passed, len(cases))
+        self.assertEqual(report.detector["digest"], detector_set_digest())
+        self.assertEqual(report.detector["evaluation_status"], "complete")
+
+    def test_conformance_failure_report_omits_raw_values_and_cli_exit_codes(self) -> None:
+        canary = "canary-conformance-secret@fixture.invalid"
+        mismatched = conformance.ConformanceCase(
+            id="synthetic.mismatch",
+            text=f"Mail {canary}",
+            profile="default",
+            field="text",
+            surfaces=conformance.ALL_SURFACES,
+            decision="allow",
+            categories=(),
+            spans=(),
+            sanitized_template="Mail untouched",
+        )
+        report = conformance.run_conformance(cases=(mismatched,))
+        self.assertEqual(report.cases_failed, 1)
+        self.assertEqual({item.surface for item in report.failures}, set(conformance.ALL_SURFACES))
+        serialized = json.dumps(report.to_dict())
+        self.assertNotIn(canary, serialized)
+        self.assertNotIn("Mail ", serialized)
+
+        with tempfile.TemporaryDirectory() as folder:
+            out_path = Path(folder) / "conformance.json"
+            stdout = StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(conformance.main(["--output", str(out_path)]), 0)
+            self.assertIn("Conformance PASS:", stdout.getvalue())
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(loaded["cases_failed"], 0)
+
+            bad_dir = Path(folder) / "bad_corpus"
+            bad_dir.mkdir()
+            (bad_dir / "fail.jsonl").write_text(
+                json.dumps({
+                    "id": "bad.expect",
+                    "input": f"Mail {canary}",
+                    "expect": {"decision": "allow", "categories": [], "spans": []},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            fail_out = StringIO()
+            with redirect_stdout(fail_out):
+                self.assertEqual(conformance.main(["--corpus-dir", str(bad_dir)]), 1)
+            self.assertIn("Conformance FAIL:", fail_out.getvalue())
+            self.assertNotIn(canary, fail_out.getvalue())
+
+    def test_conformance_loader_rejects_malformed_cases(self) -> None:
+        bad_payloads = [
+            "[]",
+            json.dumps({"id": "", "input": "x", "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "profile": "missing", "input": "x", "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "field": "", "input": "x", "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "include_literals": "yes", "input": "x", "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input": "x", "input_parts": ["x"], "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input": 123, "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input_parts": [], "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input_parts": [{"repeat": ["x", -1]}], "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input": "x", "surfaces": ["unknown"], "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input": "x", "surfaces": ["scanner", "scanner"], "expect": {"decision": "allow", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input": "x", "expect": "bad"}),
+            json.dumps({"id": "a", "input": "x", "expect": {"decision": "deny", "categories": [], "spans": []}}),
+            json.dumps({"id": "a", "input": "x", "expect": {"decision": "allow", "categories": ["B", "A"], "spans": []}}),
+            json.dumps({"id": "a", "input": "x", "expect": {"decision": "allow", "categories": ["A"], "spans": []}}),
+            json.dumps({"id": "a", "input": "xy", "expect": {"decision": "redact", "categories": ["A"], "spans": [{"start": 0, "end": 5, "category": "A"}]}}),
+            json.dumps({"id": "a", "input": "xy", "expect": {"decision": "redact", "categories": ["A"], "spans": ["bad"]}}),
+            json.dumps({"id": "a", "input": "xy", "expect": {"decision": "redact", "categories": ["A"], "spans": [{"start": "0", "end": 1, "category": "A"}]}}),
+            json.dumps({"id": "a", "input": "xy", "expect": {"decision": "allow", "categories": [], "spans": [], "sanitized_template": 5}}),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            empty_dir = Path(folder) / "empty"
+            empty_dir.mkdir()
+            with self.assertRaises(ValueError):
+                conformance.load_conformance_cases(empty_dir)
+
+            for index, raw in enumerate(bad_payloads):
+                case_dir = Path(folder) / f"bad_{index}"
+                case_dir.mkdir()
+                (case_dir / "cases.jsonl").write_text(raw + "\n", encoding="utf-8")
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    conformance.load_conformance_cases(case_dir)
+
+            dup_dir = Path(folder) / "dup"
+            dup_dir.mkdir()
+            line = json.dumps({"id": "same", "input": "x", "expect": {"decision": "allow", "categories": [], "spans": []}})
+            (dup_dir / "cases.jsonl").write_text(f"{line}\n\n{line}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate case id"):
+                conformance.load_conformance_cases(dup_dir)
 
 
 class QualityGateTests(unittest.TestCase):
@@ -8140,7 +8371,8 @@ def main(argv: list[str] | None = None) -> int:
         classes.extend((
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
-            TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, QualityGateTests, RepositoryToolTests,
+            TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, DetectorConformanceTests,
+            QualityGateTests, RepositoryToolTests,
             SessionReportTests, SkillPackageTests, EvalReportTests, SessionAnalysisTests, CodexCompletionTests,
             RuntimeHooksTests,
         ))

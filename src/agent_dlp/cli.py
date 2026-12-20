@@ -674,6 +674,10 @@ def _local_error(args: argparse.Namespace, code: str, message: str, exit_code: i
 def _sanitize_to_stdout(scanner: Scanner, text: str) -> int:
     result = sanitize_text_input(scanner, text)
     if result.output is None:
+        if result.report.status == "error":
+            detail = result.report.errors[0].message if result.report.errors else "Local scan or sanitization failed."
+            print(f"agent-dlp: {detail}", file=sys.stderr)
+            return 2
         print("agent-dlp: Policy blocked the input.", file=sys.stderr)
         return 1
     _write_local_stdout(result.output)
@@ -699,6 +703,8 @@ def _scan_or_sanitize(args: argparse.Namespace) -> int:
     except Exception:
         return _local_error(args, "internal_error", "Local scan or sanitization failed.", 2)
     _emit_scan(report, json_output=args.json)
+    if report.status == "error":
+        return 2
     return 0 if report.decision == "allow" else 1
 
 

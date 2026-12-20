@@ -12,7 +12,9 @@ from typing import Any, Literal
 
 from agent_dlp.dlp.pii import scan_pii
 from agent_dlp.dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
-from agent_dlp.dlp.provenance import DetectorProvenance, detector_provenance
+from agent_dlp.dlp.provenance import (
+    ActiveEvaluationStatus, DetectorProvenance, EvaluationStatus, LayerName, detector_provenance,
+)
 from agent_dlp.dlp.secrets import scan_secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, apply_spans, resolve_spans
 
@@ -95,6 +97,38 @@ class BudgetExceeded(ValueError):
 
 class SensitiveJsonField(ValueError):
     """A strict request contains a detection in a field that must stay intact."""
+
+
+class IncompleteEvaluation(RuntimeError):
+    """A required detection layer failed or exhausted its evaluation budget."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Literal["incomplete", "failed"] = "incomplete",
+        incomplete_layers: tuple[LayerName, ...] = (),
+        executed_layers: tuple[LayerName, ...] = (),
+    ) -> None:
+        super().__init__(message)
+        self.status: Literal["incomplete", "failed"] = status
+        self.incomplete_layers: tuple[LayerName, ...] = incomplete_layers
+        self.executed_layers: tuple[LayerName, ...] = executed_layers
+
+
+@dataclass(frozen=True)
+class DetectionEvaluation:
+    """Result of evaluating one text input across configured detection layers."""
+
+    spans: tuple[Span, ...]
+    status: ActiveEvaluationStatus
+    executed_layers: tuple[LayerName, ...]
+    incomplete_layers: tuple[LayerName, ...] = ()
+
+    @property
+    def is_complete(self) -> bool:
+        """Return True only when every configured detection layer completed."""
+        return self.status == "complete"
 
 
 def _utf8_len(text: str) -> int:
@@ -684,11 +718,24 @@ class Scanner:
             self._cache_peak_bytes = self._cache_bytes
             self._scans_executed = False
 
-    def detector_provenance(self, *, executed: bool | None = None) -> DetectorProvenance:
+    def detector_provenance(
+        self,
+        *,
+        executed: bool | None = None,
+        executed_layers: tuple[LayerName, ...] | None = None,
+        evaluation_status: EvaluationStatus | None = None,
+        incomplete_layers: tuple[LayerName, ...] = (),
+    ) -> DetectorProvenance:
         """Return built-in detector-set identity and execution layer provenance."""
         with self.lock:
             has_executed = self._scans_executed if executed is None else executed
-        return detector_provenance(prose_ner_enabled=self.prose_ner is not None, executed=has_executed)
+        return detector_provenance(
+            prose_ner_enabled=self.prose_ner is not None,
+            executed=has_executed,
+            executed_layers=executed_layers,
+            evaluation_status=evaluation_status,
+            incomplete_layers=incomplete_layers,
+        )
 
     def _remember(self, digest: bytes, spans: list[Span]) -> None:
         compact = tuple((span.start, span.end, span.kind) for span in spans)
@@ -707,8 +754,32 @@ class Scanner:
             self._cache_bytes = max(0, self._cache_bytes - self._cache_sizes.pop(old_digest, 0))
         self._cache_peak_bytes = max(self._cache_peak_bytes, self._cache_bytes)
 
-    def detect_text(self, text: str, *, include_literals: bool = False) -> tuple[Span, ...]:
-        """Resolve detections without updating the vault or the span cache."""
+    def _configured_layers(self, text: str) -> tuple[tuple[LayerName, Callable[[], list[Span]]], ...]:
+        """Return ordered (layer_name, scan_fn) pairs for all configured detection layers."""
+        layers: list[tuple[LayerName, Callable[[], list[Span]]]] = [
+            ("secrets", lambda: scan_secrets(text)),
+            ("pii", lambda: scan_pii(text, self.policy)),
+            ("policy", lambda: scan_policy(text, self._deny_patterns, self._domain_pattern)),
+        ]
+        if self.prose_ner is not None:
+            prose = self.prose_ner
+            layers.append(("prose_ner", lambda: prose.scan(text)))
+        return tuple(layers)
+
+    @staticmethod
+    def _run_layer(
+        scan_fn: Callable[[], list[Span]],
+    ) -> tuple[list[Span], Literal["complete", "incomplete", "failed"]]:
+        """Run one detection layer, classifying budget exhaustion separately from errors."""
+        try:
+            return scan_fn(), "complete"
+        except IncompleteEvaluation as exc:
+            return [], exc.status
+        except Exception:
+            return [], "failed"
+
+    def evaluate_text(self, text: str, *, include_literals: bool = False) -> DetectionEvaluation:
+        """Evaluate ``text`` across configured layers and report explicit completeness status."""
         with self.lock:
             self._scans_executed = True
         spans = (
@@ -716,12 +787,35 @@ class Scanner:
             if include_literals and "[REDACTED_" in text
             else []
         )
-        spans.extend(scan_secrets(text))
-        spans.extend(scan_pii(text, self.policy))
-        spans.extend(scan_policy(text, self._deny_patterns, self._domain_pattern))
-        if self.prose_ner is not None:
-            spans.extend(self.prose_ner.scan(text))
-        return tuple(resolve_spans(text, spans, self.policy.allow_terms))
+        executed: list[LayerName] = []
+        incomplete: list[LayerName] = []
+        status: ActiveEvaluationStatus = "complete"
+        for name, scan_fn in self._configured_layers(text):
+            layer_spans, layer_status = self._run_layer(scan_fn)
+            if layer_status == "complete":
+                executed.append(name)
+                spans.extend(layer_spans)
+            else:
+                incomplete.append(name)
+                if layer_status == "failed" or status == "complete":
+                    status = layer_status
+        resolved = tuple(resolve_spans(text, spans, self.policy.allow_terms))
+        return DetectionEvaluation(resolved, status, tuple(executed), tuple(incomplete))
+
+    def _require_complete(self, evaluation: DetectionEvaluation) -> tuple[Span, ...]:
+        """Return resolved spans or raise IncompleteEvaluation when any layer did not complete."""
+        if evaluation.status != "complete":
+            raise IncompleteEvaluation(
+                "DLP evaluation did not complete across all required layers",
+                status=evaluation.status,
+                incomplete_layers=evaluation.incomplete_layers,
+                executed_layers=evaluation.executed_layers,
+            )
+        return evaluation.spans
+
+    def detect_text(self, text: str, *, include_literals: bool = False) -> tuple[Span, ...]:
+        """Resolve detections without updating the vault or the span cache (fails closed)."""
+        return self._require_complete(self.evaluate_text(text, include_literals=include_literals))
 
     def _detect(self, text: str) -> list[Span]:
         return list(self.detect_text(text, include_literals=True))
@@ -735,7 +829,8 @@ class Scanner:
                 self.sanitize_cache.move_to_end(digest)
                 return [Span(start, end, kind, 0) for start, end, kind in cached]
             self._cache_misses += 1
-        resolved = self._detect(text)
+        evaluation = self.evaluate_text(text, include_literals=True)
+        resolved = list(self._require_complete(evaluation))
         with self.lock:
             self._remember(digest, resolved)
         return resolved

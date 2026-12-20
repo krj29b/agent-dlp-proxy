@@ -12,10 +12,11 @@ from agent_dlp.dlp.types import PRIO_LITERAL, PRIO_PII, PRIO_POLICY, PRIO_PROSE,
 
 DETECTOR_SET_VERSION = "1"
 LAYER_NAMES: tuple[str, ...] = ("secrets", "pii", "policy", "prose_ner")
-EVALUATION_STATUSES: tuple[str, ...] = ("complete", "disabled")
+EVALUATION_STATUSES: tuple[str, ...] = ("complete", "incomplete", "failed", "disabled")
 
 type LayerName = Literal["secrets", "pii", "policy", "prose_ner"]
-type EvaluationStatus = Literal["complete", "disabled"]
+type ActiveEvaluationStatus = Literal["complete", "incomplete", "failed"]
+type EvaluationStatus = Literal["complete", "incomplete", "failed", "disabled"]
 
 _BASE_LAYERS: tuple[LayerName, ...] = ("secrets", "pii", "policy")
 
@@ -30,10 +31,11 @@ class DetectorProvenance:
     enabled_layers: tuple[LayerName, ...]
     executed_layers: tuple[LayerName, ...]
     evaluation_status: EvaluationStatus
+    incomplete_layers: tuple[LayerName, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize detector provenance to a JSON-compatible dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "version": self.version,
             "digest": self.digest,
             "digest_prefix": self.digest_prefix,
@@ -41,6 +43,9 @@ class DetectorProvenance:
             "executed_layers": list(self.executed_layers),
             "evaluation_status": self.evaluation_status,
         }
+        if self.incomplete_layers:
+            payload["incomplete_layers"] = list(self.incomplete_layers)
+        return payload
 
 
 @lru_cache(maxsize=1)
@@ -67,6 +72,9 @@ def detector_provenance(
     prose_ner_enabled: bool = False,
     executed: bool = False,
     disabled: bool = False,
+    executed_layers: tuple[LayerName, ...] | None = None,
+    evaluation_status: EvaluationStatus | None = None,
+    incomplete_layers: tuple[LayerName, ...] = (),
 ) -> DetectorProvenance:
     """Build a DetectorProvenance record without dynamic policy terms or raw input data."""
     digest = detector_set_digest()
@@ -80,12 +88,14 @@ def detector_provenance(
             evaluation_status="disabled",
         )
     enabled: tuple[LayerName, ...] = (*_BASE_LAYERS, "prose_ner") if prose_ner_enabled else _BASE_LAYERS
-    executed_layers: tuple[LayerName, ...] = enabled if executed else ()
+    ran = executed_layers if executed_layers is not None else (enabled if executed else ())
+    status: EvaluationStatus = evaluation_status or ("incomplete" if incomplete_layers else "complete")
     return DetectorProvenance(
         version=DETECTOR_SET_VERSION,
         digest=digest,
         digest_prefix=digest[:12],
         enabled_layers=enabled,
-        executed_layers=executed_layers,
-        evaluation_status="complete",
+        executed_layers=ran,
+        evaluation_status=status,
+        incomplete_layers=incomplete_layers,
     )

@@ -10,7 +10,7 @@ import re
 import stat
 from typing import Any, BinaryIO, Literal
 
-from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.engine import IncompleteEvaluation, Scanner
 from agent_dlp.dlp.provenance import DetectorProvenance
 from agent_dlp.dlp.types import Span, apply_spans
 
@@ -144,10 +144,17 @@ def read_bounded_file(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> str:
         raise UnsupportedInputError("unreadable_input", "Could not read the input.") from None
 
 
-def error_report(code: str, message: str, *, input_id: str = "input-1") -> ScanReport:
+def error_report(
+    code: str,
+    message: str,
+    *,
+    input_id: str = "input-1",
+    detector: DetectorProvenance | None = None,
+) -> ScanReport:
     """Construct an indeterminate error ScanReport with a single safe ScanError."""
     return ScanReport(
         SCHEMA_VERSION, "error", "indeterminate", ScanSummary(0, 1, 0), (), (ScanError(input_id, code, message),),
+        detector=detector,
     )
 
 
@@ -186,15 +193,43 @@ def _report(
     )
 
 
+def _incomplete_report(scanner: Scanner, exc: IncompleteEvaluation, input_id: str) -> ScanReport:
+    """Build an indeterminate error report when required detection layers did not complete."""
+    detector = scanner.detector_provenance(
+        executed_layers=exc.executed_layers,
+        evaluation_status=exc.status,
+        incomplete_layers=exc.incomplete_layers,
+    )
+    if exc.status == "incomplete":
+        return error_report(
+            "incomplete_evaluation",
+            "DLP evaluation did not complete across all required layers.",
+            input_id=input_id,
+            detector=detector,
+        )
+    return error_report(
+        "internal_error",
+        "Local scan or sanitization failed.",
+        input_id=input_id,
+        detector=detector,
+    )
+
+
 def scan_text_input(scanner: Scanner, text: str, *, input_id: str = "input-1") -> ScanReport:
     """Scan plain text and return a metadata-only ScanReport."""
-    spans = scanner.detect_text(text)
+    try:
+        spans = scanner.detect_text(text)
+    except IncompleteEvaluation as exc:
+        return _incomplete_report(scanner, exc, input_id)
     return _report(text, spans, input_id, detector=scanner.detector_provenance(executed=True))
 
 
 def sanitize_text_input(scanner: Scanner, text: str, *, input_id: str = "input-1") -> SanitizeResult:
     """Scan plain text and replace detected spans with irreversible ``[REDACTED:KIND]`` tokens."""
-    spans = scanner.detect_text(text)
+    try:
+        spans = scanner.detect_text(text)
+    except IncompleteEvaluation as exc:
+        return SanitizeResult(_incomplete_report(scanner, exc, input_id), None)
     report = _report(text, spans, input_id, detector=scanner.detector_provenance(executed=True))
     if report.decision == "deny":
         return SanitizeResult(report, None)

@@ -1107,7 +1107,7 @@ def _project_detector(detector: Mapping[str, Any]) -> dict[str, Any]:
     status = _project_stat(detector.get("evaluation_status"), str)
     if status not in EVALUATION_STATUSES:
         raise ValueError
-    return {
+    projected: dict[str, Any] = {
         "version": version,
         "digest": digest,
         "digest_prefix": digest_prefix,
@@ -1115,6 +1115,9 @@ def _project_detector(detector: Mapping[str, Any]) -> dict[str, Any]:
         "executed_layers": _valid_layer_list(detector.get("executed_layers")),
         "evaluation_status": status,
     }
+    if "incomplete_layers" in detector:
+        projected["incomplete_layers"] = _valid_layer_list(detector.get("incomplete_layers"))
+    return projected
 
 
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
