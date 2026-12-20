@@ -27,6 +27,10 @@ def _cycle_rows() -> list[Row]:
     ]
 
 
+def mask(results: list[bool]) -> str:
+    return "".join(str(int(result)) for result in results)
+
+
 class SessionAnalysisTests(unittest.TestCase):
     def test_launcher_default_and_private_export(self) -> None:
         with tempfile.TemporaryDirectory() as folder, redirect_stderr(io.StringIO()):
@@ -80,6 +84,77 @@ class SessionAnalysisTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             edit_cycle_review.classify("text", [a, (1, 0, -1), b])
         self.assertEqual(edit_cycle_review.score("interval", 1)["tn"], 27 * 6 * 6)
+
+    def test_number_vectors(self) -> None:
+        square = [0, 2, 3, 1]
+        clamp = [-1, 0, 1, 2]
+        parity = [0, 1, 2, 3]
+        self.assertEqual(
+            edit_cycle_review.SIGNAL_TASKS["numbers"],
+            (
+                (
+                    mask([x == x * x for x in square]),
+                    mask([abs(x) == x * x for x in square]),
+                    "1111",
+                ),
+                (
+                    "1111",
+                    mask([min(x, 1) == max(0, min(x, 1)) for x in clamp]),
+                    mask([max(x, 0) == max(0, min(x, 1)) for x in clamp]),
+                ),
+                (
+                    mask([x % 2 == 0 for x in parity]),
+                    "1111",
+                    mask([x % 2 == 1 for x in parity]),
+                ),
+            ),
+        )
+    def test_list_vectors(self) -> None:
+        order = [(2, 1, 3), (), (1,), (1, 3, 2)]
+        reverse = [(), (2, 1, 3), (1, 3, 2), (1,)]
+        minimum = [(1, 2), (2, 1), (1,), (1, 2, 1)]
+        self.assertEqual(
+            edit_cycle_review.SIGNAL_TASKS["lists"],
+            (
+                (
+                    mask([list(x) == sorted(x) for x in order]),
+                    "1111",
+                    mask([sorted(x, reverse=True) == sorted(x) for x in order]),
+                ),
+                (
+                    "1111",
+                    mask([sorted(x) == list(reversed(x)) for x in reverse]),
+                    mask(
+                        [sorted(x, reverse=True) == list(reversed(x)) for x in reverse]
+                    ),
+                ),
+                (
+                    mask([x[0] == min(x) for x in minimum]),
+                    mask([x[-1] == min(x) for x in minimum]),
+                    "1111",
+                ),
+            ),
+        )
+
+    def test_signal_comparison(self) -> None:
+        control = edit_cycle_review.compare("lists", 1)
+        for counts in control.values():
+            self.assertEqual(
+                counts, {"tp": 36, "fp": 0, "fn": 24, "tn": 912, "excluded": 0}
+            )
+        variants = edit_cycle_review.compare("numbers", 3)
+        self.assertEqual(
+            variants["baseline"],
+            {"tp": 18, "fp": 36, "fn": 144, "tn": 33822, "excluded": 972},
+        )
+        self.assertEqual(variants["intermediate"]["fp"], 0)
+        self.assertEqual(variants["net"]["fp"], 108)
+        self.assertEqual(
+            variants["both"],
+            {"tp": 162, "fp": 0, "fn": 0, "tn": 33858, "excluded": 972},
+        )
+        with self.assertRaises(ValueError):
+            edit_cycle_review.compare("numbers", 2)
 
     def invoke(self, *args: str, code: int = 0) -> str:
         out, err = io.StringIO(), io.StringIO()

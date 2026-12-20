@@ -36,6 +36,8 @@ The [independent evaluation](evidence/2026-12-19/independent-edit-cycles.md) cro
 
 In the controlled enumeration, intermediate improvements could be undone before the next visible check, and editing then restoring an extra resource could hide a cycle. Keep the finding scoped to the visible checks. Use independent tests to establish progress and task success.
 
+The [follow-up comparison](evidence/2026-12-20/edit-cycle-signals.md) recovered 432 additional synthetic positives by ignoring restored files. This also tripled false positives unless intermediate checks were available. The combined variant missed 216 cycles across different files.
+
 ## Delivery and privacy
 
 The instrumented client completed all six reads with a stalled sink and again with an unavailable sink. All 12 submissions were lost. Hook engine decisions and forwarding counts matched the collection-disabled baseline. No discarded marker appeared in the projections or the 12 reports. The analysis process opened no temporary files for writing during projection or rendering.
