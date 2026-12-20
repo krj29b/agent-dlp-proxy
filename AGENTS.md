@@ -4,7 +4,7 @@
 
 `agent-dlp-proxy` is a local code-first DLP and token-compression proxy stack for CLI coding agents (`codex`, `claude`, `opencode`):
 
-- `src/agent_dlp/dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `engine.py`, `sse.py`, `local.py`, `usage.py`) plus optional Layer 4 prose NER (`prose.py`).
+- `src/agent_dlp/dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `provenance.py`, `engine.py`, `sse.py`, `local.py`, `usage.py`) plus optional Layer 4 prose NER (`prose.py`).
 - `src/agent_dlp/hooks/` — extensible agent-native DLP runtime hook adapters and lifecycle manager (`types.py`, `engine.py`, `adapters.py`, `lifecycle.py`) for `claude-code`, `codex`, `gemini-cli`, `cursor`, and `opencode`.
 - `src/agent_dlp/proxy/` — mitmproxy addon (`addon.py`) routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders, plus `routes.py` and `session.py`.
 - `src/agent_dlp/stack/` — cross-platform lifecycle manager (`manager.py`: `start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google), plus `state.py`, `runner.py`, `report.py`, and `ca.py`.
@@ -27,7 +27,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - **Modern stdlib idioms**: Prefer `@dataclass(frozen=True)` for immutable value objects, `pathlib.Path` over `os.path`, `tomllib` for TOML, and `match`/structural patterns only when clearer than simple dispatch.
 - **Zero-ML default path**: Keep default scanning layers (`src/agent_dlp/dlp/` excluding `src/agent_dlp/dlp/prose.py`) strictly on the Python 3.12+ standard library so startup stays instant and dependency-free.
 - **Simplicity & structure**: Keep every function/method at cyclomatic complexity `CC <= 10` (decompose into small, cohesive helpers) and leave zero dead code (`unref`).
-- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/development/adr/ADR-005-deterministic-session-placeholders.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `tests/test_dlp.py`.
+- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/development/adr/ADR-005-deterministic-session-placeholders.md) and [ADR-006](docs/development/adr/ADR-006-session-scoped-vault-isolation.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `tests/test_dlp.py`.
 
 ## Workflow & testing
 
