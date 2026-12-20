@@ -11,7 +11,7 @@ Native runs remain the default for fast unit tests (`tests.test_dlp`), Windows C
 
 ## Commands
 
-Run from the repository root via `tests/docker/run.sh`. Output logs are written under `.build/docker-tests/` except for the session-free native probe.
+Run from the repository root via `tests/docker/run.sh`. The OpenCode and native command probes print their results to the terminal. Other targets write logs under `.build/docker-tests/`.
 
 ```bash
 bash tests/docker/run.sh unit                            # full default unit suite
@@ -31,6 +31,18 @@ Use `unit` when the host sandbox blocks local connections needed by Python's asy
 The image build may download base images, Python and locked dependencies. The test container runs as the image's unprivileged user with `--network none`, no host mounts, all capabilities dropped and privilege escalation disabled. Loopback remains available inside the container.
 
 Repeat `--case` to select multiple classes or individual `Class.test_method` names. The launcher writes a summary and failure details to `.build/docker-tests/unit-*.log` and returns a nonzero status on failure. The `all` target already runs the default suite through the clean installer.
+
+## OpenCode file read and follow-up
+
+Supply a trusted Linux OpenCode 2.4.5 binary matching the container architecture. Keep it outside the build context or in the excluded `.build/` directory.
+
+```bash
+bash tests/docker/run.sh opencode /path/to/linux/opencode
+```
+
+The integration image build may download dependencies. The test mounts the executable read-only and verifies isolation before starting the client. Each session gets a new temporary home and one synthetic file. The scripted provider uses loopback only. No account or provider key is needed.
+
+The [probe](../../tests/docker/opencode_probe.py) compares direct, DLP-only and combined runs. It checks the read result at the provider, restoration in both answers, session continuity, request count and stream completion. Two additional DLP-only runs vary when the last HTTP chunk arrives. The probe reports closes after the terminal event separately. See the [timing experiment](../qualification/evidence/2026-12-20/opencode-loopback.md#combined-mode-finding).
 
 ## Native command execution
 

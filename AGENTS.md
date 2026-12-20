@@ -106,6 +106,7 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S603` | `tests/test_dlp.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
 | ruff | `S603` | `tests/test_dlp.py`, `RuntimeHooksTests.test_hook_subprocess_runs_without_proxy_dependencies` | Runs the local Python interpreter with a fixed script and synthetic stdin event, without a shell. |
 | ruff | `S603` | `tests/test_dlp.py`, `RepositoryToolTests._fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
+| ruff | `S603` | `tests/docker/opencode_probe.py`, `client_turn` | Runs a fixed, version-checked OpenCode binary with synthetic prompts and test-owned arguments inside the network-isolated container. |
 | ruff | `S603` | `scripts/select_tests.py`, `_git` | Runs fixed Git operations without a shell. The user-supplied ref is verified as a commit with option parsing disabled. |
 | ruff | `S603` | `scripts/select_tests.py`, `run_plan` | Runs the repository test runner through the project runtime with validated test selectors and no shell. |
 | unref | `unused-method` | `tests/test_integration.py`, `ProviderHandler.do_POST` | The standard library HTTP server dispatches this fixture handler by method name. |
