@@ -1,4 +1,9 @@
-"""Local session identity registry for isolating DLP restoration vaults."""
+"""Local session identity registry for isolating DLP restoration vaults.
+
+Issues per-run Basic proxy credentials, stores only SHA-256 token hashes with
+owner-only permissions on POSIX, and validates incoming ``Proxy-Authorization``
+headers with constant-time digest comparison.
+"""
 
 import base64
 import binascii
@@ -22,28 +27,35 @@ SCOPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 @dataclass(frozen=True)
 class SessionCredentials:
+    """Bearer credentials binding a local agent run to an isolated DLP vault scope."""
+
     scope_id: str
     token: str
 
     def proxy_url(self, host: str, port: int) -> str:
+        """Build the authenticated HTTP proxy URL embedding these credentials."""
         return f"http://{SESSION_USER_PREFIX}{self.scope_id}:{self.token}@{host}:{port}"
 
     def proxy_auth_header(self) -> str:
+        """Encode these credentials as an HTTP Basic ``Proxy-Authorization`` header value."""
         raw = f"{SESSION_USER_PREFIX}{self.scope_id}:{self.token}".encode("ascii")
         return "Basic " + base64.b64encode(raw).decode("ascii")
 
 
 def sessions_dir(state_dir: Path) -> Path:
+    """Return the subdirectory under ``state_dir`` holding session hash records."""
     return state_dir / SESSION_DIR_NAME
 
 
 def _session_path(state_dir: Path, scope_id: str) -> Path | None:
+    """Return the JSON record path for a valid hex ``scope_id``, or None if malformed."""
     if not SCOPE_ID_RE.fullmatch(scope_id):
         return None
     return sessions_dir(state_dir) / f"{scope_id}.json"
 
 
 def _chmod_owner(path: Path, mode: int) -> None:
+    """Enforce owner-only file type and permission mode on non-Windows platforms."""
     if os.name == "nt":
         return
     expected = stat.S_IFDIR if mode == 0o700 else stat.S_IFREG
@@ -107,6 +119,7 @@ def session_exists(state_dir: Path, scope_id: str) -> bool:
 
 
 def _parse_basic_auth(header: str | None) -> tuple[str, str] | None:
+    """Decode a ``Basic`` Proxy-Authorization header into ``(scope_id, token)``."""
     if not header:
         return None
     scheme, sep, encoded = header.strip().partition(" ")
