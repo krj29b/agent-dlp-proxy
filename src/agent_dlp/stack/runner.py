@@ -1,4 +1,8 @@
-"""Run an installed service entry point with size-limited Python logs."""
+"""Run an installed service entry point with size-limited Python logs.
+
+Redirects ``stdout`` and ``stderr`` through a thread-safe rolling binary log
+stream that retains one backup file (``.log.1``) capped at ``LOG_LIMIT`` bytes.
+"""
 
 from collections.abc import Sequence
 from importlib.metadata import entry_points
@@ -13,7 +17,10 @@ LOG_LIMIT = 1024 * 1024
 
 
 class RollingLog(RawIOBase):
+    """Thread-safe write-only binary stream that rotates once output reaches LOG_LIMIT."""
+
     def __init__(self, path: Path, native_fd: int) -> None:
+        """Open ``path`` for logging and remove any stale ``.log.1`` backup."""
         self.name: str = str(path)
         self._native_fd = native_fd
         self._backup = path.with_suffix(".log.1")
@@ -22,14 +29,17 @@ class RollingLog(RawIOBase):
         self._lock = Lock()
 
     def writable(self) -> bool:
+        """Return True because this stream supports writing."""
         return True
 
     def fileno(self) -> int:
+        """Return the underlying native file descriptor for non-Python writers."""
         # Native writers such as the Headroom watchdog keep a valid descriptor
         # without bypassing rotation in the Python log stream.
         return self._native_fd
 
     def write(self, b: Any) -> int:
+        """Write buffer bytes in chunks, rotating the log file before exceeding LOG_LIMIT."""
         data = memoryview(b)
         with self._lock:
             for offset in range(0, len(data), LOG_LIMIT):
@@ -40,6 +50,7 @@ class RollingLog(RawIOBase):
         return len(data)
 
     def _rotate(self) -> None:
+        """Copy the current log contents to the ``.log.1`` backup and truncate."""
         with self._backup.open("wb") as previous:
             self._log.seek(0)
             previous.write(self._log.read(LOG_LIMIT))
@@ -47,11 +58,13 @@ class RollingLog(RawIOBase):
         self._log.truncate()
 
     def close(self) -> None:
+        """Close the backing log file and mark the stream closed."""
         self._log.close()
         super().close()
 
 
 def run_service(path: Path, name: str, arguments: Sequence[str]) -> Any:
+    """Execute a ``console_scripts`` entry point with stdout/stderr routed to a RollingLog."""
     service = next(iter(entry_points(group="console_scripts", name=name)))
     sys.argv = [name, *arguments]
     stdout, stderr = sys.stdout, sys.stderr
