@@ -85,12 +85,14 @@ IGNORED_USERNAMES = frozenset({
 
 
 def _is_version_prefix(text: str, start: int) -> bool:
+    """Return True if a dotted quad is preceded by a package/version operator."""
     if start > 0 and text[start - 1] in "vV^~":
         return True
     return start >= 2 and text[start - 2:start] in VERSION_PREFIX_OPS
 
 
 def _is_masked_ipv4(raw: str, *, mask_private: bool) -> bool:
+    """Return True if an IPv4 address should be masked under the active policy."""
     try:
         addr = ipaddress.IPv4Address(raw)
     except ValueError:
@@ -101,6 +103,7 @@ def _is_masked_ipv4(raw: str, *, mask_private: bool) -> bool:
 
 
 def _scan_ipv4(text: str, *, mask_private: bool) -> list[Span]:
+    """Detect maskable IPv4 addresses, excluding versions and documentation ranges."""
     spans: list[Span] = []
     for match in IPV4_PATTERN.finditer(text):
         if _is_version_prefix(text, match.start()):
@@ -111,6 +114,7 @@ def _scan_ipv4(text: str, *, mask_private: bool) -> list[Span]:
 
 
 def _has_valid_ipv6_shape(raw: str) -> bool:
+    """Quick structural pre-check to reject non-IPv6 colon-separated tokens."""
     colons = raw.count(":")
     if colons < 2:
         return False
@@ -120,6 +124,7 @@ def _has_valid_ipv6_shape(raw: str) -> bool:
 
 
 def _is_masked_ipv6(raw: str, *, mask_private: bool) -> bool:
+    """Return True if an IPv6 address should be masked under the active policy."""
     if not _has_valid_ipv6_shape(raw):
         return False
     try:
@@ -132,6 +137,7 @@ def _is_masked_ipv6(raw: str, *, mask_private: bool) -> bool:
 
 
 def _scan_ipv6(text: str, *, mask_private: bool) -> list[Span]:
+    """Detect maskable IPv6 addresses, excluding loopback and documentation ranges."""
     if text.count(":") < 2:
         return []
     spans: list[Span] = []
@@ -142,6 +148,7 @@ def _scan_ipv6(text: str, *, mask_private: bool) -> list[Span]:
 
 
 def _scan_emails(text: str) -> list[Span]:
+    """Detect email addresses while ignoring example domains and image filenames."""
     if "@" not in text:
         return []
     spans: list[Span] = []
@@ -156,6 +163,7 @@ def _scan_emails(text: str) -> list[Span]:
 
 
 def _valid_iban(raw: str) -> bool:
+    """Validate an IBAN against country-specific length and ISO 7064 MOD-97."""
     compact = raw.replace(" ", "").replace("-", "")
     expected = IBAN_LENGTHS.get(compact[:2])
     if expected is None or len(compact) != expected:
@@ -166,6 +174,7 @@ def _valid_iban(raw: str) -> bool:
 
 
 def _valid_luhn(digits: str) -> bool:
+    """Validate a numeric string with the Luhn check-digit algorithm."""
     total = 0
     for idx, ch in enumerate(reversed(digits)):
         num = int(ch)
@@ -178,6 +187,7 @@ def _valid_luhn(digits: str) -> bool:
 
 
 def _valid_card_prefix(digits: str) -> bool:
+    """Check whether digits match known Visa, Mastercard, Amex, or Discover BIN prefixes."""
     length = len(digits)
     if digits.startswith("4") and length in {13, 16, 19}:
         return True
@@ -189,6 +199,7 @@ def _valid_card_prefix(digits: str) -> bool:
 
 
 def _valid_pesel(digits: str) -> bool:
+    """Validate a Polish PESEL number by encoded birth date and check digit."""
     month_code = int(digits[2:4])
     day = int(digits[4:6])
     century_map = {0: 1900, 20: 2000, 40: 2100, 60: 2200, 80: 1800}
@@ -206,12 +217,14 @@ def _valid_pesel(digits: str) -> bool:
 
 
 def _valid_nip(digits: str) -> bool:
+    """Validate a Polish NIP tax ID using its weighted MOD-11 checksum."""
     weights = (6, 5, 7, 2, 3, 4, 5, 6, 7)
     rem = sum(int(d) * w for d, w in zip(digits[:9], weights, strict=True)) % 11
     return rem != 10 and rem == int(digits[9])
 
 
 def _classify_us_ssn(raw: str) -> str | None:
+    """Classify a dashed 9-digit candidate as ``US_SSN``, ``US_ITIN``, or None."""
     area = int(raw[:3])
     group = int(raw[4:6])
     serial = int(raw[7:11])
@@ -223,10 +236,12 @@ def _classify_us_ssn(raw: str) -> str | None:
 
 
 def _valid_us_ein(raw: str) -> bool:
+    """Validate a US Employer Identification Number prefix and non-zero serial."""
     return int(raw[:2]) in US_EIN_PREFIXES and raw[3:] != "0000000"
 
 
 def _valid_us_aba(digits: str) -> bool:
+    """Validate a 9-digit US ABA routing number prefix and weighted checksum."""
     if int(digits[:2]) not in US_ABA_PREFIXES:
         return False
     nums = [int(ch) for ch in digits]
@@ -235,6 +250,7 @@ def _valid_us_aba(digits: str) -> bool:
 
 
 def _valid_pl_id_card(raw: str) -> bool:
+    """Validate a Polish national ID card serial number checksum."""
     compact = raw.replace(" ", "").replace("-", "")
     weights = (7, 3, 1, 9, 7, 3, 1, 7, 3)
     values = [ord(ch) - 55 if ch.isalpha() else int(ch) for ch in compact]

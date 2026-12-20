@@ -27,6 +27,8 @@ type ScanStatus = Literal["completed", "error"]
 
 @dataclass(frozen=True)
 class Finding:
+    """Single non-sensitive finding record reporting category, action, and line number."""
+
     input_id: str
     category: str
     action: Action
@@ -35,6 +37,8 @@ class Finding:
 
 @dataclass(frozen=True)
 class ScanError:
+    """Input rejection record with a stable error code and safe message."""
+
     input_id: str
     code: str
     message: str
@@ -42,6 +46,8 @@ class ScanError:
 
 @dataclass(frozen=True)
 class ScanSummary:
+    """Aggregate counts describing a completed or failed local scan."""
+
     inputs_scanned: int
     inputs_failed: int
     findings: int
@@ -50,6 +56,8 @@ class ScanSummary:
 
 @dataclass(frozen=True)
 class ScanReport:
+    """Versioned, JSON-serializable local scan report containing no raw secret values."""
+
     schema_version: int
     status: ScanStatus
     decision: Decision
@@ -58,6 +66,7 @@ class ScanReport:
     errors: tuple[ScanError, ...]
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this scan report to a plain dictionary."""
         return {
             "schema_version": self.schema_version,
             "status": self.status,
@@ -70,6 +79,8 @@ class ScanReport:
 
 @dataclass(frozen=True)
 class SanitizeResult:
+    """Combined scan report and irreversibly redacted text (or None when denied)."""
+
     report: ScanReport
     output: str | None
 
@@ -83,6 +94,7 @@ class UnsupportedInputError(Exception):
 
 
 def read_bounded_stdin(stream: BinaryIO, max_bytes: int = MAX_INPUT_BYTES) -> str:
+    """Read UTF-8 text from ``stream`` up to ``max_bytes``, rejecting NUL bytes."""
     content = bytearray()
     try:
         while chunk := stream.read(min(_READ_CHUNK_BYTES, max_bytes + 1 - len(content))):
@@ -100,6 +112,7 @@ def read_bounded_stdin(stream: BinaryIO, max_bytes: int = MAX_INPUT_BYTES) -> st
 
 
 def _check_file_type(info: os.stat_result) -> None:
+    """Reject symlinks, Windows reparse points, and non-regular files."""
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise UnsupportedInputError("symlink_rejected", "Input links and reparse points are unsupported.")
     if not stat.S_ISREG(info.st_mode):
@@ -107,6 +120,7 @@ def _check_file_type(info: os.stat_result) -> None:
 
 
 def read_bounded_file(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> str:
+    """Safely open a regular non-symlink file and decode up to ``max_bytes`` of UTF-8."""
     # Windows path inspection is best-effort because it precedes the open.
     # On POSIX, reject final-component symlink swaps and open raced FIFOs without blocking.
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
@@ -126,12 +140,14 @@ def read_bounded_file(path: Path, max_bytes: int = MAX_INPUT_BYTES) -> str:
 
 
 def error_report(code: str, message: str, *, input_id: str = "input-1") -> ScanReport:
+    """Construct an indeterminate error ScanReport with a single safe ScanError."""
     return ScanReport(
         SCHEMA_VERSION, "error", "indeterminate", ScanSummary(0, 1, 0), (), (ScanError(input_id, code, message),),
     )
 
 
 def format_scan_report(report: ScanReport) -> str:
+    """Render a ScanReport as concise human-readable text."""
     if report.errors:
         return "\n".join(f"{error.code}: {error.message}" for error in report.errors)
     summary = f"{report.decision.capitalize()}. {report.summary.findings} finding(s)."
@@ -141,11 +157,13 @@ def format_scan_report(report: ScanReport) -> str:
 
 
 def _decision(spans: tuple[Span, ...]) -> Decision:
+    """Map resolved detection spans to a scan decision."""
     # Evaluate all resolved spans here when policy actions are added.
     return "redact" if spans else "allow"
 
 
 def _report(text: str, spans: tuple[Span, ...], input_id: str) -> ScanReport:
+    """Build a ScanReport with 1-based line numbers capped at MAX_REPORTED_FINDINGS."""
     shown = spans[:MAX_REPORTED_FINDINGS]
     end = shown[-1].start if shown else 0
     # Offset of the first character on each subsequent line. CRLF counts once.
@@ -158,10 +176,12 @@ def _report(text: str, spans: tuple[Span, ...], input_id: str) -> ScanReport:
 
 
 def scan_text_input(scanner: Scanner, text: str, *, input_id: str = "input-1") -> ScanReport:
+    """Scan plain text and return a metadata-only ScanReport."""
     return _report(text, scanner.detect_text(text), input_id)
 
 
 def sanitize_text_input(scanner: Scanner, text: str, *, input_id: str = "input-1") -> SanitizeResult:
+    """Scan plain text and replace detected spans with irreversible ``[REDACTED:KIND]`` tokens."""
     spans = scanner.detect_text(text)
     report = _report(text, spans, input_id)
     if report.decision == "deny":

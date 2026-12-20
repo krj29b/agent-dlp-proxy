@@ -39,6 +39,8 @@ class PolicyError(RuntimeError):
 
 @dataclass(frozen=True)
 class ProseNerConfig:
+    """Configuration for optional Layer 4 local prose NER scanning."""
+
     enabled: bool = False
     threshold: float = 0.80
     use_onnx: bool = True
@@ -48,6 +50,8 @@ class ProseNerConfig:
 
 @dataclass(frozen=True)
 class Policy:
+    """Validated local DLP policy controlling PII toggles, terms, domains, and NER."""
+
     mask_local_usernames: bool = True
     mask_private_ips: bool = True
     allow_terms: frozenset[str] = DEFAULT_ALLOW_TERMS
@@ -83,6 +87,7 @@ class Policy:
 
 
 def _env_bool(name: str, default: bool) -> bool:
+    """Parse an optional boolean environment variable override."""
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
@@ -95,24 +100,28 @@ def _env_bool(name: str, default: bool) -> bool:
 
 
 def _boolean(value: object, field: str) -> bool:
+    """Validate that a TOML policy value is a boolean."""
     if not isinstance(value, bool):
         raise PolicyError(f"{field} must be a boolean")
     return value
 
 
 def _string(value: object, field: str) -> str:
+    """Validate and strip a TOML policy string value."""
     if not isinstance(value, str):
         raise PolicyError(f"{field} must be a string")
     return value.strip()
 
 
 def _table(value: object, field: str) -> dict[str, object]:
+    """Validate that a TOML policy section is a table (dict)."""
     if not isinstance(value, dict):
         raise PolicyError(f"{field} must be a table")
     return value
 
 
 def _terms(values: object, field: str) -> tuple[str, ...]:
+    """Validate a TOML array of non-empty strings."""
     if not isinstance(values, list):
         raise PolicyError(f"{field} must be an array of non-empty strings")
     terms = tuple(_string(value, field) for value in values)
@@ -122,6 +131,7 @@ def _terms(values: object, field: str) -> tuple[str, ...]:
 
 
 def _parse_domains(value: object) -> tuple[str, ...]:
+    """Normalize and validate literal DNS suffix entries for ``internal_domains``."""
     domains = tuple(term.lstrip(".").lower() for term in _terms(value, "internal_domains"))
     for domain in domains:
         if len(domain) > 253 or not all(DOMAIN_LABEL.fullmatch(label) for label in domain.split(".")):
@@ -130,6 +140,7 @@ def _parse_domains(value: object) -> tuple[str, ...]:
 
 
 def _parse_deny_terms(section: dict[str, object]) -> tuple[tuple[str, str], ...]:
+    """Flatten ``deny_terms`` category tables into ``(UPPER_KIND, term)`` pairs."""
     pairs: list[tuple[str, str]] = []
     for kind, values in section.items():
         clean_kind = re.sub(r"[^A-Z0-9_]", "_", kind.upper()).strip("_") or "CUSTOM"
@@ -138,12 +149,14 @@ def _parse_deny_terms(section: dict[str, object]) -> tuple[tuple[str, str], ...]
 
 
 def _threshold(value: object) -> float:
+    """Validate that ``prose_ner.threshold`` is a number in ``[0, 1]``."""
     if not isinstance(value, int | float) or isinstance(value, bool) or not 0 <= value <= 1:
         raise PolicyError("prose_ner.threshold must be a number between 0 and 1")
     return float(value)
 
 
 def _parse_prose_config(section: dict[str, object]) -> ProseNerConfig:
+    """Parse ``[prose_ner]`` settings and apply environment variable overrides."""
     if section.keys() - PROSE_KEYS:
         raise PolicyError("prose_ner contains an unknown key. See dlp-policy.example.toml")
     threshold = _threshold(section.get("threshold", 0.80))
@@ -161,6 +174,7 @@ def _parse_prose_config(section: dict[str, object]) -> ProseNerConfig:
 
 
 def _read_toml(path: Path, source: str, *, optional: bool) -> dict[str, object]:
+    """Read and parse a size-bounded UTF-8 TOML policy file."""
     try:
         with path.open("rb") as handle:
             content = handle.read(MAX_POLICY_BYTES + 1)
@@ -179,6 +193,7 @@ def _read_toml(path: Path, source: str, *, optional: bool) -> dict[str, object]:
 
 
 def _parse_policy(data: dict[str, object]) -> Policy:
+    """Validate top-level policy keys and construct a Policy instance."""
     if data.keys() - POLICY_KEYS:
         raise PolicyError("Unknown policy key. See dlp-policy.example.toml")
     allow_terms = DEFAULT_ALLOW_TERMS
