@@ -1,4 +1,9 @@
-"""Start and stop loopback services from Windows, Linux, or macOS."""
+"""Start, stop, monitor, and report on local loopback proxy services.
+
+Manages the lifecycle of the mitmproxy addon and optional Headroom backends
+across Windows, Linux, and macOS, including process ownership tracking, health
+checks, CA bundle generation, and combined statistics reporting.
+"""
 
 from __future__ import annotations
 
@@ -51,12 +56,16 @@ STATUS_REMEDIES = {
 
 
 class ComponentStatus(TypedDict):
+    """Health summary for a single managed stack component."""
+
     name: str
     port: int
     state: str
 
 
 class StatusReport(TypedDict):
+    """Versioned snapshot of the overall stack health and active policy state."""
+
     schema_version: int
     state: Phase
     mode: Mode | None
@@ -70,11 +79,13 @@ class StatusReport(TypedDict):
 
 
 def executable(environment, name):
+    """Return the platform-specific executable path inside a virtualenv."""
     folder = "Scripts" if os.name == "nt" else "bin"
     return str(ROOT / environment / folder / (name + (".exe" if os.name == "nt" else "")))
 
 
 def listening(port: int, timeout: float = 0.25) -> bool:
+    """Return True if a TCP listener accepts connections on the loopback port."""
     try:
         with socket.create_connection((LOOPBACK, port), timeout=timeout):
             return True
@@ -83,6 +94,7 @@ def listening(port: int, timeout: float = 0.25) -> bool:
 
 
 def _proxy_log_healthy(log: Path, ready_message: str, *, scanner_started: bool) -> bool:
+    """Verify the mitmdump log reports readiness without script or addon errors."""
     try:
         text = log.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
@@ -97,6 +109,7 @@ def _proxy_log_healthy(log: Path, ready_message: str, *, scanner_started: bool) 
 def ready(
     port: int, config: RuntimeConfig = DEFAULT_CONFIG, *, timeout: float = 1.0, scanner_started: bool = False,
 ) -> bool:
+    """Check whether the proxy or a Headroom backend on the given port is ready."""
     try:
         if port == config.proxy_port:
             if not listening(port, min(0.25, timeout)):
@@ -112,6 +125,7 @@ def ready(
 
 @contextmanager
 def stack_lock() -> Iterator[None]:
+    """Acquire a non-blocking cross-platform lock for stack lifecycle commands."""
     STATE.parent.mkdir(parents=True, exist_ok=True)
     # The OS releases the lock when the command exits, even after a crash.
     with STATE.with_name("stack.lock").open("a+b") as lock_file:
@@ -132,12 +146,14 @@ def stack_lock() -> Iterator[None]:
 
 
 def _identity(pid: int) -> dict[str, int | float]:
+    """Build a PID and creation-timestamp record to guard against PID reuse."""
     import psutil
 
     return {"pid": pid, "created": psutil.Process(pid).create_time()}
 
 
 def _owned_process(item: dict[str, Any]) -> Process | None:
+    """Resolve a live non-zombie process matching the recorded PID and start time."""
     import psutil
 
     try:
@@ -152,10 +168,12 @@ def _owned_process(item: dict[str, Any]) -> Process | None:
 
 
 def _owned_processes(state: StackState) -> dict[int, Process]:
+    """Return a PID-to-Process map of all live processes owned by the stack state."""
     return {item["pid"]: process for item in state.processes if (process := _owned_process(item)) is not None}
 
 
 def _listening_ports(owner: Process) -> set[int]:
+    """Collect all loopback TCP ports currently bound by a process or its children."""
     import psutil
 
     try:
@@ -180,10 +198,12 @@ def _listening_ports(owner: Process) -> set[int]:
 
 
 def _has_listener(owner: Process, port: int) -> bool:
+    """Return True if the process tree is listening on the specified loopback port."""
     return port in _listening_ports(owner)
 
 
 def _terminate(owners: Sequence[Process], config: RuntimeConfig) -> None:
+    """Gracefully terminate owned process trees, escalating to kill if needed."""
     import psutil
 
     processes = []
@@ -209,12 +229,14 @@ def _terminate(owners: Sequence[Process], config: RuntimeConfig) -> None:
 
 
 def _capture_pre_stop_stats(config: RuntimeConfig, target: Path | None) -> None:
+    """Best-effort export of combined stats immediately before shutting down."""
     destination = target if target is not None else config.state_dir / "last-run-stats.json"
     with suppress(Exception):
         _write_stats_export(destination, _collect_stats(8, config))
 
 
 def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False, save_stats: Path | None = None) -> None:
+    """Stop all recorded stack services, optionally export stats, and clear state."""
     state = read_state(STATE)
     owners = list(_owned_processes(state).values())
     if (owners and state.phase != Phase.STARTING) or save_stats is not None:
@@ -237,6 +259,7 @@ def launch_services(
     services: Sequence[tuple[str, int, list[str]]], env: dict[str, str], config: RuntimeConfig = DEFAULT_CONFIG,
     *, quiet: bool = False, cwd: Path = ROOT, bounded_logs: bool = True, policy_fingerprint: str | None = None,
 ) -> list[tuple[str, int, subprocess.Popen[bytes]]]:
+    """Spawn configured stack subprocesses and record their identities in state."""
     creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     children = []
     config.state_dir.mkdir(parents=True, exist_ok=True)
@@ -266,6 +289,7 @@ def launch_services(
 
 
 def _bounded_command(name: str, command: list[str], log: Path) -> list[str]:
+    """Wrap a service command with runner.py so its log output stays bounded."""
     if not Path(command[0]).is_file():
         raise FileNotFoundError
     env, entry_point = (".venvs/runtime", "mitmdump") if name == "mitmdump" else (".venvs/headroom", "headroom")
@@ -275,6 +299,7 @@ def _bounded_command(name: str, command: list[str], log: Path) -> list[str]:
 def _record_service(
     state: StackState, name: str, port: int, process: subprocess.Popen[bytes], config: RuntimeConfig,
 ) -> None:
+    """Persist a launched service's identity, terminating it if recording fails."""
     record = None
     try:
         record = {**_identity(process.pid), "name": name, "port": port}
@@ -296,6 +321,7 @@ def _pending_services(
     deadline: float,
     ready_names: set[str] | None = None,
 ) -> list[str]:
+    """Poll launched services, raising on early exit and returning unready names."""
     pending = []
     done = set() if ready_names is None else ready_names
     for name, port, process in children:
@@ -312,6 +338,7 @@ def _pending_services(
 
 
 def _service_ready(pid: int, port: int, config: RuntimeConfig, timeout: float) -> bool:
+    """Return True when the owned process listens on port and passes health checks."""
     import psutil
 
     if not listening(port, min(0.25, timeout)):
@@ -325,6 +352,7 @@ def _service_ready(pid: int, port: int, config: RuntimeConfig, timeout: float) -
 def wait_until_ready(
     children: Sequence[tuple[str, int, subprocess.Popen[bytes]]], config: RuntimeConfig = DEFAULT_CONFIG,
 ) -> None:
+    """Wait until all launched services report ready or startup timeout expires."""
     pending = [name for name, _, _ in children]
     ready_names: set[str] = set()
     deadline = time.monotonic() + config.startup_timeout_seconds
@@ -339,6 +367,7 @@ def wait_until_ready(
 def service_environment(
     config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None, *, policy_fingerprint: str | None = None,
 ) -> dict[str, str]:
+    """Construct a sanitized subprocess environment with offline and snapshot flags."""
     env = {
         key: value for key, value in os.environ.items()
         if not key.upper().endswith("_PROXY")
@@ -361,6 +390,7 @@ def service_environment(
 
 
 def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]]:
+    """Build command tuples for the Anthropic, OpenAI, and Google Headroom proxies."""
     headroom = executable(".venvs/headroom", "headroom")
     common = [headroom, "proxy", "--host", LOOPBACK, "--no-telemetry",
               "--stateless", "--no-cache", "--no-tray", "--no-subscription-tracking"]
@@ -372,6 +402,7 @@ def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]
 
 
 def service_commands(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None) -> list[tuple[str, int, list[str]]]:
+    """Assemble launch commands for mitmdump and any mode-enabled Headroom backends."""
     registry = routes if routes is not None else config.routes
     services = _headroom_commands(config) if config.mode.uses_headroom else []
     hosts = registry.allow_hosts_regex()
@@ -385,6 +416,7 @@ def service_commands(config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegist
 
 
 def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+    """Validate policy and ports, launch stack services, and build the CA bundle."""
     policy_fp = load_policy().fingerprint() if config.mode.dlp_enabled else None
     import certifi
 
@@ -418,6 +450,7 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
 
 
 def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+    """Verify ports are not held externally, then stop and restart the stack."""
     if config.mode.dlp_enabled:
         load_policy()
     owners = _owned_processes(read_state(STATE))
@@ -434,6 +467,7 @@ def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
 
 
 def _named_processes(ports: dict[str, int], processes: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Map recorded process entries to component names, matching unnamed legacy rows."""
     named: dict[str, dict[str, Any]] = {}
     unnamed: list[dict[str, Any]] = []
     for item in processes:
@@ -451,6 +485,7 @@ def _named_processes(ports: dict[str, int], processes: Sequence[dict[str, Any]])
 def _components(
     config: RuntimeConfig, state: StackState, owners: dict[int, Process], *, probe: bool,
 ) -> list[ComponentStatus]:
+    """Build per-component status records for mitmdump and enabled Headroom services."""
     ports = {"mitmdump": config.proxy_port}
     if config.mode.uses_headroom:
         ports = {**config.headroom, **ports}
@@ -464,6 +499,7 @@ def _components(
 
 
 def _component_owner(record: dict[str, Any] | None, owners: dict[int, Process], port: int) -> Process | None:
+    """Return the owned process for a component record if it matches the expected port."""
     if record is None or record.get("port", port) != port:
         return None
     return owners.get(record["pid"])
@@ -472,6 +508,7 @@ def _component_owner(record: dict[str, Any] | None, owners: dict[int, Process], 
 def _component_state(
     config: RuntimeConfig, state: StackState, owner: Process | None, port: int, probe: bool,
 ) -> str:
+    """Classify a single component as unverified, stopped, port_conflict, unready, or ready."""
     if not probe:
         return "unverified"
     if owner is None:
@@ -482,6 +519,7 @@ def _component_state(
 
 
 def _matches(config: RuntimeConfig, state: StackState, policy_fingerprint: str | None = None) -> bool:
+    """Return True if the running stack state matches the requested config and policy."""
     if state.mode is not None and state.mode != config.mode:
         return False
     config_ok = state.config == config.fingerprint() or (state.config is None and config == DEFAULT_CONFIG)
@@ -495,6 +533,7 @@ def _matches(config: RuntimeConfig, state: StackState, policy_fingerprint: str |
 def _owner_mismatch_reason(
     config: RuntimeConfig, state: StackState, policy_fingerprint: str | None, policy_invalid: bool,
 ) -> str | None:
+    """Return a degradation reason when active policy or config diverges from running state."""
     if config.mode.dlp_enabled and policy_invalid:
         return "POLICY_INVALID"
     if not _matches(config, state, policy_fingerprint):
@@ -503,6 +542,7 @@ def _owner_mismatch_reason(
 
 
 def _current_policy_fingerprint(config: RuntimeConfig) -> tuple[str | None, bool]:
+    """Load the active DLP policy fingerprint, returning (None, True) on policy errors."""
     if not config.mode.dlp_enabled:
         return None, False
     try:
@@ -515,6 +555,7 @@ def _health(
     config: RuntimeConfig, state: StackState, owners: dict[int, Process],
     policy_fingerprint: str | None = None, *, policy_invalid: bool = False,
 ) -> tuple[Phase, str | None, list[ComponentStatus]]:
+    """Evaluate the overall stack phase, failure/degradation reason, and component states."""
     phase = state.phase
     if phase is not None and phase in (Phase.STARTING, Phase.STOPPING):
         components = _components(config, state, owners, probe=False)
@@ -533,12 +574,14 @@ def _health(
 
 
 def _stopped_reason(state: StackState, components: list[ComponentStatus]) -> str | None:
+    """Distinguish clean stops from port conflicts or stale process records."""
     if any(component["state"] == "port_conflict" for component in components):
         return "PORT_IN_USE"
     return "STALE_STATE" if state.processes else None
 
 
 def _ready_phase(config: RuntimeConfig, components: list[ComponentStatus], owners: int) -> tuple[Phase, str | None]:
+    """Return READY only when all components are ready and the CA bundle exists."""
     if owners != len(components) or any(component["state"] != "ready" for component in components):
         return Phase.DEGRADED, "COMPONENT_UNREADY"
     if not config.ca_bundle.is_file():
@@ -547,6 +590,7 @@ def _ready_phase(config: RuntimeConfig, components: list[ComponentStatus], owner
 
 
 def status(config: RuntimeConfig = DEFAULT_CONFIG) -> StatusReport:
+    """Inspect process state, policy, and listeners to produce a structured status report."""
     try:
         state = read_state(STATE)
         owners = _owned_processes(state)
@@ -570,10 +614,12 @@ def status(config: RuntimeConfig = DEFAULT_CONFIG) -> StatusReport:
 
 
 def is_ready(config: RuntimeConfig) -> bool:
+    """Return True when the stack status phase is READY."""
     return status(config)["state"] == Phase.READY
 
 
 def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
+    """Start the stack if stopped, verify it is ready, or raise if degraded/failed."""
     if config.mode.dlp_enabled:
         load_policy()
     report = status(config)
@@ -595,20 +641,24 @@ HEADROOM_LIVE_EXTRAS = (
 
 
 def _mapping(value: object) -> Mapping[str, Any]:
+    """Return value as a mapping, or an empty dict if it is not a Mapping."""
     return value if isinstance(value, Mapping) else {}
 
 
 def _opt_str(data: Mapping[str, Any], key: str) -> str | None:
+    """Return a non-empty string field value, or None."""
     value = data.get(key)
     return value if isinstance(value, str) and value else None
 
 
 def _opt_nonneg_int(data: Mapping[str, Any], key: str) -> int | None:
+    """Return a non-negative strict int field value (excluding bool), or None."""
     value = data.get(key)
     return value if type(value) is int and value >= 0 else None
 
 
 def _opt_finite_float(data: Mapping[str, Any], key: str, *, nonneg: bool = False) -> float | None:
+    """Return a finite float field value (optionally non-negative), or None."""
     value = data.get(key)
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and (not nonneg or value >= 0):
         return float(value)
@@ -616,6 +666,7 @@ def _opt_finite_float(data: Mapping[str, Any], key: str, *, nonneg: bool = False
 
 
 def _headroom_live_extras(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract optional mode, new-input, and prefix-cache metrics from live stats."""
     summary = _mapping(payload.get("summary"))
     tokens = _mapping(payload.get("tokens"))
     cache_totals = _mapping(_mapping(payload.get("prefix_cache")).get("totals"))
@@ -631,12 +682,14 @@ def _headroom_live_extras(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _codex_ws_saved(summary: Mapping[str, Any]) -> int:
+    """Return positive Codex WebSocket tokens saved from a Headroom summary, or 0."""
     codex_ws = summary.get("codex_ws")
     saved = codex_ws.get("tokens_saved", 0) if isinstance(codex_ws, Mapping) else 0
     return saved if type(saved) is int and saved > 0 else 0
 
 
 def headroom_live_stats(port: int) -> dict[str, Any] | None:
+    """Query a running Headroom proxy's /stats endpoint on localhost."""
     try:
         with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/stats", timeout=1.5) as response:
             payload = json.loads(response.read().decode("utf-8", errors="replace"))
@@ -665,6 +718,7 @@ def headroom_live_stats(port: int) -> dict[str, Any] | None:
 
 
 def headroom_log_stats(name: str, config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, Any] | None:
+    """Fallback parser that aggregates PERF token-savings lines from Headroom logs."""
     log = config.state_dir / f"{name}.log"
     requests = compressed = before = saved = 0
     for line in _log_lines(log.with_suffix(".log.1"), log):
@@ -689,6 +743,7 @@ def headroom_log_stats(name: str, config: RuntimeConfig = DEFAULT_CONFIG) -> dic
 
 
 def _log_lines(*paths: Path) -> Iterator[str]:
+    """Yield lines across existing log files, skipping any missing paths."""
     for path in paths:
         try:
             with path.open(encoding="utf-8", errors="replace") as log:
@@ -700,6 +755,7 @@ def _log_lines(*paths: Path) -> Iterator[str]:
 def render_table(
     headers: Sequence[str], rows: Sequence[Sequence[str]], align_right: Collection[int] = (),
 ) -> tuple[list[str], str]:
+    """Format aligned plain-text table lines and return them alongside the divider rule."""
     widths = [max(len(header), *(len(row[i]) for row in rows)) for i, header in enumerate(headers)]
 
     def fmt(row: Sequence[str]) -> str:
@@ -716,11 +772,13 @@ type HeadroomEntry = tuple[str, int, dict[str, Any] | None]
 
 
 def _sum_optional_ints(items: Sequence[Mapping[str, Any]], key: str) -> int | None:
+    """Sum strict integer values for key across items, returning None if none are present."""
     values = [value for item in items if type(value := item.get(key)) is int]
     return sum(values) if values else None
 
 
 def _sum_optional_floats(items: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    """Sum finite numeric values for key across items rounded to 6 decimals, or None."""
     values = [
         float(value) for item in items
         if isinstance(value := item.get(key), (int, float)) and not isinstance(value, bool) and math.isfinite(value)
@@ -729,12 +787,14 @@ def _sum_optional_floats(items: Sequence[Mapping[str, Any]], key: str) -> float 
 
 
 def _ratio_pct(numerator: int | None, denominator: int) -> float | None:
+    """Compute numerator / denominator as a percentage, or None if unavailable."""
     if numerator is None or denominator <= 0:
         return None
     return numerator * 100.0 / denominator
 
 
 def _headroom_cache_totals(services: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate new-input compression and prefix-cache totals across live Headroom services."""
     live = [item for item in services.values() if item.get("source") == "live"]
     cache_read = _sum_optional_ints(live, "cache_read_tokens")
     new_input = _sum_optional_ints(live, "new_input_tokens")
@@ -754,6 +814,7 @@ def _headroom_cache_totals(services: Mapping[str, Mapping[str, Any]]) -> dict[st
 
 
 def _headroom_report(entries: Sequence[HeadroomEntry]) -> dict[str, Any]:
+    """Combine per-service Headroom stats entries into a report with totals."""
     services: dict[str, dict[str, Any]] = {}
     totals: dict[str, Any] = dict.fromkeys(("requests", "compressed", "tokens_before", "tokens_saved", "saved_usd"), 0)
     extras_default = dict.fromkeys(HEADROOM_LIVE_EXTRAS)
@@ -773,6 +834,7 @@ def _headroom_report(entries: Sequence[HeadroomEntry]) -> dict[str, Any]:
 
 
 def _format_saved_usd(item: Mapping[str, Any]) -> str:
+    """Format dollar savings, showing 'n/a' when tokens were saved without pricing."""
     amount = float(item.get("saved_usd") or 0.0)
     if amount <= 0.0 and item.get("tokens_saved", 0) > 0:
         return "n/a"
@@ -780,6 +842,7 @@ def _format_saved_usd(item: Mapping[str, Any]) -> str:
 
 
 def _headroom_row(name: str, item: dict[str, Any]) -> tuple[str, ...]:
+    """Build a display table row for a single Headroom service or total line."""
     if item.get("source") == "offline":
         return (name, str(item["port"]), "offline", "-", "-", "-", "-", "-", "-")
     return (
@@ -790,6 +853,7 @@ def _headroom_row(name: str, item: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _format_headroom_cache_summary(totals: Mapping[str, Any]) -> str | None:
+    """Format a one-line prefix-cache and new-input compression summary, if available."""
     parts: list[str] = []
     hit_rate = totals.get("cache_hit_rate_pct")
     cached = totals.get("cache_read_tokens")
@@ -808,6 +872,7 @@ def _format_headroom_cache_summary(totals: Mapping[str, Any]) -> str | None:
 
 
 def _render_headroom(report: dict[str, Any]) -> list[str]:
+    """Render the Headroom statistics table and optional prefix-cache summary line."""
     headers = ("Service", "Port", "Source", "Reqs", "Comp", "Tokens In", "Saved", "Ratio", "Saved $")
     rows = [_headroom_row(name, item) for name, item in report["services"].items()]
     rows.append(_headroom_row("total", report["totals"]))
@@ -820,6 +885,7 @@ def _render_headroom(report: dict[str, Any]) -> list[str]:
 
 
 def format_headroom_stats(entries: Sequence[HeadroomEntry]) -> list[str]:
+    """Build and render a formatted Headroom statistics section from raw entries."""
     return _render_headroom(_headroom_report(entries))
 
 
@@ -827,6 +893,7 @@ MAX_DISPLAY_TOKENS = 2
 
 
 def _format_event_tokens(tokens: list[str], total: int) -> str:
+    """Format up to MAX_DISPLAY_TOKENS redacted placeholders with an overflow suffix."""
     shown = tokens[:MAX_DISPLAY_TOKENS]
     remaining = max(total - len(shown), 0)
     text = ", ".join(shown) if shown else "-"
@@ -834,6 +901,7 @@ def _format_event_tokens(tokens: list[str], total: int) -> str:
 
 
 def format_recent_redactions(events: list[dict[str, Any]], *, limit: int = 8) -> list[str]:
+    """Render a compact table of the most recent redaction events."""
     if not events or limit <= 0:
         return []
     rows = []
@@ -856,6 +924,7 @@ DLP_COUNTS = ("requests", "requests_with_redactions", "rejected", "blocked", "se
 
 
 def _read_text_retry(path: Path) -> str:
+    """Read UTF-8 text from path, retrying brief PermissionErrors caused by atomic swaps."""
     for attempt in range(4):
         try:
             return path.read_text(encoding="utf-8")
@@ -865,6 +934,7 @@ def _read_text_retry(path: Path) -> str:
 
 
 def _read_dlp_report(path: Path, recent_limit: int) -> dict[str, Any]:
+    """Load and validate dlp-stats.json, returning an unavailable sentinel if missing."""
     try:
         data = json.loads(_read_text_retry(path))
         return _dlp_report(data, recent_limit)
@@ -875,6 +945,7 @@ def _read_dlp_report(path: Path, recent_limit: int) -> dict[str, Any]:
 
 
 def _dlp_counts(data: dict[str, Any]) -> dict[str, int]:
+    """Extract and validate top-level non-negative integer DLP counters."""
     counts = {key: data.get(key, 0) for key in DLP_COUNTS}
     if any(type(value) is not int or value < 0 for value in counts.values()):
         raise ValueError
@@ -882,6 +953,7 @@ def _dlp_counts(data: dict[str, Any]) -> dict[str, int]:
 
 
 def _dlp_report(data: object, recent_limit: int) -> dict[str, Any]:
+    """Validate and normalize a parsed dlp-stats.json payload (schema v1 or v2)."""
     if not isinstance(data, dict):
         raise ValueError
     version = data.get("schema_version", 1)
@@ -900,20 +972,24 @@ def _dlp_report(data: object, recent_limit: int) -> dict[str, Any]:
 
 
 def _counter_map(value: object) -> dict[str, int]:
+    """Validate that value is a dict mapping keys to non-negative strict integers."""
     if not isinstance(value, dict) or any(type(count) is not int or count < 0 for count in value.values()):
         raise ValueError
     return value
 
 
 def _project_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the public display fields from a recent redaction event."""
     return {key: event[key] for key in ("ts", "endpoint", "total", "by_kind", "tokens") if key in event}
 
 
 def _valid_recent(recent: object) -> bool:
+    """Return True if recent is a list of schema-valid redaction events."""
     return isinstance(recent, list) and all(_valid_event(event) for event in recent)
 
 
 def _valid_event(event: object) -> bool:
+    """Validate the field types of a single recent redaction event record."""
     if not isinstance(event, dict):
         return False
     tokens = event.get("tokens", [])
@@ -951,6 +1027,7 @@ DLP_RECORDS: dict[str, dict[str, Any]] = {
 
 
 def _project_stat(value: Any, shape: Any) -> Any:
+    """Recursively validate value against a nested type/dict schema definition."""
     if isinstance(shape, dict):
         if not isinstance(value, dict):
             raise ValueError
@@ -961,6 +1038,7 @@ def _project_stat(value: Any, shape: Any) -> Any:
 
 
 def _valid_stat(value: Any, shape: type) -> bool:
+    """Check whether value matches the expected scalar stat type and constraints."""
     if shape is float:
         return type(value) in (float, int) and math.isfinite(value) and value >= 0
     return type(value) is shape and (shape is not int or value >= 0)
@@ -981,16 +1059,19 @@ BYTE_BUDGET_FIELDS = ("bytes", "max_bytes", "peak_bytes")
 
 
 def _project_optional_ints(source: Mapping[str, Any], target: dict[str, Any], keys: tuple[str, ...]) -> None:
+    """Copy validated optional non-negative integer fields from source into target."""
     for key in keys:
         if key in source:
             target[key] = _project_stat(source[key], int)
 
 
 def _usage_breakdown(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize aggregate and per-model upstream token usage counts."""
     return {"total": usage_counts(entry.get("total")), "by_model": usage_by_model(entry.get("by_model"))}
 
 
 def _project_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize upstream usage metrics including valid session-scoped breakdowns."""
     sessions = usage.get("by_session")
     by_session = {
         scope: _usage_breakdown(entry)
@@ -1001,6 +1082,7 @@ def _project_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _project_transport(transport: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize HTTP transport and framing telemetry counters."""
     return {
         "client_http": _counter_map(transport.get("client_http", {})),
         "response_framing": _counter_map(transport.get("response_framing", {})),
@@ -1010,6 +1092,7 @@ def _project_transport(transport: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
+    """Populate optional v2 DLP stats sections (limits, budgets, transport, usage)."""
     if out["restoration"] is not None:
         count = data["restoration"]["fallbacks"].get("output_limit", 0)
         out["restoration"]["fallbacks"]["output_limit"] = _project_stat(count, int)
@@ -1027,6 +1110,7 @@ def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> Non
 
 
 def _dlp_extensions(data: dict[str, Any]) -> dict[str, Any]:
+    """Extract and validate extended DLP telemetry records and per-endpoint stats."""
     shapes = {**DLP_RECORDS, "started_at": str, "uptime_seconds": int, "in_flight": int}
     out = {key: _project_stat(value, shape) if (value := data.get(key)) is not None else None
            for key, shape in shapes.items()}
@@ -1042,6 +1126,7 @@ def _dlp_extensions(data: dict[str, Any]) -> dict[str, Any]:
     return out
 
 def _dlp_summary(data: dict[str, Any]) -> str:
+    """Format the DLP section header line with uptime, in-flight count, and policy info."""
     fields = []
     if (uptime := data["uptime_seconds"]) is not None:
         minutes, seconds = divmod(uptime, 60)
@@ -1057,6 +1142,7 @@ def _dlp_summary(data: dict[str, Any]) -> str:
 
 
 def _format_transport(transport: Mapping[str, Any]) -> str | None:
+    """Format a single-line summary of HTTP transport, framing, and error counts."""
     parts: list[str] = []
     if client := _format_counts(transport.get("client_http", {})):
         parts.append(f"client {client}")
@@ -1070,6 +1156,7 @@ def _format_transport(transport: Mapping[str, Any]) -> str | None:
 
 
 def _dlp_details(data: dict[str, Any]) -> list[str]:
+    """Format detailed vault, restoration, performance, resource, and transport lines."""
     lines = []
     if vault := data["vault"]:
         reuse = vault["reused_total"] / max(1, vault["reused_total"] + vault["minted_total"])
@@ -1116,6 +1203,7 @@ def _dlp_details(data: dict[str, Any]) -> list[str]:
 
 
 def _render_dlp(data: dict[str, Any]) -> list[str]:
+    """Render the full DLP statistics section, including tables and recent redactions."""
     if not data["available"]:
         return ["DLP", "No stats file (logs/dlp-stats.json)"]
     statuses = data["blocked_by_status"] or {}
@@ -1144,18 +1232,22 @@ def _render_dlp(data: dict[str, Any]) -> list[str]:
 
 
 def _format_counts(values: dict[str, int]) -> str:
+    """Format a dictionary of counts as a sorted comma-separated 'key=count' string."""
     return ", ".join(f"{key}={count}" for key, count in sorted(values.items()))
 
 
 def format_dlp_stats(path: Path = DEFAULT_CONFIG.stats_file, *, recent_limit: int = 8) -> list[str]:
+    """Read dlp-stats.json and return formatted display lines."""
     return _render_dlp(_read_dlp_report(path, recent_limit))
 
 
 def _probe_headroom_entry(name: str, port: int, config: RuntimeConfig) -> HeadroomEntry:
+    """Fetch live Headroom stats for a service, falling back to log parsing."""
     return (name, port, headroom_live_stats(port) or headroom_log_stats(name, config))
 
 
 def _collect_stats(recent_limit: int, config: RuntimeConfig) -> dict[str, Any]:
+    """Gather combined versioned stats from DLP and enabled Headroom services."""
     dlp = _read_dlp_report(config.stats_file, recent_limit) if config.mode.dlp_enabled else None
     headroom = None
     if config.mode.uses_headroom:
@@ -1170,10 +1262,12 @@ def _collect_stats(recent_limit: int, config: RuntimeConfig) -> dict[str, Any]:
 
 
 def stats_report(*, recent_limit: int = 0, config: RuntimeConfig = DEFAULT_CONFIG) -> dict[str, Any]:
+    """Return the combined versioned statistics report dictionary."""
     return _collect_stats(recent_limit, config)
 
 
 def _format_stats_report(report: Mapping[str, Any], config: RuntimeConfig) -> str:
+    """Render a combined stats report as human-readable text."""
     lines = [config.mode.summary]
     if report["headroom"] is not None:
         lines.extend(["", *_render_headroom(report["headroom"])])
@@ -1183,10 +1277,12 @@ def _format_stats_report(report: Mapping[str, Any], config: RuntimeConfig) -> st
 
 
 def format_stats_snapshot(*, recent_limit: int = 8, config: RuntimeConfig = DEFAULT_CONFIG) -> str:
+    """Collect and format a single human-readable snapshot of stack statistics."""
     return _format_stats_report(_collect_stats(recent_limit, config), config)
 
 
 def _replace_export(temporary: Path, target: Path) -> None:
+    """Atomically replace target with temporary, retrying brief Windows locks."""
     for attempt in range(5):
         try:
             temporary.replace(target)
@@ -1198,6 +1294,7 @@ def _replace_export(temporary: Path, target: Path) -> None:
 
 
 def _write_stats_export(path: Path, report: Mapping[str, Any]) -> None:
+    """Write a timestamped JSON stats snapshot atomically via a temp file."""
     payload = {
         **report,
         "collected_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -1225,6 +1322,7 @@ class StatsUsageError(RuntimeError):
 def validate_stats_options(
     watch: float | None, recent: int, json_output: bool, *, export_path: Path | None = None,
 ) -> None:
+    """Validate CLI options for the stats action, raising StatsUsageError on conflicts."""
     if json_output and watch is not None:
         raise StatsUsageError("--json cannot be combined with --watch")
     if export_path is not None and watch is not None:
@@ -1239,6 +1337,7 @@ def stats(
     watch: float | None = None, *, recent: int = 8, config: RuntimeConfig = DEFAULT_CONFIG,
     json_output: bool = False, export_path: Path | None = None,
 ) -> None:
+    """Print or continuously watch combined Headroom and DLP statistics."""
     validate_stats_options(watch, recent, json_output, export_path=export_path)
     if watch is None:
         report = _collect_stats(recent, config)
@@ -1260,6 +1359,7 @@ def stats(
 
 
 def _print_agent_env(config: RuntimeConfig, output_format: str) -> None:
+    """Emit the proxy URL and CA bundle path in text or JSON format."""
     if output_format == "json":
         print(json.dumps({"proxy": config.proxy_url, "bundle": str(config.ca_bundle)}))
     else:
@@ -1267,6 +1367,7 @@ def _print_agent_env(config: RuntimeConfig, output_format: str) -> None:
 
 
 def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
+    """Dispatch legacy CLI actions invoked via `python -m agent_dlp.stack.manager`."""
     if args.action == "stats":
         stats(
             watch=args.watch, recent=args.recent, config=config, json_output=args.json,
@@ -1289,6 +1390,7 @@ def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
 
 
 def _legacy_agent_env(action: str, config: RuntimeConfig) -> None:
+    """Ensure or verify stack readiness before emitting legacy launcher environment data."""
     if action == "agent-env":
         load_policy()
         if not is_ready(config):
