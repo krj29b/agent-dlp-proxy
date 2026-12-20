@@ -1,5 +1,22 @@
 # Release qualification evidence
 
+## v0.10.0 release verification
+
+On 2026-12-20, GitHub published [v0.10.0](https://github.com/krj29b/agent-dlp-proxy/releases/tag/v0.10.0) at `b56590e09d5c710ed790963e524fa2fbec25dcb9`. The [version policy](../reference/release-verification.md) calls for a minor release because JSON reports gained optional detector metadata. The published notes matched the reviewed upgrade guidance and changelog.
+
+| Check | Result |
+| --- | --- |
+| [Release PR #127](https://github.com/krj29b/agent-dlp-proxy/actions/runs/50687905958) | All 19 required checks passed before merge. |
+| [Merged candidate](https://github.com/krj29b/agent-dlp-proxy/actions/runs/50688594555) | 27 jobs passed, including quality, installation, full-stack integration, dependency audits, reproducible builds, upgrades and rollback. The generated notes listed no active audit exceptions. |
+| [Tag workflow](https://github.com/krj29b/agent-dlp-proxy/actions/runs/50689845050) | 28 jobs passed, including signing and draft staging. The weekly job was skipped by design. |
+| Draft and public assets | GitHub CLI verified the bundled attestation for `SHA256SUMS` against the repository, workflow, tag, commit and hosted runner requirement. All eight file hashes matched on both downloads. Both license reports passed the repository checker. The DLP and Headroom inventories contained 43 and 96 components respectively. |
+
+The SHA-256 digest of both manifests was `fb655254073b2bbcc90d2dfce0f5d8ccb11819e08e54e18875c4a885b01ec4f2`.
+
+### Windows public archive smoke test
+
+The verified public source archive installed in a fresh directory with uv 0.13.5 and Python 3.12.15 using `--no-wrappers --no-start --skip-tests`. The installed CLI reported `agent-dlp 0.10.0`. The combined stack used a separate home and four dedicated loopback ports. The synthetic `doctor --protocol-probe --json` passed. Status reported `READY` with protection enabled on mapped routes and `STOPPED` after shutdown. [Live-provider qualification](protocol-compatibility.md) remains separate.
+
 ## v0.9.2 release verification
 
 On 2026-12-20 the local and GitHub tags for [v0.9.2](https://github.com/krj29b/agent-dlp-proxy/releases/tag/v0.9.2) resolved to `581a3b2a743817f12d315ad56f95ad73ec9a7b38`. The project metadata and installed CLI both reported `0.9.2`. The maintainer confirmed approval of the published release notes.
