@@ -3,6 +3,7 @@
 from datetime import date
 import ipaddress
 import re
+from typing import Any
 
 from agent_dlp.dlp.policy import Policy
 from agent_dlp.dlp.types import PRIO_PII, Span
@@ -377,6 +378,47 @@ def _scan_path_usernames(text: str) -> list[Span]:
                 continue
             spans.append(Span(match.start(1), match.end(1), "USERNAME", PRIO_PII, 1.0))
     return spans
+
+
+def detector_spec() -> dict[str, Any]:
+    """Return a deterministic descriptor of built-in structured PII recognizers and constants."""
+    patterns = {
+        "ipv4": IPV4_PATTERN,
+        "ipv6": IPV6_PATTERN,
+        "email": EMAIL_PATTERN,
+        "iban": IBAN_PATTERN,
+        "cc": CC_PATTERN,
+        "pesel": PESEL_PATTERN,
+        "nip": NIP_PATTERN,
+        "nip_context": NIP_CONTEXT,
+        "us_ssn": US_SSN_PATTERN,
+        "us_itin_context": US_ITIN_CONTEXT,
+        "us_ein": US_EIN_PATTERN,
+        "us_ein_context": US_EIN_CONTEXT,
+        "us_aba": US_ABA_PATTERN,
+        "us_aba_context": US_ABA_CONTEXT,
+        "pl_id_card": PL_ID_CARD_PATTERN,
+        "pl_id_card_context": PL_ID_CARD_CONTEXT,
+        "intl_phone": INTL_PHONE_PATTERN,
+        "local_phone": LOCAL_PHONE_PATTERN,
+        "phone_context": PHONE_CONTEXT,
+        "polish_org": POLISH_ORG_PATTERN,
+    }
+    return {
+        "ipv4_ignored_nets": [str(net) for net in IPV4_IGNORED_NETS],
+        "ipv6_doc_net": str(IPV6_DOC_NET),
+        "ipv6_two_colon_prefixes": list(IPV6_TWO_COLON_PREFIXES),
+        "version_prefix_ops": sorted(VERSION_PREFIX_OPS),
+        "ignored_email_domains": sorted(IGNORED_EMAIL_DOMAINS),
+        "image_tlds": sorted(IMAGE_TLDS),
+        "iban_lengths": dict(sorted(IBAN_LENGTHS.items())),
+        "us_itin_groups": sorted(US_ITIN_GROUPS),
+        "us_ein_prefixes": sorted(US_EIN_PREFIXES),
+        "us_aba_prefixes": sorted(US_ABA_PREFIXES),
+        "ignored_usernames": sorted(IGNORED_USERNAMES),
+        "path_user_patterns": [[pat.pattern, int(pat.flags)] for pat in PATH_USER_PATTERNS],
+        "patterns": {name: [pat.pattern, int(pat.flags)] for name, pat in sorted(patterns.items())},
+    }
 
 
 def scan_pii(text: str, policy: Policy) -> list[Span]:

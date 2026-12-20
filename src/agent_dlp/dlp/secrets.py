@@ -4,6 +4,7 @@ import base64
 from collections import Counter
 import math
 import re
+from typing import Any
 
 from agent_dlp.dlp.types import PRIO_SECRET, Span
 
@@ -300,6 +301,31 @@ def _scan_assignments(text: str, pattern: re.Pattern[str], *, require_entropy: b
             continue
         spans.append(Span(start, end, "SECRET", PRIO_SECRET, 1.0))
     return spans
+
+
+def detector_spec() -> dict[str, Any]:
+    """Return a deterministic descriptor of built-in secret patterns and filter rules."""
+    patterns = {
+        "pem_begin": PEM_BEGIN,
+        "pem_end": PEM_END,
+        "structured": STRUCTURED_SECRETS_PATTERN,
+        "webhooks": _WEBHOOK_SECRETS_PATTERN,
+        "telegram": _TELEGRAM_BOT_PATTERN,
+        "jwt": JWT_PATTERN,
+        "auth_header": AUTH_HEADER,
+        "uri_password": URI_PASSWORD,
+        "strong_assign": STRONG_ASSIGN,
+        "moderate_assign": MODERATE_ASSIGN,
+        "windows_env_var": WINDOWS_ENV_VAR,
+        "hex_sha": HEX_SHA,
+    }
+    return {
+        "max_pem_len": MAX_PEM_LEN,
+        "leading_disallowed": dict(sorted(_LEADING_DISALLOWED.items())),
+        "non_secret_literals": sorted(NON_SECRET_LITERALS),
+        "non_secret_prefixes": list(NON_SECRET_PREFIXES),
+        "patterns": {name: [pat.pattern, int(pat.flags)] for name, pat in sorted(patterns.items())},
+    }
 
 
 def scan_secrets(text: str) -> list[Span]:

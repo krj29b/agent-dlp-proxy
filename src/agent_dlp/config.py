@@ -4,7 +4,7 @@ Loads ``agent-dlp.toml``, environment variable overrides, CLI flags, and child
 runtime snapshots into an immutable validated ``RuntimeConfig``.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 import hashlib
@@ -33,10 +33,52 @@ SECTIONS = {
 BOOL_KEYS = frozenset({"event_log"})
 TRUTHY = frozenset({"1", "true", "yes", "on"})
 FALSY = frozenset({"0", "false", "no", "off"})
+MAX_VALIDATION_ERRORS = 16
 
 
 class ConfigError(RuntimeError):
     """Operational settings could not be resolved safely."""
+
+    def __init__(self, message: str, *, errors: tuple[str, ...] = ()) -> None:
+        super().__init__(message)
+        self.errors: tuple[str, ...] = errors or (message,)
+
+
+class _ConfigProblems:
+    """Collect bounded, safe runtime configuration diagnostics without echoing raw values."""
+
+    def __init__(self, limit: int = MAX_VALIDATION_ERRORS) -> None:
+        self._limit = limit
+        self._items: list[str] = []
+        self.truncated = False
+
+    @property
+    def count(self) -> int:
+        return len(self._items)
+
+    def add(self, message: str) -> None:
+        if len(self._items) < self._limit:
+            self._items.append(message)
+        else:
+            self.truncated = True
+
+    def collect[T](self, check: Callable[[], T], fallback: T) -> T:
+        try:
+            return check()
+        except ConfigError as exc:
+            for item in exc.errors:
+                self.add(item)
+            return fallback
+
+    def raise_if_any(self) -> None:
+        if not self._items:
+            return
+        if len(self._items) == 1 and not self.truncated:
+            raise ConfigError(self._items[0], errors=(self._items[0],))
+        details = list(self._items)
+        if self.truncated:
+            details.append(f"Additional configuration errors omitted (limit {self._limit}).")
+        raise ConfigError(" ".join(details), errors=tuple(self._items))
 
 
 class VaultScope(StrEnum):
@@ -217,44 +259,172 @@ def _parse_bool_override(value: str, field: str) -> bool:
     raise ConfigError(f"{field} must be a boolean.")
 
 
-def _resolve(values: Mapping[str, object], *, preloaded_routes: RouteRegistry | None = None) -> RuntimeConfig:
+def _enum_field[E: StrEnum](enum_type: type[E], value: object, message: str) -> E:
     try:
-        mode = Mode(values["mode"])
+        return enum_type(value)
     except ValueError:
-        raise ConfigError("mode must be 'combined', 'dlp-only', or 'compression-only'.") from None
-    try:
-        vault_scope = VaultScope(values["vault_scope"])
-    except ValueError:
-        raise ConfigError("vault_scope must be 'session' or 'shared'.") from None
-    try:
-        route_policy = RoutePolicy(values["route_policy"])
-    except ValueError:
-        raise ConfigError("route_policy must be 'compatible' or 'strict'.") from None
-    routes_files = _route_files(values["routes_files"], "paths.routes_files")
+        raise ConfigError(message) from None
+
+
+def _resolve_enums(
+    values: Mapping[str, object], problems: _ConfigProblems, skip: frozenset[str],
+) -> tuple[Mode, VaultScope, RoutePolicy, bool]:
+    before = problems.count
+    mode = (
+        DEFAULT_CONFIG.mode
+        if "mode" in skip
+        else problems.collect(
+            lambda: _enum_field(Mode, values["mode"], "mode must be 'combined', 'dlp-only', or 'compression-only'."),
+            DEFAULT_CONFIG.mode,
+        )
+    )
+    mode_ok = "mode" not in skip and problems.count == before
+    vault_scope = (
+        DEFAULT_CONFIG.vault_scope
+        if "vault_scope" in skip
+        else problems.collect(
+            lambda: _enum_field(VaultScope, values["vault_scope"], "vault_scope must be 'session' or 'shared'."),
+            DEFAULT_CONFIG.vault_scope,
+        )
+    )
+    route_policy = (
+        DEFAULT_CONFIG.route_policy
+        if "route_policy" in skip
+        else problems.collect(
+            lambda: _enum_field(RoutePolicy, values["route_policy"], "route_policy must be 'compatible' or 'strict'."),
+            DEFAULT_CONFIG.route_policy,
+        )
+    )
+    return mode, vault_scope, route_policy, mode_ok
+
+
+def _resolve_ports_and_timeouts(
+    values: Mapping[str, object], problems: _ConfigProblems, skip: frozenset[str],
+) -> tuple[int, int, int, int, float, float, bool]:
+    before = problems.count
+    proxy_port = (
+        DEFAULT_CONFIG.proxy_port if "proxy_port" in skip
+        else problems.collect(lambda: _port(values["proxy_port"], "proxy.port"), DEFAULT_CONFIG.proxy_port)
+    )
+    anthropic_port = (
+        DEFAULT_CONFIG.anthropic_port if "anthropic_port" in skip
+        else problems.collect(
+            lambda: _port(values["anthropic_port"], "headroom.anthropic_port"), DEFAULT_CONFIG.anthropic_port,
+        )
+    )
+    openai_port = (
+        DEFAULT_CONFIG.openai_port if "openai_port" in skip
+        else problems.collect(
+            lambda: _port(values["openai_port"], "headroom.openai_port"), DEFAULT_CONFIG.openai_port,
+        )
+    )
+    google_port = (
+        DEFAULT_CONFIG.google_port if "google_port" in skip
+        else problems.collect(
+            lambda: _port(values["google_port"], "headroom.google_port"), DEFAULT_CONFIG.google_port,
+        )
+    )
+    port_keys = frozenset({"proxy_port", "anthropic_port", "openai_port", "google_port"})
+    ports_ok = not (skip & port_keys) and problems.count == before
+    startup = (
+        DEFAULT_CONFIG.startup_timeout_seconds if "startup_timeout_seconds" in skip
+        else problems.collect(
+            lambda: _timeout(values["startup_timeout_seconds"], "lifecycle.startup_timeout_seconds"),
+            DEFAULT_CONFIG.startup_timeout_seconds,
+        )
+    )
+    shutdown = (
+        DEFAULT_CONFIG.shutdown_timeout_seconds if "shutdown_timeout_seconds" in skip
+        else problems.collect(
+            lambda: _timeout(values["shutdown_timeout_seconds"], "lifecycle.shutdown_timeout_seconds"),
+            DEFAULT_CONFIG.shutdown_timeout_seconds,
+        )
+    )
+    return proxy_port, anthropic_port, openai_port, google_port, startup, shutdown, ports_ok
+
+
+def _resolve_routes(
+    routes_files: tuple[Path, ...] | None,
+    mode: Mode,
+    mode_ok: bool,
+    preloaded_routes: RouteRegistry | None,
+    problems: _ConfigProblems,
+) -> RouteRegistry:
+    if routes_files is None or not mode_ok:
+        return DEFAULT_ROUTES
     try:
         routes = preloaded_routes if preloaded_routes is not None else load_route_registry(routes_files)
         validate_routes_for_mode(routes, uses_headroom=mode.uses_headroom)
     except RouteError as exc:
-        raise ConfigError(str(exc)) from None
-    config = RuntimeConfig(
+        problems.add(str(exc))
+        return DEFAULT_ROUTES
+    return routes
+
+
+def _resolve_paths(
+    values: Mapping[str, object],
+    mode: Mode,
+    mode_ok: bool,
+    preloaded_routes: RouteRegistry | None,
+    problems: _ConfigProblems,
+    skip: frozenset[str],
+) -> tuple[bool, Path, Path, tuple[Path, ...], RouteRegistry]:
+    event_log = (
+        DEFAULT_CONFIG.event_log if "event_log" in skip
+        else problems.collect(lambda: _boolean(values["event_log"], "observability.event_log"), DEFAULT_CONFIG.event_log)
+    )
+    state_dir = (
+        DEFAULT_CONFIG.state_dir if "state_dir" in skip
+        else problems.collect(lambda: _directory(values["state_dir"], "paths.state_dir"), DEFAULT_CONFIG.state_dir)
+    )
+    ca_dir = (
+        DEFAULT_CONFIG.ca_dir if "ca_dir" in skip
+        else problems.collect(lambda: _directory(values["ca_dir"], "paths.ca_dir"), DEFAULT_CONFIG.ca_dir)
+    )
+    routes_files = (
+        None if "routes_files" in skip
+        else problems.collect(lambda: _route_files(values["routes_files"], "paths.routes_files"), None)
+    )
+    routes = _resolve_routes(routes_files, mode, mode_ok, preloaded_routes, problems)
+    return event_log, state_dir, ca_dir, routes_files or (), routes
+
+
+def _resolve(
+    values: Mapping[str, object],
+    *,
+    preloaded_routes: RouteRegistry | None = None,
+    problems: _ConfigProblems | None = None,
+    skip_keys: frozenset[str] = frozenset(),
+) -> RuntimeConfig:
+    collector = problems if problems is not None else _ConfigProblems()
+    mode, vault_scope, route_policy, mode_ok = _resolve_enums(values, collector, skip_keys)
+    proxy_port, anthropic_port, openai_port, google_port, startup, shutdown, ports_ok = _resolve_ports_and_timeouts(
+        values, collector, skip_keys,
+    )
+    event_log, state_dir, ca_dir, routes_files, routes = _resolve_paths(
+        values, mode, mode_ok, preloaded_routes, collector, skip_keys,
+    )
+    if mode_ok and ports_ok:
+        active_ports = (anthropic_port, openai_port, google_port, proxy_port) if mode.uses_headroom else (proxy_port,)
+        if len(set(active_ports)) != len(active_ports):
+            collector.add("The proxy and Headroom ports must be distinct.")
+    collector.raise_if_any()
+    return RuntimeConfig(
         mode=mode,
         vault_scope=vault_scope,
         route_policy=route_policy,
-        proxy_port=_port(values["proxy_port"], "proxy.port"),
-        anthropic_port=_port(values["anthropic_port"], "headroom.anthropic_port"),
-        openai_port=_port(values["openai_port"], "headroom.openai_port"),
-        google_port=_port(values["google_port"], "headroom.google_port"),
-        startup_timeout_seconds=_timeout(values["startup_timeout_seconds"], "lifecycle.startup_timeout_seconds"),
-        shutdown_timeout_seconds=_timeout(values["shutdown_timeout_seconds"], "lifecycle.shutdown_timeout_seconds"),
-        event_log=_boolean(values["event_log"], "observability.event_log"),
-        state_dir=_directory(values["state_dir"], "paths.state_dir"),
-        ca_dir=_directory(values["ca_dir"], "paths.ca_dir"),
+        proxy_port=proxy_port,
+        anthropic_port=anthropic_port,
+        openai_port=openai_port,
+        google_port=google_port,
+        startup_timeout_seconds=startup,
+        shutdown_timeout_seconds=shutdown,
+        event_log=event_log,
+        state_dir=state_dir,
+        ca_dir=ca_dir,
         routes_files=routes_files,
         routes=routes,
     )
-    if len(set(config.ports)) != len(config.ports):
-        raise ConfigError("The proxy and Headroom ports must be distinct.")
-    return config
 
 
 def _read_toml(path: Path, explicit: bool) -> dict[str, object]:
@@ -275,16 +445,21 @@ def _check_version(data: Mapping[str, object]) -> None:
         raise ConfigError("Runtime configuration schema_version must be 1.")
 
 
-def _flatten(data: Mapping[str, object]) -> dict[str, object]:
-    _check_version(data)
+def _flatten(data: Mapping[str, object], problems: _ConfigProblems) -> dict[str, object]:
+    problems.collect(lambda: _check_version(data), None)
     if data.keys() - (SECTIONS.keys() | {"mode", "schema_version"}):
-        raise ConfigError("The runtime configuration contains an unknown top-level setting.")
+        problems.add("The runtime configuration contains an unknown top-level setting.")
     result = {"mode": data["mode"]} if "mode" in data else {}
     for section, keys in SECTIONS.items():
         contents = data.get(section, {})
-        if not isinstance(contents, dict) or contents.keys() - keys.keys():
-            raise ConfigError(f"Invalid table or unknown setting in [{section}].")
-        result.update({keys[key]: value for key, value in contents.items()})
+        if not isinstance(contents, dict):
+            problems.add(f"Invalid table or unknown setting in [{section}].")
+            continue
+        if contents.keys() - keys.keys():
+            problems.add(f"Invalid table or unknown setting in [{section}].")
+        for key, target in keys.items():
+            if key in contents:
+                result[target] = contents[key]
     return result
 
 
@@ -303,8 +478,21 @@ def _parse_override_value(key: str, value: str) -> object:
     return value
 
 
-def _parse_overrides(values: Mapping[str, str]) -> dict[str, object]:
-    return {key: _parse_override_value(key, value) for key, value in values.items()}
+def _parse_overrides(
+    values: Mapping[str, str], problems: _ConfigProblems,
+) -> tuple[dict[str, object], frozenset[str]]:
+    parsed: dict[str, object] = {}
+    failed: set[str] = set()
+    for key, value in values.items():
+        if key not in ENV_KEYS:
+            continue
+        try:
+            parsed[key] = _parse_override_value(key, value)
+        except ConfigError as exc:
+            failed.add(key)
+            for item in exc.errors:
+                problems.add(item)
+    return parsed, frozenset(failed)
 
 
 def _config_data(config_file: str | None, env: Mapping[str, str]) -> dict[str, object]:
@@ -337,12 +525,18 @@ def load_runtime_config(
 ) -> RuntimeConfig:
     """Load, merge, and validate runtime configuration from file, env, and CLI overrides."""
     env = os.environ if environ is None else environ
-    file_values = _flatten(_config_data(config_file, env))
+    problems = _ConfigProblems()
+    file_values = _flatten(_config_data(config_file, env), problems)
     env_values = {key: env[name] for key, name in ENV_KEYS.items() if name in env}
     supplied = env_values | dict(overrides or {})
     if supplied.keys() - ENV_KEYS.keys():
-        raise ConfigError("The runtime overrides contain an unknown setting.")
-    return _resolve(DEFAULT_CONFIG.settings() | file_values | _parse_overrides(supplied))
+        problems.add("The runtime overrides contain an unknown setting.")
+    parsed_overrides, failed_keys = _parse_overrides(supplied, problems)
+    return _resolve(
+        DEFAULT_CONFIG.settings() | file_values | parsed_overrides,
+        problems=problems,
+        skip_keys=failed_keys,
+    )
 
 
 def child_runtime_config() -> RuntimeConfig:

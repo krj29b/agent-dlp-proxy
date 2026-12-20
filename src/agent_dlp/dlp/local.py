@@ -11,6 +11,7 @@ import stat
 from typing import Any, BinaryIO, Literal
 
 from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.provenance import DetectorProvenance
 from agent_dlp.dlp.types import Span, apply_spans
 
 
@@ -64,10 +65,11 @@ class ScanReport:
     summary: ScanSummary
     findings: tuple[Finding, ...]
     errors: tuple[ScanError, ...]
+    detector: DetectorProvenance | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this scan report to a plain dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": self.schema_version,
             "status": self.status,
             "decision": self.decision,
@@ -75,6 +77,9 @@ class ScanReport:
             "findings": [asdict(finding) for finding in self.findings],
             "errors": [asdict(error) for error in self.errors],
         }
+        if self.detector is not None:
+            payload["detector"] = self.detector.to_dict()
+        return payload
 
 
 @dataclass(frozen=True)
@@ -162,7 +167,13 @@ def _decision(spans: tuple[Span, ...]) -> Decision:
     return "redact" if spans else "allow"
 
 
-def _report(text: str, spans: tuple[Span, ...], input_id: str) -> ScanReport:
+def _report(
+    text: str,
+    spans: tuple[Span, ...],
+    input_id: str,
+    *,
+    detector: DetectorProvenance | None = None,
+) -> ScanReport:
     """Build a ScanReport with 1-based line numbers capped at MAX_REPORTED_FINDINGS."""
     shown = spans[:MAX_REPORTED_FINDINGS]
     end = shown[-1].start if shown else 0
@@ -171,19 +182,20 @@ def _report(text: str, spans: tuple[Span, ...], input_id: str) -> ScanReport:
     findings = tuple(Finding(input_id, span.kind, "redact", bisect_right(newlines, span.start) + 1) for span in shown)
     return ScanReport(
         SCHEMA_VERSION, "completed", _decision(spans),
-        ScanSummary(1, 0, len(spans), len(spans) > len(shown)), findings, (),
+        ScanSummary(1, 0, len(spans), len(spans) > len(shown)), findings, (), detector=detector,
     )
 
 
 def scan_text_input(scanner: Scanner, text: str, *, input_id: str = "input-1") -> ScanReport:
     """Scan plain text and return a metadata-only ScanReport."""
-    return _report(text, scanner.detect_text(text), input_id)
+    spans = scanner.detect_text(text)
+    return _report(text, spans, input_id, detector=scanner.detector_provenance(executed=True))
 
 
 def sanitize_text_input(scanner: Scanner, text: str, *, input_id: str = "input-1") -> SanitizeResult:
     """Scan plain text and replace detected spans with irreversible ``[REDACTED:KIND]`` tokens."""
     spans = scanner.detect_text(text)
-    report = _report(text, spans, input_id)
+    report = _report(text, spans, input_id, detector=scanner.detector_provenance(executed=True))
     if report.decision == "deny":
         return SanitizeResult(report, None)
     return SanitizeResult(report, apply_spans(text, list(spans), lambda kind, _original: f"[REDACTED:{kind}]"))

@@ -249,6 +249,7 @@ def _diff_dlp(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None)
             0, _as_int(curr_perf.get("bytes_scanned_total", 0)) - _as_int(prev_perf.get("bytes_scanned_total", 0)),
         ),
         "policy": after.get("policy"),
+        "detector": after.get("detector"),
         "vault_snapshot": after.get("vault"),
         "scan_latency_ms": curr_perf.get("scan_latency_ms"),
         "span_cache_snapshot": curr_perf.get("span_cache"),

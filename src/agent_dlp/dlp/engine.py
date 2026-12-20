@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from agent_dlp.dlp.pii import scan_pii
 from agent_dlp.dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
+from agent_dlp.dlp.provenance import DetectorProvenance, detector_provenance
 from agent_dlp.dlp.secrets import scan_secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, apply_spans, resolve_spans
 
@@ -526,6 +527,7 @@ class Scanner:
         self._cache_peak_bytes = 0
         self._cache_hits = 0
         self._cache_misses = 0
+        self._scans_executed = False
         self._deny_patterns, self._domain_pattern = compile_policy_patterns(self.policy)
         self.prose_ner = None
         if self.policy.prose_ner.enabled:
@@ -680,6 +682,13 @@ class Scanner:
             self._cache_hits = 0
             self._cache_misses = 0
             self._cache_peak_bytes = self._cache_bytes
+            self._scans_executed = False
+
+    def detector_provenance(self, *, executed: bool | None = None) -> DetectorProvenance:
+        """Return built-in detector-set identity and execution layer provenance."""
+        with self.lock:
+            has_executed = self._scans_executed if executed is None else executed
+        return detector_provenance(prose_ner_enabled=self.prose_ner is not None, executed=has_executed)
 
     def _remember(self, digest: bytes, spans: list[Span]) -> None:
         compact = tuple((span.start, span.end, span.kind) for span in spans)
@@ -700,6 +709,8 @@ class Scanner:
 
     def detect_text(self, text: str, *, include_literals: bool = False) -> tuple[Span, ...]:
         """Resolve detections without updating the vault or the span cache."""
+        with self.lock:
+            self._scans_executed = True
         spans = (
             [Span(m.start(), m.end(), "LITERAL", PRIO_LITERAL, 1.0) for m in TOKEN.finditer(text)]
             if include_literals and "[REDACTED_" in text
