@@ -1,4 +1,9 @@
-"""Per-session proxy delta reporting and local agent usage log cross-checks."""
+"""Per-session proxy delta reporting and local agent usage log cross-checks.
+
+Computes before/after deltas for Headroom and DLP telemetry, reads numeric
+token usage from local Claude, Codex, and OpenCode session logs, records
+non-sensitive lifecycle hook metadata, and writes atomic JSON reports.
+"""
 
 import argparse
 from collections.abc import Iterable, Mapping, Sequence
@@ -31,14 +36,17 @@ _HOOK_TYPE_BY_CLI = {
 
 
 def _as_int(value: Any) -> int:
+    """Return value if it is a strict int (excluding bool), otherwise 0."""
     return value if type(value) is int else 0
 
 
 def _empty_bucket() -> dict[str, int]:
+    """Return a zero-initialized token usage counter dictionary."""
     return dict.fromkeys(USAGE_FIELDS, 0)
 
 
 def _enrich_bucket(bucket: Mapping[str, Any]) -> dict[str, int | float]:
+    """Clamp usage counters to non-negative ints and derive total input and hit rate."""
     out: dict[str, int | float] = {field: max(0, _as_int(bucket.get(field, 0))) for field in USAGE_FIELDS}
     total_in = int(out["uncached_input_tokens"]) + int(out["cache_read_tokens"]) + int(out["cache_write_tokens"])
     out["total_input_tokens"] = total_in
@@ -47,6 +55,7 @@ def _enrich_bucket(bucket: Mapping[str, Any]) -> dict[str, int | float]:
 
 
 def _add_snapshot(bucket: dict[str, int], snap: UsageSnapshot) -> None:
+    """Accumulate a single UsageSnapshot's counters into bucket in place."""
     bucket["calls"] += 1
     bucket["uncached_input_tokens"] += snap.uncached_input_tokens
     bucket["cache_read_tokens"] += snap.cache_read_tokens
@@ -56,6 +65,7 @@ def _add_snapshot(bucket: dict[str, int], snap: UsageSnapshot) -> None:
 
 
 def _diff_int_map(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, int]:
+    """Return a sorted map of positive integer deltas between two counter mappings."""
     if not isinstance(after, Mapping):
         return {}
     prev = before if isinstance(before, Mapping) else {}
@@ -68,6 +78,7 @@ def _diff_int_map(before: Mapping[str, Any] | None, after: Mapping[str, Any] | N
 
 
 def _diff_bucket(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, int | float]:
+    """Compute a clamped delta between two usage buckets and enrich derived metrics."""
     prev = before if isinstance(before, Mapping) else {}
     curr = after if isinstance(after, Mapping) else {}
     raw = {field: max(0, _as_int(curr.get(field, 0)) - _as_int(prev.get(field, 0))) for field in USAGE_FIELDS}
@@ -75,12 +86,14 @@ def _diff_bucket(before: Mapping[str, Any] | None, after: Mapping[str, Any] | No
 
 
 def _finite_number(value: Any) -> float | None:
+    """Return value as a finite float (excluding bool), or None."""
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
         return None
     return float(value)
 
 
 def _opt_delta_int(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> int | None:
+    """Return the non-negative int delta for key, or None if after lacks a strict int."""
     val = after.get(key)
     if type(val) is not int:
         return None
@@ -88,10 +101,12 @@ def _opt_delta_int(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) 
 
 
 def _delta_int(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> int:
+    """Return the non-negative integer delta for key, defaulting to 0 when absent."""
     return _opt_delta_int(prev, after, key) or 0
 
 
 def _opt_delta_float(prev: Mapping[str, Any], after: Mapping[str, Any], key: str) -> float | None:
+    """Return the non-negative float delta rounded to 6 decimals, or None if absent."""
     val = _finite_number(after.get(key))
     if val is None:
         return None
@@ -106,6 +121,7 @@ def _pct(part: int | None, rest: int | None) -> float | None:
 
 
 def _diff_headroom_cache(prev: Mapping[str, Any], after: Mapping[str, Any], tokens_saved: int) -> dict[str, Any]:
+    """Compute delta prefix-cache and new-input compression metrics for Headroom."""
     new_input = _opt_delta_int(prev, after, "new_input_tokens")
     cache_read = _opt_delta_int(prev, after, "cache_read_tokens")
     cache_busts = _opt_delta_int(prev, after, "cache_busts")
@@ -121,6 +137,7 @@ def _diff_headroom_cache(prev: Mapping[str, Any], after: Mapping[str, Any], toke
 
 
 def _pricing_outcome(tokens_saved: int, raw_saved_usd: float) -> tuple[float | None, str]:
+    """Classify dollar savings as no_savings, priced, or unpriced."""
     if tokens_saved == 0:
         return 0.0, "no_savings"
     if raw_saved_usd > 0.0:
@@ -129,6 +146,7 @@ def _pricing_outcome(tokens_saved: int, raw_saved_usd: float) -> tuple[float | N
 
 
 def _diff_headroom_row(before: Mapping[str, Any] | None, after: Mapping[str, Any]) -> dict[str, Any]:
+    """Compute delta counters, compression ratio, and pricing status for one Headroom row."""
     prev = before if isinstance(before, Mapping) else {}
     tokens_before = _delta_int(prev, after, "tokens_before")
     tokens_saved = _delta_int(prev, after, "tokens_saved")
@@ -148,6 +166,7 @@ def _diff_headroom_row(before: Mapping[str, Any] | None, after: Mapping[str, Any
 
 
 def _diff_headroom(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Compute per-service and aggregate deltas between two Headroom stats snapshots."""
     if not isinstance(after, Mapping):
         return None
     prev_services = before.get("services", {}) if isinstance(before, Mapping) else {}
@@ -165,6 +184,7 @@ def _diff_headroom(before: Mapping[str, Any] | None, after: Mapping[str, Any] | 
 
 
 def _diff_endpoints(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, dict[str, int]]:
+    """Compute sorted per-endpoint request, masked, and redaction count deltas."""
     if not isinstance(after, Mapping):
         return {}
     prev = before if isinstance(before, Mapping) else {}
@@ -183,6 +203,7 @@ def _diff_endpoints(before: Mapping[str, Any] | None, after: Mapping[str, Any] |
 
 
 def _diff_restoration(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Compute delta counts for response restoration and fallback events."""
     prev = before if isinstance(before, Mapping) else {}
     curr = after if isinstance(after, Mapping) else {}
     raw_prev_fb = prev.get("fallbacks")
@@ -203,6 +224,7 @@ def _diff_restoration(before: Mapping[str, Any] | None, after: Mapping[str, Any]
 
 
 def _diff_dlp(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Compute session deltas between two DLP statistics snapshots."""
     if not isinstance(after, Mapping):
         return None
     prev = before if isinstance(before, Mapping) else {}
@@ -234,6 +256,7 @@ def _diff_dlp(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None)
 
 
 def _session_upstream_usage(curr: Mapping[str, Any] | None, scope_id: str | None) -> dict[str, Any] | None:
+    """Extract session-scoped upstream usage when present for ``scope_id``."""
     if not isinstance(curr, Mapping) or not scope_id:
         return None
     sessions = curr.get("by_session")
@@ -256,6 +279,7 @@ def _session_upstream_usage(curr: Mapping[str, Any] | None, scope_id: str | None
 
 
 def _delta_model_usage(prev: Mapping[str, Any] | None, curr: Mapping[str, Any] | None) -> dict[str, dict[str, int | float]]:
+    """Compute per-model upstream token deltas, omitting models with zero calls."""
     curr_models = usage_by_model(curr.get("by_model")) if isinstance(curr, Mapping) else {}
     prev_models = usage_by_model(prev.get("by_model")) if isinstance(prev, Mapping) else {}
     by_model: dict[str, dict[str, int | float]] = {}
@@ -272,6 +296,7 @@ def _extract_upstream_usage(
     *,
     scope_id: str | None,
 ) -> dict[str, Any]:
+    """Prefer session-scoped upstream usage, falling back to stack-wide delta."""
     curr = after_dlp.get("upstream_usage") if isinstance(after_dlp, Mapping) else None
     prev = before_dlp.get("upstream_usage") if isinstance(before_dlp, Mapping) else None
     if (session_block := _session_upstream_usage(curr, scope_id)) is not None:
@@ -287,6 +312,7 @@ def _extract_upstream_usage(
 
 
 def _parse_iso_timestamp(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC datetime, or return None."""
     if not isinstance(value, str) or not value:
         return None
     try:
@@ -297,12 +323,14 @@ def _parse_iso_timestamp(value: Any) -> datetime | None:
 
 
 def _in_window(ts: datetime | None, started_at: datetime, ended_at: datetime) -> bool:
+    """Return True if timestamp is missing or falls within the padded session window."""
     if ts is None:
         return True
     return (started_at - timedelta(seconds=2)) <= ts <= (ended_at + timedelta(seconds=5))
 
 
 def _recent_jsonl_files(root: Path, *, started_ts: float) -> list[Path]:
+    """Find up to MAX_SCAN_LOG_FILES JSONL files under root modified near or after started_ts."""
     if not root.is_dir():
         return []
     candidates: list[tuple[float, Path]] = []
@@ -321,6 +349,7 @@ def _recent_jsonl_files(root: Path, *, started_ts: float) -> list[Path]:
 
 
 def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
+    """Yield parsed JSON object records from a JSONL file, skipping malformed lines."""
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
@@ -338,6 +367,7 @@ def _iter_jsonl(path: Path) -> Iterable[dict[str, Any]]:
 
 
 def _aggregate_snapshots(snapshots: Iterable[UsageSnapshot]) -> tuple[dict[str, int | float], dict[str, dict[str, int | float]]]:
+    """Aggregate usage snapshots into enriched total and sorted per-model buckets."""
     total = _empty_bucket()
     by_model_raw: dict[str, dict[str, int]] = {}
     for snap in snapshots:
@@ -351,6 +381,7 @@ def _aggregate_snapshots(snapshots: Iterable[UsageSnapshot]) -> tuple[dict[str, 
 
 
 def _claude_message_id(record: Mapping[str, Any], index: int) -> str:
+    """Derive a deduplication key for a Claude JSONL record from requestId or message id."""
     req_id = record.get("requestId")
     if isinstance(req_id, str) and req_id:
         return req_id
@@ -365,6 +396,7 @@ def _claude_message_id(record: Mapping[str, Any], index: int) -> str:
 def _collect_claude_file(
     path: Path, *, started_at: datetime, ended_at: datetime, by_id: dict[str, UsageSnapshot],
 ) -> bool:
+    """Parse one Claude JSONL transcript into ``by_id``, returning True if any usage matched."""
     file_hit = False
     for index, record in enumerate(_iter_jsonl(path)):
         if not _in_window(_parse_iso_timestamp(record.get("timestamp")), started_at, ended_at):
@@ -383,6 +415,7 @@ def _collect_claude_file(
 def _collect_claude_log_usage(
     home: Path, *, started_at: datetime, ended_at: datetime, transcript_paths: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
+    """Collect deduplicated token usage from Claude Code JSONL transcripts."""
     pinned = [path for path in (transcript_paths or ()) if path.is_file()]
     files = pinned if pinned else _recent_jsonl_files(home / ".claude" / "projects", started_ts=started_at.timestamp())
     by_id: dict[str, UsageSnapshot] = {}
@@ -399,6 +432,7 @@ def _collect_claude_log_usage(
 
 
 def _codex_event_usage(record: Mapping[str, Any], active_model: str) -> tuple[str, UsageSnapshot]:
+    """Extract token usage and track the active model from a Codex JSONL event."""
     payload = record.get("payload")
     if not isinstance(payload, Mapping):
         return active_model, extract_usage(record)
@@ -435,6 +469,7 @@ def _codex_pair_key(record: Mapping[str, Any]) -> tuple[str, bool] | None:
 
 
 def _codex_file_snapshots(path: Path, started_at: datetime, ended_at: datetime) -> list[UsageSnapshot]:
+    """Read a Codex JSONL session file, deduplicating mirrored token_count/usage pairs."""
     snapshots: list[UsageSnapshot] = []
     pending: dict[tuple[str, bool], list[int]] = {}
     active_model = ""
@@ -455,6 +490,7 @@ def _codex_file_snapshots(path: Path, started_at: datetime, ended_at: datetime) 
 
 
 def _codex_session_files(home: Path, *, started_at: datetime, session_id: str | None) -> list[Path]:
+    """Locate Codex JSONL session files matching ``session_id`` or recent activity."""
     root = home / ".codex" / "sessions"
     if not root.is_dir():
         return []
@@ -477,6 +513,7 @@ def _collect_codex_log_usage(
     transcript_paths: Sequence[Path] | None = None,
     session_id: str | None = None,
 ) -> dict[str, Any]:
+    """Collect deduplicated token usage from Codex CLI JSONL session logs."""
     pinned = [path for path in (transcript_paths or ()) if path.is_file()]
     files = pinned if pinned else _codex_session_files(home, started_at=started_at, session_id=session_id)
     snapshots: list[UsageSnapshot] = []
@@ -495,6 +532,7 @@ def _collect_codex_log_usage(
 
 
 def _opencode_db_path(home: Path | None) -> Path:
+    """Resolve the OpenCode SQLite database path respecting XDG_DATA_HOME."""
     if home is not None:
         return home / ".local" / "share" / "opencode" / "opencode.db"
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
@@ -503,6 +541,7 @@ def _opencode_db_path(home: Path | None) -> Path:
 
 
 def _opencode_record_usage(record: Mapping[str, Any]) -> UsageSnapshot:
+    """Map an OpenCode session_message JSON record to a UsageSnapshot."""
     tokens = record.get("tokens")
     if not isinstance(tokens, Mapping):
         return UsageSnapshot()
@@ -522,6 +561,7 @@ def _opencode_record_usage(record: Mapping[str, Any]) -> UsageSnapshot:
 
 
 def _parse_opencode_row(raw_data: Any) -> UsageSnapshot | None:
+    """Decode one SQLite JSON column into a UsageSnapshot if it carries token counts."""
     if not isinstance(raw_data, str) or not raw_data:
         return None
     try:
@@ -535,6 +575,7 @@ def _parse_opencode_row(raw_data: Any) -> UsageSnapshot | None:
 
 
 def _opencode_db_snapshots(db_path: Path, *, started_at: datetime, ended_at: datetime) -> list[UsageSnapshot]:
+    """Query OpenCode's SQLite database read-only for usage rows within the session window."""
     if not db_path.is_file():
         return []
     start_ms = int((started_at - timedelta(seconds=2)).timestamp() * 1000)
@@ -555,6 +596,7 @@ def _opencode_db_snapshots(db_path: Path, *, started_at: datetime, ended_at: dat
 
 
 def _collect_opencode_log_usage(db_path: Path, *, started_at: datetime, ended_at: datetime) -> dict[str, Any]:
+    """Collect aggregated token usage from the local OpenCode SQLite database."""
     snapshots = _opencode_db_snapshots(db_path, started_at=started_at, ended_at=ended_at)
     total, by_model = _aggregate_snapshots(snapshots)
     return {
@@ -596,6 +638,7 @@ def collect_agent_log_usage(
 
 
 def _project_version(root: Path) -> str | None:
+    """Read the package version from ``pyproject.toml``, returning None on error."""
     try:
         metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
         version = metadata["project"]["version"]
@@ -605,6 +648,7 @@ def _project_version(root: Path) -> str | None:
 
 
 def _git_output(root: Path, *args: str) -> str | None:
+    """Run a read-only Git query against ``root`` and return stdout, or None if unavailable."""
     git_bin = shutil.which("git")
     git_entry = root / ".git"
     if not git_bin or not (git_entry.exists() or git_entry.is_symlink()):
@@ -643,6 +687,7 @@ def eval_artifacts_dir(scope_id: str, root: Path | None = None) -> Path:
 
 
 def _safe_str(value: Any, *, limit: int = 256) -> str | None:
+    """Strip and truncate a non-empty string value, returning None otherwise."""
     if not isinstance(value, str):
         return None
     stripped = value.strip()
@@ -650,6 +695,7 @@ def _safe_str(value: Any, *, limit: int = 256) -> str | None:
 
 
 def _read_hook_state(hook_file: Path) -> dict[str, Any]:
+    """Read JSON hook state from disk, returning an empty dict on error or missing file."""
     try:
         raw = hook_file.read_text(encoding="utf-8")
         data = json.loads(raw)
@@ -659,6 +705,7 @@ def _read_hook_state(hook_file: Path) -> dict[str, Any]:
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Write ``payload`` as sorted JSON atomically via a temporary file in the same directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     temporary: Path | None = None
@@ -676,6 +723,7 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
 
 
 def _merge_unique_strings(existing: Any, candidate: str | None) -> list[str]:
+    """Return existing non-empty string entries with ``candidate`` appended if absent."""
     items = [str(item) for item in existing if isinstance(item, str) and item] if isinstance(existing, list) else []
     if candidate and candidate not in items:
         items.append(candidate)
@@ -683,6 +731,7 @@ def _merge_unique_strings(existing: Any, candidate: str | None) -> list[str]:
 
 
 def _resolve_hook_status(state: Mapping[str, Any], hook_type: str) -> tuple[str, str]:
+    """Resolve the normalized hook capture status and effective hook type string."""
     is_live_hook = hook_type in ("claude_session_end", "codex_notify")
     raw_status = "captured" if is_live_hook else state.get("status", "unavailable")
     status = raw_status if raw_status in ("captured", "unavailable", "disabled") else "unavailable"
@@ -728,6 +777,7 @@ def load_agent_hook(hook_file: Path) -> dict[str, Any]:
 
 
 def _report_agent_hook(hook_state: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Project recorded hook state into the public report ``agent_hook`` section."""
     if not isinstance(hook_state, Mapping) or not hook_state:
         return {
             "status": "disabled",
@@ -749,6 +799,7 @@ def _report_agent_hook(hook_state: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def _mutable_compression_pct(headroom: Mapping[str, Any] | None, upstream: Mapping[str, Any]) -> float | None:
+    """Estimate compression ratio over uncached/cache-write input when caching is active."""
     if not isinstance(headroom, Mapping):
         return None
     totals = headroom.get("totals")
@@ -766,6 +817,7 @@ def _mutable_compression_pct(headroom: Mapping[str, Any] | None, upstream: Mappi
 
 
 def _hook_log_pins(agent_hook: Mapping[str, Any] | None) -> tuple[list[Path] | None, str | None]:
+    """Extract pinned transcript paths and session ID from recorded hook metadata."""
     if not isinstance(agent_hook, Mapping):
         return None, None
     raw_paths = agent_hook.get("transcript_paths")
@@ -774,6 +826,7 @@ def _hook_log_pins(agent_hook: Mapping[str, Any] | None) -> tuple[list[Path] | N
 
 
 def _attach_mutable_compression(headroom: dict[str, Any] | None, upstream: Mapping[str, Any]) -> None:
+    """Attach ``mutable_compression_pct`` to Headroom totals when present."""
     if isinstance(headroom, dict) and isinstance(headroom.get("totals"), dict):
         headroom["totals"]["mutable_compression_pct"] = _mutable_compression_pct(headroom, upstream)
 
@@ -835,6 +888,7 @@ def build_session_report(
 
 
 def _publish_directory_report(temporary: Path, directory: Path, stem: str) -> Path:
+    """Move ``temporary`` into ``directory`` under the first free ``stem[_N].json`` name."""
     index = 0
     while True:
         name = f"{stem}_{index}.json" if index else f"{stem}.json"
@@ -881,6 +935,7 @@ def write_session_report(target: Path, report: Mapping[str, Any], *, agent: str,
 
 
 def _parse_hook_payload(raw: str | None) -> dict[str, Any]:
+    """Parse an optional JSON hook payload from ``raw`` or bounded non-TTY stdin."""
     text = raw
     if text is None and not sys.stdin.isatty():
         text = sys.stdin.read(_MAX_HOOK_STDIN_BYTES)
