@@ -18,6 +18,8 @@ Commands:
       Build and run clean-room install tests (+ POSIX CA access check in dlp-only).
   integration
       Build and run transport + loopback integration tests inside Linux container.
+  opencode <linux-binary>
+      Exercise a trusted OpenCode 2.4.5 executable against a loopback provider.
   native-exec
       Check session-free Codex command execution in the local qualification image.
   e2e [combined|dlp-only]
@@ -94,6 +96,27 @@ run_integration() {
     docker run --rm agent-dlp-test:integration
 }
 
+run_opencode() {
+    local binary="${1:-}"
+    if [[ ! -f "$binary" ]]; then
+        printf 'Supply the path to the Linux OpenCode 2.4.5 executable.\n' >&2
+        return 2
+    fi
+    binary="$(realpath -- "$binary")"
+    if command -v cygpath >/dev/null 2>&1; then
+        binary="$(cygpath -am "$binary")"
+    fi
+    build_integration_image
+    MSYS_NO_PATHCONV=1 docker run --pull never --rm --log-driver none \
+        --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --pids-limit 384 --user 1000:1000 \
+        --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+        --tmpfs /home/tester/qualification:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=0700 \
+        --mount "type=bind,source=$binary,target=/usr/local/bin/opencode,readonly" \
+        --env HOME=/home/tester/qualification --entrypoint /usr/bin/timeout \
+        agent-dlp-test:integration 240 .venvs/runtime/bin/python -m tests.docker.opencode_probe
+}
+
 run_native_exec() {
     MSYS_NO_PATHCONV=1 docker run --pull never --rm -i --log-driver none \
         --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
@@ -151,6 +174,7 @@ case "$cmd" in
     unit) run_logged "unit" run_unit "$@" ;;
     clean-install) run_logged "clean-install" run_clean_install "${1:-dlp-only}" ;;
     integration) run_logged "integration" run_integration ;;
+    opencode) run_opencode "$@" ;;
     native-exec) run_native_exec ;;
     e2e) run_logged "e2e" run_e2e "${1:-combined}" ;;
     prose) run_logged "prose" run_prose ;;

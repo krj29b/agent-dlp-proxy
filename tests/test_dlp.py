@@ -3701,6 +3701,25 @@ class DlpHookTests(unittest.TestCase):
             self.assertIn("framing chunked=1, content_length=1, eof=1, h2=1", rendered)
             self.assertIn("errors 1 (1 before terminal)", rendered)
 
+    def test_client_close_after_responses_terminal_before_http_end(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            flow = FakeFlow(flow_id="tool-call", request=FakeRequest(content=b'{"input":"clean","stream":true}'))
+            asyncio.run(addon.request(cast(HTTPFlow, flow)))
+            response = FakeMessage(headers={"content-type": "text/event-stream", "transfer-encoding": "chunked"})
+            response.http_version = "HTTP/1.1"
+            flow.response = response
+            addon.responseheaders(cast(HTTPFlow, flow))
+            terminal = b'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+            self.assertEqual(response.stream(terminal), (terminal,))
+            # The consumer closes after the application event, before the final HTTP chunk.
+            addon.error(cast(HTTPFlow, flow))
+            stats = json.loads(addon.stats.path.read_text(encoding="utf-8"))
+            self.assertEqual(stats["transport"]["flow_errors"], 1)
+            self.assertEqual(stats["transport"]["disconnect_before_terminal"], 0)
+            self.assertEqual(stats["restoration"]["fallbacks"]["sse_abort"], 0)
+            self.assertNotIn(flow.id, addon.mappings)
+
     def test_compress_mode_limits_and_buffered_sse_response_handling(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()

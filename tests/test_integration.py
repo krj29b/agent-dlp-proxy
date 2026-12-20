@@ -36,7 +36,7 @@ from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, decode_stream, e
 from agent_dlp import cli as agent_dlp
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RoutePolicy, RuntimeConfig
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
-from agent_dlp.proxy.addon import DLP, ENDPOINTS, route
+from agent_dlp.proxy.addon import DLP, ENDPOINTS, _unwrap_stream, route
 from agent_dlp.proxy.routes import load_route_registry
 from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session, session_exists
 from agent_dlp.stack import manager as stack
@@ -195,9 +195,11 @@ class IntegrationDLP(DLP):
             self._observe("response", flow)
 
     def error(self, flow: mitm_http.HTTPFlow) -> None:
+        stream = _unwrap_stream(flow.response)
+        terminal = bool(stream and stream.terminal)
         super().error(flow)
         if not self.probe:
-            self._observe("error", flow)
+            self._observe("error", flow, terminal=terminal)
 
 
 addons: list[IntegrationDLP] = []
@@ -232,6 +234,7 @@ class MockProvider(ThreadingHTTPServer):
         self.quiet = quiet
         self.token_fixture = token_fixture
         self.responder = responder
+        self.chunk_end_delay: float | None = None
         self.lock = Lock()
         self.observed: list[tuple[str, dict[str, Any]]] = []
         self.release_stream = Event()
@@ -328,11 +331,28 @@ class ProviderHandler(BaseHTTPRequestHandler):
             if self._provider.token_fixture:
                 response.update(fixture_usage(path))
             content_type, content = "application/json", json.dumps(response).encode()
+        self._send_body(content_type, content)
+
+    def _send_body(self, content_type: str, content: bytes) -> None:
+        delay = self._provider.chunk_end_delay
+        if delay is not None:
+            self.protocol_version = "HTTP/1.1"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(content)))
+        if delay is None:
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        self.wfile.write(content)
+        chunk = f"{len(content):x}\r\n".encode() + content + b"\r\n"
+        if delay:
+            self.wfile.write(chunk)
+            self.wfile.flush()
+            time.sleep(delay)
+            chunk = b""
+        self.wfile.write(chunk + b"0\r\n\r\n")
 
     def _handle_stream_scenario(self, scenario: object, value: str) -> bool:
         if scenario == "stall":
@@ -1478,6 +1498,53 @@ class FullStackTests(unittest.TestCase):
             running_stack(invalid_policy=True),
         ):
             self.fail("Invalid policy let the stack become ready")
+
+    def test_opencode_prefixed_chat_stream_keeps_original_gateway_path(self) -> None:
+        host = "opencode.ai"
+        path = "/inference/openai/v1/chat/completions"
+        chat = "/v1/chat/completions"
+        case = ProviderCase(host, path, {
+            "model": "deepseek-v4.1-flash-free", "stream": True,
+            "messages": [{"role": "tool", "tool_call_id": "read_1", "content": CANARY}],
+        })
+
+        def reply(_path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+            return provider_protocol_stream(chat, body)
+
+        with tempfile.TemporaryDirectory() as temp:
+            pack = Path(temp) / "opencode.toml"
+            pack.write_text(
+                f'schema_version = 1\n[[routes]]\nhost = "{host}"\npath_pattern = "{path}"\n'
+                f'backend = "openai"\nforward_base_url = "https://{host}"\n'
+                f'forward_original_path = true\nheadroom_path = "{chat}"\nlabel_mode = "exact"\n',
+                encoding="utf-8",
+            )
+            # DLP-only wraps the provider socket in TLS. Headroom's loopback stub uses HTTP.
+            for mode in (Mode.DLP_ONLY, Mode.COMBINED):
+                with self.subTest(mode=mode), MockProvider(quiet=True, responder=reply) as gateway:
+                    self._check_prefixed_stream(case, mode, gateway, pack)
+
+    def _check_prefixed_stream(self, case: ProviderCase, mode: Mode, gateway: MockProvider, pack: Path) -> None:
+        worker = Thread(target=gateway.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with running_stack(
+                mode=mode, routes_file=pack, route_policy=RoutePolicy.STRICT,
+                extra_provider=(gateway, (case.host,)), responder=gateway.responder,
+            ) as services:
+                status, wire = services.request(case)
+                self.assertEqual(status, 200)
+                self.assertFalse(services.provider.requests())
+                self.assertEqual(len(gateway.requests()), 1)
+                actual_path, body = gateway.requests()[0]
+                self.assertEqual(actual_path, case.path)
+                self.assertFalse(CANARY in json.dumps(body))
+                self.assertTrue(PLACEHOLDER.search(body["messages"][-1]["content"]))
+                expected = encode_stream(TRANSCRIPTS["/v1/chat/completions"](CANARY))
+                self.assertTrue(stream_contract(wire) == stream_contract(expected))
+        finally:
+            gateway.shutdown()
+            worker.join()
 
     def test_external_route_pack_dlp_only_round_trip(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dlp-route-pack-") as temp:
