@@ -16,16 +16,19 @@ _PUBLIC_MODELS = frozenset({
 
 
 def telemetry_model(model: str) -> str:
+    """Map a model name to an allowlisted public label, ``_unknown``, or ``_other``."""
     if not model or model == "_unknown":
         return "_unknown"
     return model if model in _PUBLIC_MODELS else "_other"
 
 
 def _nonneg_int(value: Any) -> int:
+    """Return value if it is a non-negative strict int (excluding bool), otherwise 0."""
     return value if type(value) is int and value >= 0 else 0
 
 
 def usage_counts(bucket: object) -> dict[str, int]:
+    """Normalize a token usage bucket to non-negative ints for all USAGE_FIELDS."""
     fields = bucket if isinstance(bucket, Mapping) else {}
     return {field: _nonneg_int(fields.get(field)) for field in USAGE_FIELDS}
 
@@ -43,11 +46,13 @@ def usage_by_model(models: object) -> dict[str, dict[str, int]]:
 
 
 def _nested_int(mapping: Mapping[str, Any], parent: str, key: str) -> int:
+    """Read a non-negative strict int from ``mapping[parent][key]``, defaulting to 0."""
     child = mapping.get(parent)
     return _nonneg_int(child.get(key)) if isinstance(child, Mapping) else 0
 
 
 def _extract_model(payload: Mapping[str, Any]) -> str:
+    """Extract the model identifier from top-level or nested message/response fields."""
     for candidate in (payload.get("model"), payload.get("modelVersion")):
         if isinstance(candidate, str) and candidate:
             return candidate
@@ -61,6 +66,7 @@ def _extract_model(payload: Mapping[str, Any]) -> str:
 
 
 def _is_anthropic_usage(payload: Mapping[str, Any], usage: Mapping[str, Any]) -> bool:
+    """Return True if a response payload follows Anthropic's usage schema."""
     if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
         return True
     kind = payload.get("type")
@@ -68,6 +74,7 @@ def _is_anthropic_usage(payload: Mapping[str, Any], usage: Mapping[str, Any]) ->
 
 
 def _usage_mapping(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Locate the ``usage`` mapping at top level or inside ``message`` / ``response``."""
     direct = payload.get("usage")
     if isinstance(direct, Mapping):
         return direct
@@ -79,6 +86,7 @@ def _usage_mapping(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
 
 
 def _gemini_metadata(payload: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Locate Gemini's ``usageMetadata`` mapping at top level or inside ``response``."""
     direct = payload.get("usageMetadata")
     if isinstance(direct, Mapping):
         return direct
@@ -101,6 +109,7 @@ class UsageSnapshot:
 
     @property
     def has_tokens(self) -> bool:
+        """Return True if any token counter in this snapshot is non-zero."""
         return bool(
             self.uncached_input_tokens
             or self.cache_read_tokens
@@ -122,6 +131,7 @@ class UsageTracker:
         self._reasoning = 0
 
     def clear(self) -> None:
+        """Reset all tracked model and token counters."""
         self._model = ""
         self._uncached_input = 0
         self._cache_read = 0
@@ -130,6 +140,7 @@ class UsageTracker:
         self._reasoning = 0
 
     def snapshot(self) -> UsageSnapshot:
+        """Return an immutable UsageSnapshot of the highest observed counters."""
         return UsageSnapshot(
             model=self._model,
             uncached_input_tokens=self._uncached_input,
@@ -140,6 +151,7 @@ class UsageTracker:
         )
 
     def observe(self, payload: Mapping[str, Any]) -> None:
+        """Merge model and token usage counters from one JSON response or SSE event."""
         if model := _extract_model(payload):
             self._model = model
         if (usage := _usage_mapping(payload)) is not None:

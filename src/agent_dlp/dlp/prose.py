@@ -51,6 +51,7 @@ MAX_CHUNK_TOKENS = 384
 
 
 def _is_structured_blob(text: str) -> bool:
+    """Return True for JSON/XML/HTML blobs, diffs, tracebacks, or line-numbered code."""
     stripped = text.lstrip()
     if stripped.startswith(("{", "[", "<?xml", "<!DOCTYPE", "<html")):
         return True
@@ -65,6 +66,7 @@ def _is_structured_blob(text: str) -> bool:
 
 
 def _is_code_line(line: str) -> bool:
+    """Heuristic returning True for blank lines, code syntax hints, or symbol-heavy lines."""
     stripped = line.strip()
     if not stripped:
         return True
@@ -75,6 +77,7 @@ def _is_code_line(line: str) -> bool:
 
 
 def _collect_line_segments(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """Group contiguous non-code lines within ``text[start:end]`` into span tuples."""
     segments: list[tuple[int, int]] = []
     seg_start: int | None = None
     pos = start
@@ -112,10 +115,12 @@ def extract_prose_segments(text: str) -> list[tuple[int, int]]:
 
 
 def _has_polish_prose(segment: str) -> bool:
+    """Return True if ``segment`` contains Polish diacritics or common Polish prose words."""
     return bool(POLISH_DIACRITIC.search(segment) or POLISH_WORDS.search(segment))
 
 
 def _token_chunks(text: str, tokenizer, max_tokens: int = MAX_CHUNK_TOKENS) -> list[tuple[int, int]]:
+    """Split text on whitespace boundaries into chunks fitting within ``max_tokens``."""
     words = list(re.finditer(r"\S+", text))
     if not words:
         return []
@@ -141,6 +146,7 @@ def _token_chunks(text: str, tokenizer, max_tokens: int = MAX_CHUNK_TOKENS) -> l
 
 
 def _optional_import(module_name: str) -> Any:
+    """Import an optional ML dependency, raising a clear RuntimeError if absent."""
     try:
         return importlib.import_module(module_name)
     except ImportError as exc:
@@ -151,6 +157,7 @@ def _optional_import(module_name: str) -> Any:
 
 
 def _load_english_pipeline(config: ProseNerConfig, *, local_files_only: bool) -> Any:
+    """Load the English token-classification pipeline (ONNX Runtime or PyTorch)."""
     hf_hub = _optional_import("huggingface_hub")
     transformers = _optional_import("transformers")
     model_id = config.english_model or DEFAULT_EN_MODEL
@@ -177,6 +184,7 @@ def _load_english_pipeline(config: ProseNerConfig, *, local_files_only: bool) ->
 
 
 def _load_polish_pipeline(config: ProseNerConfig, *, local_files_only: bool) -> Any:
+    """Load the Polish safetensors token-classification pipeline."""
     transformers = _optional_import("transformers")
     model_id = config.polish_model or DEFAULT_PL_MODEL
     revision = None if config.polish_model else DEFAULT_PL_REVISION
@@ -189,6 +197,7 @@ def _load_polish_pipeline(config: ProseNerConfig, *, local_files_only: bool) -> 
 
 
 def _span_from_pred(pred: dict, chunk: str, offset: int, threshold: float) -> Span | None:
+    """Convert one NER pipeline prediction to a trimmed Span if above ``threshold``."""
     kind = LABEL_MAP.get(str(pred.get("entity_group", "")).upper())
     score = float(pred.get("score", 0.0))
     if kind is None or score < threshold:
@@ -207,11 +216,13 @@ class ProseNerScanner:
     """Optional direct-transformers NER restricted to non-code prose and PERSON/ORG/LOC."""
 
     def __init__(self, config: ProseNerConfig, *, local_files_only: bool = False) -> None:
+        """Load configured English and Polish NER pipelines."""
         self.threshold = config.threshold
         self.english = _load_english_pipeline(config, local_files_only=local_files_only)
         self.polish = _load_polish_pipeline(config, local_files_only=local_files_only)
 
     def _run_pipeline(self, pipe, segment: str, base_offset: int) -> list[Span]:
+        """Run a token-classification pipeline over chunked prose and collect spans."""
         spans: list[Span] = []
         for ch_start, ch_end in _token_chunks(segment, pipe.tokenizer):
             chunk = segment[ch_start:ch_end]
@@ -222,6 +233,7 @@ class ProseNerScanner:
         return spans
 
     def scan(self, text: str) -> list[Span]:
+        """Detect PERSON, ORGANIZATION, and LOCATION entities in prose-only segments."""
         spans: list[Span] = []
         for seg_start, seg_end in extract_prose_segments(text):
             segment = text[seg_start:seg_end]

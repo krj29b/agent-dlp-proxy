@@ -138,6 +138,7 @@ NON_SECRET_PREFIXES = (*ENV_OR_CALL_PREFIX, "<", "{", "[REDACTED_")
 
 
 def _shannon_entropy(value: str) -> float:
+    """Compute Shannon entropy in bits per character for ``value``."""
     if not value:
         return 0.0
     length = len(value)
@@ -146,6 +147,7 @@ def _shannon_entropy(value: str) -> float:
 
 
 def _is_valid_jwt(candidate: str) -> bool:
+    """Return True if the candidate's base64url header decodes to JSON containing ``alg``."""
     header = candidate.split(".", 1)[0]
     padded = header + "=" * (-len(header) % 4)
     try:
@@ -163,6 +165,7 @@ def _unwrap_value(
     key_open_quote: str | None = None,
     key_close_quote: str | None = None,
 ) -> tuple[str, int, int, bool]:
+    """Strip surrounding quotes and trailing punctuation, returning adjusted span offsets."""
     if raw.startswith('\\"') and raw.endswith('\\"') and len(raw) >= 4:
         return raw[2:-2], start + 2, end - 2, True
     if len(raw) >= 2 and raw[0] in "\"'" and raw[-1] == raw[0]:
@@ -175,12 +178,14 @@ def _unwrap_value(
 
 
 def _is_template_or_call(raw: str, stripped: str, *, quoted: bool) -> bool:
+    """Return True if an assignment value looks like a template string or function call."""
     if raw.startswith(('r"', "r'", 'f"', "f'")) or "${" in stripped:
         return True
     return not quoted and "(" in stripped
 
 
 def _is_non_secret_value(raw: str, value: str, *, quoted: bool = False) -> bool:
+    """Filter out placeholders, literals, env references, and code expressions."""
     stripped = value.strip()
     if len(stripped) < 4:
         return True
@@ -195,6 +200,7 @@ def _is_non_secret_value(raw: str, value: str, *, quoted: bool = False) -> bool:
 
 
 def _scan_pem_keys(text: str) -> list[Span]:
+    """Detect bounded PEM-encoded private key blocks."""
     if "-----BEGIN " not in text or "-----END " not in text:
         return []
     spans: list[Span] = []
@@ -211,6 +217,7 @@ def _scan_pem_keys(text: str) -> list[Span]:
 
 
 def _has_disallowed_prefix(text: str, start: int, group: str | None) -> bool:
+    """Reject dash- or dot-boundary token matches preceded by a disallowed character."""
     if start == 0 or group is None:
         return False
     disallowed = _LEADING_DISALLOWED.get(group)
@@ -218,6 +225,7 @@ def _has_disallowed_prefix(text: str, start: int, group: str | None) -> bool:
 
 
 def _is_webhook_boundary_ok(text: str, start: int) -> bool:
+    """Verify a webhook URL match does not begin mid-identifier."""
     if start == 0:
         return True
     prev = text[start - 1]
@@ -225,6 +233,7 @@ def _is_webhook_boundary_ok(text: str, start: int) -> bool:
 
 
 def _scan_structured(text: str) -> list[Span]:
+    """Detect vendor-prefixed API tokens, Slack/Discord webhooks, and Telegram bot tokens."""
     spans = [
         Span(match.start(), match.end(), "SECRET", PRIO_SECRET, 1.0)
         for match in STRUCTURED_SECRETS_PATTERN.finditer(text)
@@ -245,6 +254,7 @@ def _scan_structured(text: str) -> list[Span]:
 
 
 def _scan_jwts(text: str) -> list[Span]:
+    """Detect syntactically valid three-part JSON Web Tokens."""
     if "eyJ" not in text:
         return []
     return [
@@ -255,6 +265,7 @@ def _scan_jwts(text: str) -> list[Span]:
 
 
 def _scan_auth_and_uri(text: str) -> list[Span]:
+    """Detect Authorization header credentials and embedded URI passwords."""
     spans = (
         [
             Span(match.start(1), match.end(1), "SECRET", PRIO_SECRET, 1.0)
@@ -271,6 +282,7 @@ def _scan_auth_and_uri(text: str) -> list[Span]:
 
 
 def _scan_assignments(text: str, pattern: re.Pattern[str], *, require_entropy: bool) -> list[Span]:
+    """Detect secret-like key/value assignments, optionally enforcing Shannon entropy."""
     spans: list[Span] = []
     for match in pattern.finditer(text):
         raw = match.group("val")

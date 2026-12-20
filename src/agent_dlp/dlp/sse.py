@@ -64,10 +64,13 @@ def _scalar_value(value: object, default: str | int) -> str | int:
 
 @dataclass(frozen=True)
 class FlushTemplate:
+    """Protocol-specific envelope used to emit buffered placeholder fragments on flush."""
+
     protocol: str
     fields: tuple[tuple[str, str | int | bool], ...]
 
     def build_payload(self, flushed: str) -> dict[str, Any]:
+        """Wrap ``flushed`` text in the synthetic SSE JSON payload for this protocol."""
         meta = dict(self.fields)
         if self.protocol == "anthropic":
             return {
@@ -95,6 +98,8 @@ class FlushTemplate:
 
 @dataclass(frozen=True)
 class DeltaSlot:
+    """Mutable string target inside a parsed SSE event carrying incremental delta text."""
+
     channel: ChannelKey
     text: str
     target: dict[str, Any]
@@ -104,11 +109,14 @@ class DeltaSlot:
     flush_after: bool = False
 
     def set_text(self, value: str) -> None:
+        """Write the transformed delta text back into the parsed JSON payload dict."""
         self.target[self.field] = value
 
 
 @dataclass
 class PendingBuffer:
+    """Held trailing prefix of a potential placeholder awaiting subsequent SSE chunks."""
+
     held: str
     flush_template: FlushTemplate
     event_header: bytes
@@ -138,10 +146,13 @@ _RESTORE_SLOTS = BoundedSemaphore(4)
 
 @dataclass
 class OutputBudget:
+    """Per-operation byte budget guarding against placeholder expansion bombs."""
+
     limit: int
     replacements: int = 0
 
     def charge(self, original: str, nested: bool) -> None:
+        """Charge the escaped UTF-8 length of ``original`` or raise OutputLimit."""
         if len(original) > self.limit - self.replacements:
             raise OutputLimit("restored text exceeds output limit")
         for offset in range(0, len(original), 4096):
@@ -158,6 +169,7 @@ _ACTIVE: ContextVar[OutputBudget | None] = ContextVar("restore_budget", default=
 
 @contextmanager
 def restoration_slot() -> Iterator[None]:
+    """Acquire one concurrent response-restoration slot or raise OutputLimit."""
     if not _RESTORE_SLOTS.acquire(blocking=False):
         raise OutputLimit("restoration capacity exhausted")
     try:
@@ -168,6 +180,7 @@ def restoration_slot() -> Iterator[None]:
 
 @contextmanager
 def output_budget(limit: int) -> Iterator[None]:
+    """Activate an OutputBudget of ``limit`` bytes for the enclosed restoration call."""
     token = _ACTIVE.set(OutputBudget(limit))
     try:
         yield
@@ -197,6 +210,7 @@ def _json_parts(value: Any) -> Iterator[bytes]:
 
 
 def dump(payload: Any) -> bytes:
+    """Serialize ``payload`` to compact UTF-8 JSON, enforcing any active OutputBudget."""
     if budget := _ACTIVE.get():
         result = bytearray()
         for part in _json_parts(payload):
@@ -209,6 +223,8 @@ def dump(payload: Any) -> bytes:
 
 @dataclass
 class ReplacementCount:
+    """Mutable counter tracking restored placeholders and expected evicted-token misses."""
+
     total: int = 0
     expected_missing: frozenset[str] = frozenset()
     missing: int = 0
@@ -217,6 +233,7 @@ class ReplacementCount:
 def restore(
     text: str, mapping: dict[str, str], *, json_escaped: bool = False, count: ReplacementCount | None = None,
 ) -> str:
+    """Replace placeholder tokens in ``text`` using ``mapping``, respecting active budgets."""
     if _MASK_PREFIX not in text:
         return text
     if not json_escaped and count is None and _ACTIVE.get() is None:
@@ -273,6 +290,7 @@ def restore_json(
     skip_fields: frozenset[tuple[int, str]] = frozenset(),
     count: ReplacementCount | None = None,
 ) -> Any:
+    """Recursively restore placeholders across JSON strings, including embedded tool arguments."""
     if not mapping and not (count and count.expected_missing):
         return payload
 
@@ -512,6 +530,7 @@ def _extract_gemini(payload: dict[str, Any]) -> list[DeltaSlot]:
 
 
 def extract_delta_slots(payload: Any) -> list[DeltaSlot]:
+    """Extract streaming text/argument delta targets for Anthropic, OpenAI, or Gemini events."""
     if not isinstance(payload, dict):
         return []
     return (
@@ -627,6 +646,8 @@ def _extract_event_header(lines: list[bytes]) -> bytes:
 
 
 class StreamProtocol(StrEnum):
+    """Provider-specific SSE framing and terminal-event protocol selectors."""
+
     GENERIC = "generic"
     ANTHROPIC = "anthropic"
     CHAT = "chat"
@@ -699,20 +720,25 @@ class SSE:
 
     @property
     def usage(self) -> UsageSnapshot:
+        """Return the highest normalized upstream token usage observed on this stream."""
         return self._usage.snapshot()
 
     @property
     def restored_placeholders(self) -> int:
+        """Return total placeholders restored across all emitted SSE events."""
         return self._replacements.total
 
     @property
     def expected_mapping_misses(self) -> int:
+        """Return count of evicted placeholder tokens seen without a mapping."""
         return self._replacements.missing
 
     def __call__(self, chunk: bytes) -> bytes:
+        """Transform one streamed chunk, treating an empty chunk as end-of-stream."""
         return self.transform(chunk, final=not chunk)
 
     def transform(self, chunk: bytes, *, final: bool) -> bytes:
+        """Feed ``chunk`` into the SSE frame parser and emit restored output bytes."""
         if self.failed:
             return b""
         output = bytearray()
@@ -770,6 +796,7 @@ class SSE:
         self.clear()
 
     def abort(self, exc: Exception) -> bytes:
+        """Transition the stream to failed state, clear buffers, and emit a protocol error frame."""
         self.failed = self.aborted = True
         if isinstance(exc, OutputLimit):
             self.failure_code = "restoration_limit"
@@ -782,6 +809,7 @@ class SSE:
         return _failure_frame(self.protocol, self.failure_code, self.next_sequence)
 
     def clear(self) -> None:
+        """Release all buffered bytes, pending channels, and copied mappings."""
         self.open_candidates.clear()
         self.buffer.clear()
         self._clear_pending()
@@ -858,6 +886,7 @@ class SSE:
         )
 
     def event(self, event: bytes, sep: bytes = b"\n\n") -> bytes:
+        """Transform a single complete SSE event frame and return replacement bytes."""
         lines = re.split(rb"(\r?\n)", event)
         data = _extract_data_lines(lines)
         if not data:

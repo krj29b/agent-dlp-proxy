@@ -67,6 +67,7 @@ class HookInputError(Exception):
 
 
 def _check_json_depth(root: Any, max_depth: int) -> None:
+    """Iteratively reject JSON objects or arrays nested deeper than ``max_depth``."""
     stack: list[tuple[Any, int]] = [(root, 1)]
     while stack:
         value, depth = stack.pop()
@@ -108,12 +109,14 @@ def parse_event_bytes(
 
 
 def _has_restricted_segment(segments: list[str]) -> bool:
+    """Return True if path segments include sensitive credential directories."""
     if any(seg in _RESTRICTED_DIR_SEGMENTS for seg in segments):
         return True
     return any(segments[i] == ".aws" and segments[i + 1] == "credentials" for i in range(len(segments) - 1))
 
 
 def _is_restricted_basename(basename: str) -> bool:
+    """Return True if a lowercased filename matches restricted secret/config patterns."""
     if basename in _SAFE_PATH_BASENAMES:
         return False
     if basename == ".env" or basename.startswith(".env."):
@@ -132,6 +135,7 @@ def is_restricted_path(raw_path: str) -> bool:
 
 
 def _error_can_block(adapter: HookAdapter, event: NormalizedEvent | None) -> bool:
+    """Return whether validation or scanner errors may block for this event."""
     if event is None:
         return True
     cap = adapter.capabilities().event_capability(event.event)
@@ -168,6 +172,7 @@ def evaluate_error(
 
 
 def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[str, ...]:
+    """Scan extracted text fields and return sorted unique finding category names."""
     categories: set[str] = set()
     for text in texts:
         if text:
@@ -177,6 +182,7 @@ def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _finding_action(event: NormalizedEvent, *, can_block: bool, mode: HookMode) -> Literal["allow", "deny", "withhold"]:
+    """Map a finding on ``event`` to ``allow``, ``deny``, or ``withhold`` for ``mode``."""
     if mode == HookMode.MONITOR or not can_block:
         return "allow"
     return "withhold" if event.event == EventKind.POST_TOOL_USE else "deny"
@@ -185,6 +191,7 @@ def _finding_action(event: NormalizedEvent, *, can_block: bool, mode: HookMode) 
 def _preflight_decision(
     adapter: HookAdapter, event: NormalizedEvent, *, mode: HookMode,
 ) -> tuple[EventCapability | None, NormalizedDecision | None]:
+    """Handle strict-mode gating, lifecycle events, and unsupported events before scanning."""
     manifest = adapter.capabilities()
     if mode == HookMode.STRICT and not manifest.supports_strict():
         return None, NormalizedDecision(
@@ -208,6 +215,7 @@ def _preflight_decision(
 def _restricted_path_decision(
     cap: EventCapability, event: NormalizedEvent, *, mode: HookMode,
 ) -> NormalizedDecision | None:
+    """Return a RESTRICTED_PATH decision for PreToolUse events touching sensitive paths."""
     if event.event != EventKind.PRE_TOOL_USE or not any(is_restricted_path(path) for path in event.paths):
         return None
     action: Literal["allow", "deny"] = "deny" if (mode != HookMode.MONITOR and cap.can_block) else "allow"
@@ -251,6 +259,7 @@ def evaluate_event(
 
 
 def _duration_bucket(elapsed_ms: float) -> str:
+    """Map a hook execution duration in milliseconds to a coarse histogram bucket label."""
     for limit, label in _DURATION_BUCKET_BOUNDS:
         if elapsed_ms <= limit:
             return label
@@ -258,11 +267,13 @@ def _duration_bucket(elapsed_ms: float) -> str:
 
 
 def _bump_counter(bucket: dict[str, Any], key: str) -> None:
+    """Increment an integer counter under ``key``, resetting non-int values to 0."""
     current = bucket.get(key, 0)
     bucket[key] = (current if type(current) is int else 0) + 1
 
 
 def _load_metrics(metrics_file: Path) -> dict[str, Any]:
+    """Read existing hook metrics JSON from disk, or return a fresh schema skeleton."""
     try:
         loaded = json.loads(metrics_file.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
@@ -273,6 +284,7 @@ def _load_metrics(metrics_file: Path) -> dict[str, Any]:
 
 
 def _lock_metrics(file: BinaryIO) -> None:
+    """Acquire a non-blocking exclusive lock on the metrics lock file."""
     if os.name == "nt":
         import msvcrt
 
@@ -285,6 +297,7 @@ def _lock_metrics(file: BinaryIO) -> None:
 
 
 def _wait_for_metrics_lock(file: BinaryIO) -> None:
+    """Retry acquiring the metrics lock for up to 1 second before raising."""
     deadline = time.monotonic() + 1
     while True:
         try:
@@ -304,6 +317,7 @@ def record_hook_metric(
     decision: NormalizedDecision,
     elapsed_ms: float,
 ) -> None:
+    """Acquire a sibling lockfile and record aggregate metrics for one hook execution."""
     # Lock a stable sibling because replacing the JSON changes its file identity.
     metrics_file.parent.mkdir(parents=True, exist_ok=True)
     with metrics_file.with_name(f".{metrics_file.name}.lock").open("a+b") as lock:
@@ -340,6 +354,7 @@ def _update_metrics(
 
 
 def _write_metrics_atomic(metrics_file: Path, data: dict[str, Any]) -> None:
+    """Atomically replace ``metrics_file`` with sorted owner-only JSON."""
     body = json.dumps(data, indent=2, sort_keys=True) + "\n"
     temporary: Path | None = None
     try:
@@ -358,6 +373,7 @@ def _write_metrics_atomic(metrics_file: Path, data: dict[str, Any]) -> None:
 
 
 def _bound_stderr(wire: WireResponse) -> WireResponse:
+    """Truncate stderr output in ``wire`` to MAX_DIAGNOSTIC_BYTES UTF-8 bytes."""
     encoded = wire.stderr.encode("utf-8", errors="replace")
     if len(encoded) <= MAX_DIAGNOSTIC_BYTES:
         return wire

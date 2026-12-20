@@ -18,12 +18,16 @@ ERROR_DENY_REASON_TEXT = "Agent DLP: check failed; blocked by enforce policy."
 
 
 class HookMode(StrEnum):
+    """Enforcement modes controlling whether hook findings block or only report."""
+
     MONITOR = "monitor"
     ENFORCE = "enforce"
     STRICT = "strict"
 
 
 class EventKind(StrEnum):
+    """Normalized runtime hook lifecycle event categories."""
+
     SESSION_START = "SessionStart"
     USER_PROMPT_SUBMIT = "UserPromptSubmit"
     PRE_TOOL_USE = "PreToolUse"
@@ -33,6 +37,8 @@ class EventKind(StrEnum):
 
 
 class DecisionKind(StrEnum):
+    """Internal DLP evaluation outcome for a hook event."""
+
     ALLOW = "allow"
     REDACT = "redact"
     DENY = "deny"
@@ -41,6 +47,8 @@ class DecisionKind(StrEnum):
 
 
 class ReasonCode(StrEnum):
+    """Fixed, privacy-safe reason codes emitted with hook decisions."""
+
     NONE = "NONE"
     SENSITIVE_CONTENT = "SENSITIVE_CONTENT"
     RESTRICTED_PATH = "RESTRICTED_PATH"
