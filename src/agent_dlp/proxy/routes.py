@@ -1,4 +1,9 @@
-"""Validated provider route and agent registries for dependency injection."""
+"""Validated provider route and agent registries for dependency injection.
+
+Loads built-in and operator TOML route packs, enforces linear-time regex safety
+on path patterns, resolves route precedence and ambiguity, and sanitizes metric
+endpoint labels without leaking request values.
+"""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -126,6 +131,7 @@ class RoutePathTooLongError(RouteMatchError):
 
 @lru_cache(maxsize=256)
 def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    """Compile and cache a validated route path regular expression."""
     return re.compile(pattern)
 
 
@@ -134,12 +140,15 @@ type _TokenKind = Literal["atom", "open", "close", "alt", "quant", "end"]
 
 @dataclass(frozen=True)
 class _Token:
+    """Single lexical token produced while validating a route path regex."""
+
     kind: _TokenKind
     text: str
     literal: str | None = None
 
 
 def _read_escape(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    """Parse a backslash escape sequence, rejecting unsupported alphanumeric escapes."""
     char = pattern[pos + 1]
     if char in _CLASS_ESCAPES:
         return _Token("atom", pattern[pos:pos + 2]), pos + 2
@@ -149,6 +158,7 @@ def _read_escape(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
 
 
 def _read_class(pattern: str, pos: int) -> tuple[_Token, int]:
+    """Parse a bracketed character class token starting at ``pos``."""
     end = pos + 1
     end += pattern.startswith("^", end)
     end += pattern.startswith("]", end)
@@ -158,6 +168,7 @@ def _read_class(pattern: str, pos: int) -> tuple[_Token, int]:
 
 
 def _read_group_open(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    """Parse a plain, non-capturing, or named group opener; reject lookarounds/flags."""
     opener = _GROUP_OPEN_RE.match(pattern, pos)
     if opener is None or (pattern.startswith("(?", pos) and opener.end() == pos + 1):
         raise RouteError(f"{field} may only use plain, non-capturing, or named groups.")
@@ -165,6 +176,7 @@ def _read_group_open(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
 
 
 def _read_plain(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    """Parse a literal, wildcard, anchor, group delimiter, or alternation token."""
     char = pattern[pos]
     if char == "$" and pos == len(pattern) - 1:
         return _Token("end", char), pos + 1
@@ -177,6 +189,7 @@ def _read_plain(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
 
 
 def _next_token(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
+    """Read the next regex token starting at ``pos`` and return ``(token, next_pos)``."""
     char = pattern[pos]
     if char == "\\":
         return _read_escape(pattern, pos, field)
@@ -192,6 +205,7 @@ def _next_token(pattern: str, pos: int, field: str) -> tuple[_Token, int]:
 
 
 def _tokenize_pattern(pattern: str, field: str) -> list[_Token]:
+    """Tokenize a route path pattern for ReDoS and syntax safety verification."""
     tokens: list[_Token] = []
     pos = 0
     while pos < len(pattern):
@@ -211,6 +225,7 @@ def _follower_index(tokens: Sequence[_Token], start: int) -> int:
 
 
 def _has_disjoint_follower(tokens: Sequence[_Token], start: int, atom: _Token) -> bool:
+    """Return True if a repeated atom is followed by end-of-string or a disjoint literal."""
     pos = _follower_index(tokens, start)
     if pos == len(tokens) or tokens[pos].kind == "end":
         return True
@@ -223,6 +238,7 @@ def _has_disjoint_follower(tokens: Sequence[_Token], start: int, atom: _Token) -
 
 
 def _quantifier_choices(tokens: Sequence[_Token], index: int, field: str) -> int:
+    """Validate a quantifier against backtracking rules and return its branching factor."""
     target = tokens[index - 1] if index else None
     if target is None or target.kind not in ("atom", "close"):
         raise RouteError(f"{field} must not use possessive or stacked quantifiers.")
@@ -258,6 +274,7 @@ def _check_pattern_safety(pattern: str, field: str) -> None:
 
 
 def _is_ip_literal(host: str) -> bool:
+    """Return True if ``host`` parses as an IPv4 or IPv6 literal address."""
     try:
         ipaddress.ip_address(host.strip("[]"))
     except ValueError:
@@ -266,6 +283,7 @@ def _is_ip_literal(host: str) -> bool:
 
 
 def _validate_host(value: object, field: str) -> str:
+    """Normalize and validate a DNS hostname, rejecting IPs and localhost names."""
     if not isinstance(value, str):
         raise RouteError(f"{field} must be a hostname string.")
     host = value.strip().lower().rstrip(".")
@@ -277,6 +295,7 @@ def _validate_host(value: object, field: str) -> str:
 
 
 def _validate_path_pattern(value: object, field: str) -> str:
+    """Validate a leading-slash regex path pattern for syntax and linear-time matching."""
     if not isinstance(value, str) or not value.startswith("/") or len(value) > MAX_PATH_PATTERN_LEN:
         raise RouteError(f"{field} must start with '/' and be at most {MAX_PATH_PATTERN_LEN} characters.")
     if any(ch in value for ch in "\0\r\n"):
@@ -290,6 +309,7 @@ def _validate_path_pattern(value: object, field: str) -> str:
 
 
 def _validate_backend(value: object, field: str) -> Backend:
+    """Validate and narrow a backend identifier to ``anthropic``, ``openai``, or ``google``."""
     if value not in VALID_BACKENDS:
         raise RouteError(f"{field} must be one of: anthropic, openai, google.")
     if value == "anthropic":
@@ -300,12 +320,14 @@ def _validate_backend(value: object, field: str) -> Backend:
 
 
 def _validate_label_mode(value: object, field: str) -> LabelMode:
+    """Validate and narrow a label mode to ``exact`` or ``gemini_model``."""
     if value not in VALID_LABEL_MODES:
         raise RouteError(f"{field} must be 'exact' or 'gemini_model'.")
     return "gemini_model" if value == "gemini_model" else "exact"
 
 
 def _origin_port(parsed: SplitResult, field: str) -> int | None:
+    """Extract an optional numeric port from a parsed URL, raising RouteError if invalid."""
     try:
         return parsed.port
     except ValueError:
@@ -313,6 +335,7 @@ def _origin_port(parsed: SplitResult, field: str) -> int | None:
 
 
 def _validate_origin(value: object, field: str) -> str:
+    """Validate and normalize a plain HTTPS origin URL on port 443 without path/query."""
     if not isinstance(value, str) or not value.strip():
         raise RouteError(f"{field} must be an HTTPS origin URL.")
     parsed = urlsplit(value.strip())
@@ -324,18 +347,21 @@ def _validate_origin(value: object, field: str) -> str:
 
 
 def _validate_headroom_path(value: object, field: str) -> str:
+    """Validate a clean relative Headroom forwarding path without ``..`` segments."""
     if not isinstance(value, str) or not HEADROOM_PATH_RE.fullmatch(value) or ".." in value.split("/"):
         raise RouteError(f"{field} must be a clean relative API path starting with '/'.")
     return value
 
 
 def _validate_agent_name(value: object, field: str) -> str:
+    """Validate an agent executable name against AGENT_NAME_RE."""
     if not isinstance(value, str) or not AGENT_NAME_RE.fullmatch(value):
         raise RouteError(f"{field} must be a simple executable name.")
     return value
 
 
 def _validate_label(value: object, field: str) -> str:
+    """Validate a fixed endpoint telemetry label against LABEL_RE."""
     if not isinstance(value, str) or not LABEL_RE.fullmatch(value):
         raise RouteError(f"{field} must be a fixed label without whitespace or query parameters.")
     return value
@@ -343,6 +369,8 @@ def _validate_label(value: object, field: str) -> str:
 
 @dataclass(frozen=True)
 class RouteSpec:
+    """Immutable specification mapping a host and path pattern to a provider backend."""
+
     host: str
     path_pattern: str
     backend: Backend
@@ -355,21 +383,25 @@ class RouteSpec:
 
     @property
     def upstream_override(self) -> str | None:
+        """Return the custom upstream origin when it differs from the backend default."""
         origin = self.forward_base_url if self.forward_base_url is not None else f"https://{self.host}"
         if self.forward_base_url is None and origin == BACKEND_DEFAULT_ORIGINS[self.backend]:
             return None
         return origin
 
     def compiled(self) -> re.Pattern[str]:
+        """Return the cached compiled regex for ``path_pattern``."""
         return _compile_pattern(self.path_pattern)
 
     def behavior(self) -> tuple[Backend, str | None, bool, str | None, LabelMode, str | None]:
+        """Return the tuple of routing fields that must agree across equal-priority matches."""
         return (
             self.backend, self.upstream_override, self.forward_original_path,
             self.headroom_path, self.label_mode, self.label,
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize this route specification to a plain dictionary."""
         return {
             "host": self.host,
             "path_pattern": self.path_pattern,
@@ -385,22 +417,29 @@ class RouteSpec:
 
 @dataclass(frozen=True)
 class AgentSpec:
+    """Immutable specification of an allowlisted coding agent and optional skill arguments."""
+
     name: str
     skill_args: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, str | list[str]]:
+        """Serialize this agent specification to a plain dictionary."""
         return {"name": self.name, "skill_args": list(self.skill_args)} if self.skill_args else {"name": self.name}
 
 
 @dataclass(frozen=True)
 class RouteRegistry:
+    """Immutable collection of validated routes and allowlisted CLI agents."""
+
     routes: tuple[RouteSpec, ...] = ()
     agents: tuple[AgentSpec, ...] = ()
 
     def match(self, host: str, path: str) -> RouteSpec | None:
+        """Return the highest-priority unambiguous RouteSpec matching ``host`` and ``path``."""
         return _select_route(self._matches(host, path))
 
     def _matches(self, host: str, path: str) -> list[RouteSpec]:
+        """Return all matching routes ordered by descending priority then pattern."""
         normalized_host = host.lower().rstrip(".")
         clean_path = path.split("?", 1)[0]
         candidates = [spec for spec in self.routes if spec.host == normalized_host]
@@ -429,22 +468,28 @@ class RouteRegistry:
         }
 
     def hosts(self) -> tuple[str, ...]:
+        """Return sorted unique hostnames covered by registered routes."""
         return tuple(sorted({spec.host for spec in self.routes}))
 
     def has_host(self, host: str) -> bool:
+        """Return True if any registered route targets ``host``."""
         normalized_host = host.lower().rstrip(".")
         return any(spec.host == normalized_host for spec in self.routes)
 
     def allow_hosts_regex(self) -> str:
+        """Build the mitmproxy ``--allow-hosts`` regex matching registered TLS hosts."""
         return "(?i)^(?:" + "|".join(map(re.escape, self.hosts())) + r")\.?:443$"
 
     def agent_names(self) -> tuple[str, ...]:
+        """Return the tuple of registered coding agent executable names."""
         return tuple(agent.name for agent in self.agents)
 
     def allowed_base_urls(self) -> tuple[str, ...]:
+        """Return sorted unique custom upstream origins required by registered routes."""
         return tuple(sorted({origin for spec in self.routes if (origin := spec.upstream_override) is not None}))
 
     def format_label(self, host: str, path: str, spec: RouteSpec | None = None) -> str:
+        """Format a safe, low-cardinality telemetry label for a matched request path."""
         normalized_host = host.lower().rstrip(".")
         clean_path = path.split("?", 1)[0]
         matched = spec if spec is not None else self.match(normalized_host, clean_path)
@@ -457,6 +502,7 @@ class RouteRegistry:
         return f"{matched.host}{matched.headroom_path}" if matched.headroom_path else f"{matched.host}/{matched.backend}"
 
     def merge(self, extra_routes: Sequence[RouteSpec], extra_agents: Sequence[AgentSpec]) -> "RouteRegistry":
+        """Return a new registry combining extra routes and agents, enforcing limits."""
         seen_routes = {(spec.host, spec.path_pattern) for spec in self.routes}
         merged_routes = list(self.routes)
         for spec in extra_routes:
@@ -476,6 +522,7 @@ class RouteRegistry:
         return RouteRegistry(tuple(merged_routes), tuple(merged_agents.values()))
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize routes and agents to a JSON-compatible dictionary."""
         return {
             "routes": [spec.to_dict() for spec in self.routes],
             "agents": [agent.to_dict() for agent in self.agents],
@@ -483,6 +530,7 @@ class RouteRegistry:
 
     @classmethod
     def from_dict(cls, data: object) -> "RouteRegistry":
+        """Reconstruct and validate a RouteRegistry from a serialized snapshot."""
         if not isinstance(data, Mapping) or data.keys() != {"routes", "agents"}:
             raise RouteError("Route snapshot must contain 'routes' and 'agents'.")
         raw_routes = data["routes"]
@@ -495,6 +543,7 @@ class RouteRegistry:
 
 
 def _select_route(matches: Sequence[RouteSpec]) -> RouteSpec | None:
+    """Return the highest-priority route, raising AmbiguousRouteError on conflicts."""
     if not matches:
         return None
     first = matches[0]
@@ -505,6 +554,7 @@ def _select_route(matches: Sequence[RouteSpec]) -> RouteSpec | None:
 
 
 def _builtin_label(spec: RouteSpec, clean_path: str) -> str | None:
+    """Return a built-in fixed or normalized Gemini model label, or None."""
     if (fixed := _BUILTIN_FIXED_LABELS.get((spec.host, clean_path))) is not None:
         return fixed
     if spec.label_mode == "gemini_model":
@@ -515,6 +565,7 @@ def _builtin_label(spec: RouteSpec, clean_path: str) -> str | None:
 
 
 def _headroom_supports_custom_origin(spec: RouteSpec) -> bool:
+    """Return False if Headroom ignores custom upstream origins for this route."""
     override = spec.upstream_override
     if override is None:
         return True
@@ -548,6 +599,7 @@ def validate_routes_for_mode(registry: RouteRegistry, *, uses_headroom: bool) ->
 
 
 def _parse_route_entry(entry: object, index: int) -> RouteSpec:
+    """Validate and construct a RouteSpec from a TOML or snapshot table entry."""
     prefix = f"routes[{index}]"
     if not isinstance(entry, Mapping):
         raise RouteError(f"{prefix} must be a table.")
@@ -587,6 +639,7 @@ def _parse_route_entry(entry: object, index: int) -> RouteSpec:
 
 
 def _validate_skill_args(value: object, field: str) -> tuple[str, ...]:
+    """Validate agent skill CLI arguments against length, shell metacharacters, and placeholders."""
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_SKILL_ARGS:
         raise RouteError(f"{field} must be a nonempty array of at most {MAX_SKILL_ARGS} arguments.")
     for argument in value:
@@ -598,6 +651,7 @@ def _validate_skill_args(value: object, field: str) -> tuple[str, ...]:
 
 
 def _parse_agent_entry(entry: object, index: int) -> AgentSpec:
+    """Validate and construct an AgentSpec from a TOML or snapshot table entry."""
     prefix = f"agents[{index}]"
     if not isinstance(entry, Mapping) or "name" not in entry or entry.keys() - AGENT_KEYS:
         raise RouteError(f"{prefix} must be a table with 'name' and optional 'skill_args' keys.")
@@ -607,6 +661,7 @@ def _parse_agent_entry(entry: object, index: int) -> AgentSpec:
 
 
 def _read_pack_toml(path: Path) -> dict[str, object]:
+    """Read and parse a size-bounded regular UTF-8 TOML route pack file."""
     try:
         stat = path.stat()
     except OSError:
