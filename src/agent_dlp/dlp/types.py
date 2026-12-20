@@ -20,6 +20,8 @@ PRIO_PROSE = 50
 
 @dataclass(frozen=True)
 class Span:
+    """Detected sensitive text interval with category, resolution priority, and confidence."""
+
     start: int
     end: int
     kind: str
@@ -42,6 +44,7 @@ def is_allowed(snippet: str, allow_terms: frozenset[str]) -> bool:
 
 
 def _rank(span: Span) -> tuple[int, float, int, int, str]:
+    """Return a sort key preferring higher priority, higher score, and longer spans."""
     return -span.priority, -span.score, span.start - span.end, span.start, span.kind
 
 
@@ -88,6 +91,7 @@ def resolve_spans(text: str, spans: list[Span], allow_terms: frozenset[str]) -> 
 
 
 def _add_disjoint_prose(accepted: list[Span], prose: list[Span]) -> list[Span]:
+    """Insert prose spans that do not overlap any already-accepted span."""
     starts = [span.start for span in accepted]
     for span in sorted(prose, key=_rank):
         index = bisect_left(starts, span.start)

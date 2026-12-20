@@ -70,6 +70,7 @@ _OPENCODE_EVENTS = {
 
 
 def _str_field(mapping: Mapping[str, Any], *keys: str) -> str:
+    """Return the first non-empty string value found among ``keys``, or ``""``."""
     for key in keys:
         value = mapping.get(key)
         if isinstance(value, str) and value:
@@ -78,11 +79,13 @@ def _str_field(mapping: Mapping[str, Any], *keys: str) -> str:
 
 
 def _is_http_url(value: str) -> bool:
+    """Return True if ``value`` starts with an ``http://`` or ``https://`` scheme."""
     lowered = value.lstrip().lower()
     return lowered.startswith(("http://", "https://"))
 
 
 def _push_container_children(stack: list[tuple[Any, bool]], value: Any, in_path_key: bool) -> None:
+    """Push mapping or sequence children onto the traversal stack, flagging path keys."""
     if isinstance(value, Mapping):
         for key, child in value.items():
             key_name = str(key).lower()
@@ -94,6 +97,7 @@ def _push_container_children(stack: list[tuple[Any, bool]], value: Any, in_path_
 
 
 def _collect_container_strings(root: Any, *, texts: list[str], paths: list[str]) -> None:
+    """Iteratively extract text strings and path arguments from nested tool payloads."""
     stack: list[tuple[Any, bool]] = [(root, False)]
     while stack:
         value, in_path_key = stack.pop()
@@ -109,6 +113,7 @@ def _collect_container_strings(root: Any, *, texts: list[str], paths: list[str])
 
 
 def _extract_prompt_texts(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    """Extract the first non-empty user prompt string from known prompt keys."""
     texts: list[str] = []
     for key in _PROMPT_KEYS:
         value = payload.get(key)
@@ -121,6 +126,7 @@ def _extract_prompt_texts(payload: Mapping[str, Any]) -> tuple[str, ...]:
 def _extract_tool_fields(
     payload: Mapping[str, Any], *, keys: tuple[str, ...], include_top_level: bool,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract text and path strings from tool input/output fields and optional top-level keys."""
     texts: list[str] = []
     paths: list[str] = []
     for key in keys:
@@ -140,6 +146,7 @@ def _extract_tool_fields(
 def _parse_standard_event(
     runtime: str, payload: Mapping[str, Any], event_map: Mapping[str, EventKind],
 ) -> NormalizedEvent:
+    """Translate a runtime hook JSON payload into a NormalizedEvent using ``event_map``."""
     raw_name = _str_field(payload, "hook_event_name", "event", "hookEventName", "type")
     kind = event_map.get(raw_name.lower(), EventKind.UNSUPPORTED)
     tool_name = _str_field(payload, "tool_name", "toolName", "tool")
@@ -155,6 +162,7 @@ def _parse_standard_event(
 
 
 def _reason_message(decision: NormalizedDecision) -> str:
+    """Return the fixed operator-facing denial or withhold message for ``decision``."""
     if decision.status == "error":
         return ERROR_DENY_REASON_TEXT
     if decision.enforced_action == "withhold":
@@ -169,6 +177,7 @@ def build_hook_command(command_argv: Sequence[str], runtime: str, mode: HookMode
 
 
 def _is_agent_dlp_prefix(prefix: Sequence[str]) -> bool:
+    """Return True if argv tokens before ``hook`` invoke the ``agent-dlp`` CLI."""
     if not prefix:
         return False
     tail = Path(prefix[-1]).name.lower()
@@ -192,6 +201,7 @@ def parse_hook_command(command: str, runtime: str) -> tuple[str, HookMode] | Non
 
 
 def _extract_mode_flag(args: Sequence[str]) -> HookMode:
+    """Parse ``--mode <value>`` or ``--mode=<value>`` from hook command args."""
     for pos, item in enumerate(args):
         if item == "--mode" and pos + 1 < len(args):
             with_mode = args[pos + 1]
@@ -205,6 +215,7 @@ def _extract_mode_flag(args: Sequence[str]) -> HookMode:
 
 
 def _is_owned_entry(entry: object, runtime: str) -> tuple[str, HookMode] | None:
+    """Return ``(executable, mode)`` if ``entry`` is an Agent DLP hook for ``runtime``."""
     if not isinstance(entry, Mapping):
         return None
     command = entry.get("command")
@@ -214,6 +225,7 @@ def _is_owned_entry(entry: object, runtime: str) -> tuple[str, HookMode] | None:
 
 
 def _filter_matcher_blocks(blocks: object, runtime: str) -> list[dict[str, Any]]:
+    """Strip Agent DLP hook entries from matcher-grouped hook blocks, preserving others."""
     kept: list[dict[str, Any]] = []
     if not isinstance(blocks, list):
         return kept
@@ -238,6 +250,7 @@ def _merge_matcher_hooks(
     entry: dict[str, Any],
     runtime: str,
 ) -> dict[str, Any]:
+    """Install or replace an Agent DLP entry inside matcher-grouped hook settings."""
     out = dict(existing)
     raw_hooks = existing.get("hooks")
     hooks = dict(raw_hooks) if isinstance(raw_hooks, Mapping) else {}
@@ -250,6 +263,7 @@ def _merge_matcher_hooks(
 
 
 def _remove_matcher_hooks(existing: Mapping[str, Any], events: tuple[str, ...], runtime: str) -> tuple[dict[str, Any], bool]:
+    """Remove Agent DLP entries from matcher-grouped hook settings."""
     raw_hooks = existing.get("hooks")
     if not isinstance(raw_hooks, Mapping):
         return dict(existing), False
@@ -279,6 +293,7 @@ def _remove_matcher_hooks(existing: Mapping[str, Any], events: tuple[str, ...], 
 def _inspect_matcher_hooks(
     settings: Mapping[str, Any], events: tuple[str, ...], runtime: str,
 ) -> tuple[bool, HookMode | None, str | None]:
+    """Locate an installed Agent DLP entry inside matcher-grouped hook settings."""
     raw_hooks = settings.get("hooks")
     if not isinstance(raw_hooks, Mapping):
         return False, None, None
@@ -304,6 +319,7 @@ def _merge_flat_hooks(
     *,
     extra_top: Mapping[str, Any],
 ) -> dict[str, Any]:
+    """Install or replace an Agent DLP entry inside flat per-event hook lists."""
     out = dict(existing)
     for key, value in extra_top.items():
         out.setdefault(key, value)
@@ -319,6 +335,7 @@ def _merge_flat_hooks(
 
 
 def _remove_flat_hooks(existing: Mapping[str, Any], events: tuple[str, ...], runtime: str) -> tuple[dict[str, Any], bool]:
+    """Remove Agent DLP entries from flat per-event hook lists."""
     raw_hooks = existing.get("hooks")
     if not isinstance(raw_hooks, Mapping):
         return dict(existing), False
@@ -348,6 +365,7 @@ def _remove_flat_hooks(existing: Mapping[str, Any], events: tuple[str, ...], run
 def _inspect_flat_hooks(
     settings: Mapping[str, Any], events: tuple[str, ...], runtime: str,
 ) -> tuple[bool, HookMode | None, str | None]:
+    """Locate an installed Agent DLP entry inside flat per-event hook lists."""
     raw_hooks = settings.get("hooks")
     if not isinstance(raw_hooks, Mapping):
         return False, None, None
@@ -362,6 +380,7 @@ def _inspect_flat_hooks(
 
 
 def _format_claude_codex_response(event: NormalizedEvent | None, decision: NormalizedDecision) -> WireResponse:
+    """Format a normalized decision into the Claude Code / Codex CLI hook JSON contract."""
     if decision.enforced_action == "allow":
         return WireResponse(0, "")
     reason = _reason_message(decision)

@@ -41,6 +41,7 @@ def resolve_hook_command_prefix(executable: Path | None = None) -> list[str]:
 
 
 def _reject_symlink(path: Path) -> None:
+    """Raise HookLifecycleError if ``path`` exists and is a symlink or reparse point."""
     if not (path.exists() or path.is_symlink()):
         return
     try:
@@ -52,6 +53,7 @@ def _reject_symlink(path: Path) -> None:
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:
+    """Read a non-symlink JSON object settings file, returning ``{}`` if absent."""
     _reject_symlink(path)
     if not path.exists():
         return {}
@@ -65,6 +67,7 @@ def _read_json_object(path: Path) -> dict[str, Any]:
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write a JSON object to a non-symlink settings path with 0o600 mode."""
     _reject_symlink(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(payload, indent=2, sort_keys=True) + "\n"
@@ -91,6 +94,7 @@ def _update_rollback_state(
     runtime: str,
     entry: dict[str, Any] | None,
 ) -> None:
+    """Record or remove a runtime's hook installation entry in ``hooks-state.json``."""
     state_path = base_home / ".agent-dlp" / "hooks-state.json"
     state = _read_json_object(state_path) if state_path.exists() else {}
     if entry is None:
@@ -127,6 +131,7 @@ def run_readiness_probe(adapter: HookAdapter, scanner: Scanner, *, mode: HookMod
 
 
 def _load_local_scanner(policy_path: Path | None) -> Scanner | None:
+    """Construct a local-only Scanner from ``policy_path``, returning None on error."""
     try:
         return Scanner(load_policy(policy_path), local_models_only=True)
     except (PolicyError, Exception):
@@ -223,6 +228,7 @@ def _collect_installed_issues(
     scanner: Scanner | None,
     probe: bool,
 ) -> list[str]:
+    """Check an installed hook entry for missing executables, policy errors, or failed probes."""
     issues: list[str] = []
     manifest = adapter.capabilities()
     if not inst_exe or not Path(inst_exe).is_file():
@@ -246,6 +252,7 @@ def _inspect_installed_entry(
     scanner: Scanner | None,
     probe: bool,
 ) -> tuple[str, list[str]]:
+    """Classify an installed runtime hook as ``verified``, ``configured``, or ``degraded``."""
     issues = _collect_installed_issues(adapter, inst_mode, inst_exe, scanner=scanner, probe=probe)
     if issues:
         return "degraded", issues
@@ -259,6 +266,7 @@ def _inspect_one_runtime(
     scanner: Scanner | None,
     probe: bool,
 ) -> dict[str, Any]:
+    """Inspect a single runtime's settings file, installation state, and optional probe."""
     manifest = adapter.capabilities()
     settings_path = base_home.joinpath(*manifest.settings_relpath)
     issues: list[str] = []
@@ -291,6 +299,7 @@ def _inspect_one_runtime(
 
 
 def _probe_unconfigured(adapter: HookAdapter, scanner: Scanner | None) -> tuple[str, list[str]]:
+    """Run readiness probing for an unconfigured runtime to verify policy and adapter health."""
     if scanner is None:
         return "degraded", ["invalid_policy"]
     probe_ok, probe_issue = run_readiness_probe(adapter, scanner, mode=HookMode.ENFORCE)

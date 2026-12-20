@@ -97,6 +97,7 @@ class SensitiveJsonField(ValueError):
 
 
 def _utf8_len(text: str) -> int:
+    """Return the UTF-8 encoded byte length of ``text``."""
     return len(text.encode("utf-8"))
 
 
@@ -111,24 +112,29 @@ def mapping_bytes(mapping: Mapping[str, str]) -> int:
 
 
 def _cache_entry_bytes(digest: bytes, compact: tuple[tuple[int, int, str], ...]) -> int:
+    """Estimate logical byte cost of one offset-only span cache entry."""
     return len(digest) + sum(16 + _utf8_len(kind) for _, _, kind in compact)
 
 
 def _token_kind(placeholder: str) -> str:
+    """Extract the category name embedded inside a ``[REDACTED_<KIND>_<ID>]`` token."""
     return placeholder.removeprefix("[REDACTED_").rsplit("_", 1)[0]
 
 
 def _derive_placeholder(key: bytes, kind: str, original: str, counter: int) -> str:
+    """Derive a deterministic keyed HMAC placeholder token for ``(kind, original)``."""
     digest = hmac.digest(key, f"{kind}\0{counter}\0{original}".encode(), "sha256")
     tag = int.from_bytes(digest[:_HMAC_BYTES], "big")
     return f"[REDACTED_{kind}_{tag:029d}]"
 
 
 def _percentage(count: int, total: int) -> float:
+    """Compute ``count / total`` as a percentage, returning 0.0 when ``total`` is 0."""
     return count * 100.0 / total if total else 0.0
 
 
 def _mapping_snapshot(mapping: Mapping[str, str] | None) -> tuple[dict[str, str], tuple[str, ...], int]:
+    """Copy a mapping and precompute its sorted keys and maximum key length."""
     out = dict(mapping) if mapping else {}
     sorted_keys = tuple(sorted(out))
     return out, sorted_keys, max((len(key) for key in sorted_keys), default=0)
@@ -136,6 +142,8 @@ def _mapping_snapshot(mapping: Mapping[str, str] | None) -> tuple[dict[str, str]
 
 @dataclass(frozen=True)
 class VaultMetrics:
+    """Snapshot of vault entry counts, byte usage, reuse, and eviction statistics."""
+
     entries: int
     capacity: int
     minted_total: int
@@ -147,15 +155,19 @@ class VaultMetrics:
 
     @property
     def occupancy_pct(self) -> float:
+        """Percentage of entry capacity currently occupied."""
         return _percentage(self.entries, self.capacity)
 
     @property
     def reuse_pct(self) -> float:
+        """Percentage of placeholder lookups satisfied by reusing an existing token."""
         return _percentage(self.reused_total, self.minted_total + self.reused_total)
 
 
 @dataclass(frozen=True)
 class CacheMetrics:
+    """Snapshot of offset-only span cache hit/miss counts and byte occupancy."""
+
     hits: int
     misses: int
     entries: int
@@ -166,6 +178,7 @@ class CacheMetrics:
 
     @property
     def hit_rate_pct(self) -> float:
+        """Percentage of span cache lookups that were hits."""
         return _percentage(self.hits, self.hits + self.misses)
 
 
@@ -228,6 +241,7 @@ class SessionVault:
         original: str,
         local_reverse: Mapping[str, tuple[str, str]],
     ) -> str:
+        """Return an existing or newly derived collision-free placeholder for ``(kind, original)``."""
         pair = (kind, original)
         with self._lock:
             existing = self._by_value.get(pair)
@@ -281,6 +295,7 @@ class SessionVault:
         return evicted
 
     def evict_oldest(self) -> int:
+        """Evict the least-recently-used entry and return the logical bytes freed."""
         with self._lock:
             if not self._by_placeholder:
                 return 0
@@ -289,10 +304,12 @@ class SessionVault:
             return freed
 
     def current_bytes(self) -> int:
+        """Return current logical UTF-8 bytes stored in this vault."""
         with self._lock:
             return self._bytes
 
     def commit(self, mapping: Mapping[str, str]) -> None:
+        """Insert or refresh mappings in the vault and evict overflow entries."""
         if not mapping:
             return
         with self._lock:
@@ -316,6 +333,7 @@ class SessionVault:
     def snapshot(
         self, extra: Mapping[str, str] | None = None, *, lost: set[str] | None = None,
     ) -> tuple[dict[str, str], tuple[str, ...], int]:
+        """Return a copied restoration map, sorted keys, and max key length."""
         with self._lock:
             base_map, sorted_keys, max_key_len = self._ensure_cache()
             out = base_map.copy()
@@ -334,6 +352,7 @@ class SessionVault:
         return out, merged_keys, max((len(key) for key in merged_keys), default=0)
 
     def metrics(self) -> VaultMetrics:
+        """Return a point-in-time VaultMetrics snapshot."""
         with self._lock:
             return VaultMetrics(
                 entries=len(self._by_placeholder),
@@ -347,6 +366,7 @@ class SessionVault:
             )
 
     def clear(self) -> None:
+        """Remove all mappings, loss markers, and counters from this vault."""
         with self._lock:
             self._by_placeholder.clear()
             self._by_value.clear()
@@ -565,6 +585,7 @@ class Scanner:
             total = max(0, total - freed)
 
     def commit_mappings(self, mapping: Mapping[str, str], *, scope: str | None = DEFAULT_SCOPE) -> None:
+        """Commit request mappings into the scoped vault and enforce the global byte cap."""
         if not mapping or not scope:
             return
         vault = self._vault_for(scope, create=True)
@@ -576,6 +597,7 @@ class Scanner:
         self, extra: Mapping[str, str] | None = None, *, scope: str | None = DEFAULT_SCOPE,
         lost: set[str] | None = None,
     ) -> tuple[dict[str, str], tuple[str, ...], int]:
+        """Build a restoration snapshot merging the scoped vault with per-request mappings."""
         if not scope:
             return _mapping_snapshot(extra)
         vault = self._vault_for(scope, create=False)
@@ -584,6 +606,7 @@ class Scanner:
         return vault.snapshot(extra, lost=lost)
 
     def delete_scope(self, scope: str) -> bool:
+        """Delete and retire the vault associated with ``scope``; return True if it existed."""
         with self._vault_lock:
             if scope == DEFAULT_SCOPE:
                 had_entries = len(self.vault) > 0
@@ -604,6 +627,7 @@ class Scanner:
             self._retired_evictions += metrics.evictions_total
 
     def active_scopes(self) -> tuple[str, ...]:
+        """Return identifiers of all currently active non-default session vaults."""
         with self._vault_lock:
             return tuple(self._vaults)
 
@@ -612,6 +636,7 @@ class Scanner:
         return bool(metrics.entries or metrics.minted_total or metrics.reused_total or metrics.evictions_total)
 
     def vault_metrics(self) -> VaultMetrics:
+        """Return aggregate VaultMetrics across active and retired session vaults."""
         with self._vault_lock:
             vaults = [self.vault, *self._vaults.values()]
             retired = (self._retired_minted, self._retired_reused, self._retired_evictions)
@@ -630,6 +655,7 @@ class Scanner:
         )
 
     def clear_vault(self) -> None:
+        """Clear and forget all session vaults and retired metrics."""
         with self._vault_lock:
             vaults = [self.vault, *self._vaults.values()]
             self._vaults.clear()
@@ -641,6 +667,7 @@ class Scanner:
             vault.clear()
 
     def cache_metrics(self) -> CacheMetrics:
+        """Return a point-in-time CacheMetrics snapshot for the span cache."""
         with self.lock:
             return CacheMetrics(
                 self._cache_hits, self._cache_misses, len(self.sanitize_cache), self.max_cache_entries,
@@ -648,6 +675,7 @@ class Scanner:
             )
 
     def reset_metrics(self) -> None:
+        """Reset span cache hit/miss counters and set peak bytes to current usage."""
         with self.lock:
             self._cache_hits = 0
             self._cache_misses = 0
