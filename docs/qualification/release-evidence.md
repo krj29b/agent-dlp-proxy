@@ -1,4 +1,31 @@
-# Release Baseline Qualification Evidence (`v0.2.0`)
+# Release qualification evidence
+
+## v0.9.2 release verification
+
+On 2026-12-20 the local and GitHub tags for [v0.9.2](https://github.com/krj29b/agent-dlp-proxy/releases/tag/v0.9.2) resolved to `581a3b2a743817f12d315ad56f95ad73ec9a7b38`. The project metadata and installed CLI both reported `0.9.2`. The maintainer confirmed approval of the published release notes.
+
+The [tag workflow](https://github.com/krj29b/agent-dlp-proxy/actions/runs/50554743911) passed 28 jobs. The weekly job was skipped on the tag by design.
+
+| Area | Evidence for this revision |
+| --- | --- |
+| Dependency integrity | Lock verification, actionlint, zizmor and both installed dependency audits passed. The candidate had no configured audit exceptions. The downloaded CycloneDX inventories contained 43 DLP and 96 Headroom components. Both downloaded license reports passed the repository checker. |
+| Release artifacts | The reproducible build, archive installation, wheel check and signing job passed. GitHub CLI verified the bundled attestation for `SHA256SUMS` using the [release verification policy](../reference/release-verification.md#verify-a-tagged-release), including the workflow, tag, commit and hosted runner requirement. All eight listed files matched. |
+| Installation and recovery | Clean installs, full-stack integration and [upgrade and rollback](upgrade-rollback.md) passed in the tag workflow. The rollback matrix covered Windows, macOS and Linux x64 and ARM64. |
+| Compatibility and security | The [compatibility policy](../reference/compatibility-policy.md), [disclosure policy](../../.github/SECURITY.md) and [threat model](../security/threat-model.md) define the supported scope. The [PR #114 workflow](https://github.com/krj29b/agent-dlp-proxy/actions/runs/50552470952) passed the Gitleaks scan of the release PR commits. |
+| Contribution and documentation | The [contributor guide](../../.github/CONTRIBUTING.md) covers the optional hook and dependency license checks. The four hosted quality gates passed, including local Markdown links and heading anchors. |
+| Maintenance | The [weekly checks](../development/maintenance.md) ran separately on Windows with Python 3.12.15. Stability smoke, the five-sample benchmark with one warmup, 500 property cases per suite and the stability and profile unit tests passed. |
+
+The verified manifest had SHA-256 digest `4ca09859ec22947f332628d9cf14b9974017b0bd2f666ec7600e89883d101120`.
+
+### Public archive smoke test
+
+On Windows, the published source archive installed in a fresh directory with uv 0.13.5 and Python 3.12.15. The installer used `--no-wrappers --no-start --skip-tests`. The combined stack started separately with a dedicated home and four loopback ports. The synthetic `doctor --protocol-probe --json` exited successfully, status reported `READY`, and status after `stop` reported `STOPPED`. This check covered local protocol behavior without live providers.
+
+### Docker regression checks
+
+The [Docker integration image](../development/dockerized-tests.md) built from the release revision with the evidence edits passed all 284 default unit tests and 28 full-stack integration tests on Linux with Python 3.12.15. The test container ran as UID 1000 with only loopback networking, no host mounts and all Linux capabilities dropped. The optional prose NER suite was excluded.
+
+## Historical baseline (`v0.2.0`)
 
 - **Project:** `agent-dlp-proxy`
 - **Proposed version:** `0.2.0` (per [pyproject.toml](../../pyproject.toml); tag published after this PR passes all 19 CI checks and merges to `main`)
