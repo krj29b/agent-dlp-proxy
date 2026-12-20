@@ -1,4 +1,11 @@
-"""Local HTTP JSON and SSE DLP for explicitly mapped model endpoints."""
+"""Local HTTP JSON and SSE DLP for explicitly mapped model endpoints.
+
+Implements the mitmproxy ``DLP`` addon that intercepts mapped HTTPS provider
+requests, enforces admission and memory budgets, sanitizes JSON bodies via
+``Scanner``, forwards traffic to Headroom (or directly to the origin in
+``dlp-only`` mode), restores per-request placeholders on JSON and streaming SSE
+responses, and writes metadata-only session statistics and optional JSONL logs.
+"""
 
 import asyncio
 from collections import OrderedDict, deque
@@ -62,6 +69,8 @@ SNAPSHOT_LIMIT_FLOW = "agent_dlp_snapshot_limit"
 
 
 class RequestOutcome(StrEnum):
+    """Classification outcomes assigned to intercepted HTTP requests."""
+
     UNSUPPORTED = "unsupported"
     UNMAPPED_ALLOWED = "unmapped_allowed"
     UNMAPPED_BLOCKED = "unmapped_blocked"
@@ -94,6 +103,7 @@ class ResourceBudget:
         self.rejections = 0
 
     def reserve(self, amount: int) -> bool:
+        """Reserve ``amount`` bytes if within ``limit``, recording rejections on overflow."""
         size = max(0, amount)
         with self._lock:
             if self.current + size > self.limit:
@@ -104,6 +114,7 @@ class ResourceBudget:
             return True
 
     def release(self, amount: int) -> None:
+        """Release ``amount`` bytes back to the budget, floored at zero."""
         size = max(0, amount)
         if not size:
             return
@@ -111,12 +122,14 @@ class ResourceBudget:
             self.current = max(0, self.current - size)
 
     def reset(self) -> None:
+        """Zero out current usage, peak watermark, and rejection counters."""
         with self._lock:
             self.current = 0
             self.peak = 0
             self.rejections = 0
 
     def snapshot(self) -> tuple[int, int, int, int]:
+        """Return ``(current, peak, limit, rejections)`` atomically."""
         with self._lock:
             return self.current, self.peak, self.limit, self.rejections
 
@@ -144,9 +157,11 @@ class ScanAdmission:
 
     @property
     def queued(self) -> int:
+        """Return the number of coroutines currently waiting for a scan slot."""
         return len(self._waiters)
 
     async def acquire(self, size: int) -> None:
+        """Reserve pending bytes and wait for an active scan slot, or raise CapacityExceeded."""
         raw_bytes = max(0, size)
         if self.pending_bytes + raw_bytes > self.max_pending_bytes:
             self.rejections += 1
@@ -176,6 +191,7 @@ class ScanAdmission:
             raise
 
     def release(self, size: int) -> None:
+        """Release pending bytes and hand the active slot to the next live waiter."""
         self.pending_bytes = max(0, self.pending_bytes - max(0, size))
         while self._waiters:
             waiter, queued_bytes = self._waiters.popitem(last=False)
@@ -186,6 +202,7 @@ class ScanAdmission:
         self.active = max(0, self.active - 1)
 
     def reset(self) -> None:
+        """Cancel queued waiters and reset all counters and watermarks."""
         for waiter in self._waiters:
             waiter.cancel()
         self._waiters.clear()
@@ -203,6 +220,8 @@ CLIENT_HTTP_VERSIONS = frozenset({"HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3"})
 
 @dataclass(frozen=True)
 class TransportOutcome:
+    """HTTP transport and framing metadata recorded when a flow finishes."""
+
     response_framing: str = ""
     flow_error: bool = False
     disconnect_before_terminal: bool = False
@@ -212,6 +231,7 @@ EMPTY_TRANSPORT = TransportOutcome()
 
 
 def _client_http_version(request: http.Request) -> str:
+    """Normalize a client request's HTTP version label for telemetry."""
     raw = getattr(request, "http_version", "")
     if not isinstance(raw, str):
         return "other"
@@ -222,6 +242,7 @@ def _client_http_version(request: http.Request) -> str:
 
 
 def _response_framing(response: http.Response | None) -> str:
+    """Classify response framing as ``h2``, ``chunked``, ``content_length``, or ``eof``."""
     if response is None:
         return ""
     version = getattr(response, "http_version", "")
@@ -236,6 +257,8 @@ def _response_framing(response: http.Response | None) -> str:
 
 @dataclass(frozen=True)
 class Restoration:
+    """Summary of placeholder restoration, fallback counts, and upstream token usage."""
+
     placeholders: int = 0
     decode_errors: int = 0
     sse_abort: bool = False
@@ -245,6 +268,7 @@ class Restoration:
 
     @classmethod
     def from_stream(cls, stream: SSE) -> "Restoration":
+        """Build a Restoration summary from a completed or aborted SSE transformer."""
         return cls(
             stream.restored_placeholders, stream.decode_fallbacks, stream.aborted, stream.limit_exceeded, stream.usage,
             stream.expected_mapping_misses,
@@ -284,6 +308,7 @@ def _placeholder_kind(placeholder: str) -> str:
 
 
 def count_redactions(mapping: Mapping[str, str]) -> dict[str, int]:
+    """Count non-LITERAL placeholder categories present in ``mapping``."""
     counts: dict[str, int] = {}
     for placeholder in mapping:
         kind = _placeholder_kind(placeholder)
@@ -293,6 +318,7 @@ def count_redactions(mapping: Mapping[str, str]) -> dict[str, int]:
 
 
 def recent_placeholders(mapping: Mapping[str, str], limit: int = MAX_EVENT_TOKENS) -> list[str]:
+    """Return up to ``limit`` non-LITERAL placeholder tokens for recent-event display."""
     tokens = [placeholder for placeholder in mapping if _placeholder_kind(placeholder) != "LITERAL"]
     return tokens[:limit]
 
@@ -333,6 +359,8 @@ class DiscardedFlow:
 
 @dataclass(frozen=True)
 class FlowEvent:
+    """Metadata-only telemetry record emitted to the optional JSONL event log."""
+
     outcome: str
     endpoint: str = ""
     status: int = 0
@@ -360,6 +388,7 @@ class EventLogWriter:
         self._warned = False
 
     def enqueue(self, line: str) -> bool:
+        """Buffer one serialized JSONL event line if pending count and byte limits allow."""
         entry = line.encode("utf-8")
         if (len(entry) > self._batch_limit or len(self._pending) >= MAX_PENDING_EVENTS
                 or self._pending_bytes + len(entry) > MAX_PENDING_EVENT_BYTES):
@@ -369,6 +398,7 @@ class EventLogWriter:
         return True
 
     def drain(self) -> list[bytes]:
+        """Pop up to one batch-limit worth of queued event lines for disk flushing."""
         lines: list[bytes] = []
         size = 0
         while self._pending and size + len(self._pending[0]) <= self._batch_limit:
@@ -379,6 +409,7 @@ class EventLogWriter:
         return lines
 
     def write_lines(self, lines: Sequence[bytes]) -> None:
+        """Append event lines to disk, rotating to ``.1`` before exceeding ``max_bytes``."""
         if not lines:
             return
         payload = b"".join(lines)
@@ -835,25 +866,30 @@ class DLPStats:
 
 
 def route(host: str, path: str, config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None) -> int | None:
+    """Return the local Headroom backend port for a matching route, or None."""
     registry = routes if routes is not None else config.routes
     spec = registry.match(host, path)
     return config.headroom[spec.backend] if spec is not None else None
 
 
 def content_type(message: http.Message) -> str:
+    """Return the normalized lowercase MIME type of an HTTP message without parameters."""
     return message.headers.get("content-type", "").partition(";")[0].lower().strip()
 
 
 def is_json(message: http.Message) -> bool:
+    """Return True if the message's MIME type is ``application/json`` or ``*+json``."""
     mime = content_type(message)
     return mime == "application/json" or mime.endswith("+json")
 
 
 def message_encoding(message: http.Message) -> str:
+    """Return the normalized ``Content-Encoding`` header value, defaulting to ``identity``."""
     return message.headers.get("content-encoding", "identity").strip().lower() or "identity"
 
 
 def is_supported_request(request: http.Request) -> bool:
+    """Return True if the request uses HTTPS POST on 443 with JSON and a supported encoding."""
     return (
         request.method == "POST"
         and is_json(request)
@@ -883,6 +919,7 @@ def rejection_reason(request: http.Request) -> str:
 def classify_request(
     request: http.Request, config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None,
 ) -> tuple[RequestOutcome, int | None]:
+    """Classify an incoming request and return ``(outcome, backend_port)``."""
     registry = routes if routes is not None else config.routes
     return _classify_request(request, config, registry, route(request.host, request.path, config, registry))
 
@@ -963,6 +1000,7 @@ def _json_body(body: bytes) -> dict[str, Any]:
 def sanitize_request(
     scanner: Scanner, body: bytes | None, encoding: str = "identity", *, commit: bool = True, scope: str | None = DEFAULT_SCOPE,
 ) -> tuple[bytes, dict[str, str]]:
+    """Decode, validate, and sanitize a JSON request body, returning ``(bytes, mapping)``."""
     return _sanitize_body(scanner, _checked_body(body, encoding), commit=commit, scope=scope)
 
 
@@ -1056,6 +1094,7 @@ def _replace_body(message: http.Message, content: bytes) -> None:
 
 
 def prepare_origin(request: http.Request, _port: int, content: bytes, _spec: RouteSpec | None = None) -> None:
+    """Replace the request body and strip Headroom headers for direct ``dlp-only`` forwarding."""
     _replace_body(request, content)
     request.headers.pop("x-headroom-base-url", None)
     request.headers.pop("x-headroom-original-path", None)
@@ -1063,6 +1102,7 @@ def prepare_origin(request: http.Request, _port: int, content: bytes, _spec: Rou
 
 
 def prepare_forwarding(request: http.Request, port: int, content: bytes, spec: RouteSpec | None = None) -> None:
+    """Rewrite a sanitized request to target the local Headroom backend on ``port``."""
     prepare_origin(request, port, content, spec)
     if spec is not None:
         if override := spec.upstream_override:
@@ -1079,6 +1119,7 @@ def prepare_forwarding(request: http.Request, port: int, content: bytes, spec: R
 
 
 def endpoint_label(request: http.Request, spec: RouteSpec | None = None, routes: RouteRegistry | None = None) -> str:
+    """Return a sanitized low-cardinality telemetry label for the request endpoint."""
     registry = routes if routes is not None else DEFAULT_ROUTES
     return registry.format_label(request.host, request.path, spec)
 
@@ -1231,12 +1272,16 @@ def _protection_error_reason(exc: Exception) -> str:
 
 
 class DLP:
+    """mitmproxy addon enforcing request DLP sanitization and response restoration."""
+
     # mitmproxy dispatches these hooks by name.
     def configure(self, updated: set[str]) -> None:
+        """Reject ``stream_large_bodies`` because DLP requires buffered request bodies."""
         if "stream_large_bodies" in updated and ctx.options.stream_large_bodies:
             raise exceptions.OptionsError("DLP requires buffered request bodies")
 
     def running(self) -> None:
+        """Initialize configuration, policy, scanner, and stats when mitmproxy starts."""
         self.scanner = None
         self._conn_scopes.clear()
         self._flow_scopes.clear()
@@ -1326,6 +1371,7 @@ class DLP:
             self.stats.record_outcome_deferred(RequestOutcome.FAILED, status=413, event=event)
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
+        """Early-reject strict unmapped hosts and oversized declared Content-Length bodies."""
         request = flow.request
         try:
             spec = self.routes.match(request.host, request.path)
@@ -1348,6 +1394,7 @@ class DLP:
         self.stats.record_outcome_deferred(outcome)
 
     async def request(self, flow: http.HTTPFlow) -> None:
+        """Classify, sanitize, and forward intercepted requests or reject unsupported traffic."""
         if flow.response is not None:
             return
         request = flow.request
@@ -1429,6 +1476,7 @@ class DLP:
             raise
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
+        """Authenticate Proxy-Authorization on CONNECT tunnels and bind session vault scope."""
         auth = flow.request.headers.pop("proxy-authorization", None)
         conn_id = _client_conn_id(flow)
         if conn_id is None or not self.config.mode.dlp_enabled or self.config.vault_scope != VaultScope.SESSION:
@@ -1440,10 +1488,12 @@ class DLP:
             self._conn_scopes.pop(conn_id, None)
 
     def client_disconnected(self, client: connection.Client) -> None:
+        """Drop connection scope bindings and sweep vaults for deleted session records."""
         self._conn_scopes.pop(client.id, None)
         self._sweep_deleted_scopes()
 
     def done(self) -> None:
+        """Clear all vaults, active flow mappings, scope maps, and capacity budgets on shutdown."""
         if self.scanner is not None:
             self.scanner.clear_vault()
         for mapping in self.mappings.values():
@@ -1650,6 +1700,7 @@ class DLP:
         self.stats._resources_provider = self.resource_metrics
 
     def resource_metrics(self) -> dict[str, int]:
+        """Return current, peak, limit, and rejection counters for all DLP budgets."""
         inflight, inflight_peak, inflight_limit, inflight_rej = self._inflight_budget.snapshot()
         snap, snap_peak, snap_limit, snap_rej = self._snapshot_budget.snapshot()
         return {
@@ -1692,6 +1743,7 @@ class DLP:
         return size + diagnostic_size
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
+        """Attach streaming SSE restoration before body bytes arrive when eligible."""
         if flow.response is None or content_type(flow.response) != "text/event-stream":
             return
         if not self.config.mode.dlp_enabled and flow.metadata.get(COMPRESSION_FLOW):
@@ -1783,6 +1835,7 @@ class DLP:
             cleanup.close()
 
     async def response(self, flow: http.HTTPFlow) -> None:
+        """Restore placeholders on buffered responses, release budgets, and record telemetry."""
         owned = bool(flow.metadata.pop(PROTECTED_FLOW, False))
         meta = flow.metadata.pop(FLOW_EVENT_META, None)
         snapshot_limited = bool(flow.metadata.pop(SNAPSHOT_LIMIT_FLOW, False))
@@ -1819,6 +1872,7 @@ class DLP:
         return Restoration()
 
     def error(self, flow: http.HTTPFlow) -> None:
+        """Clean up protection state and record transport errors when a flow aborts."""
         tracked = flow.id in self.mappings
         discarded = self._discard_protection(flow)
         if discarded.owned or tracked:
