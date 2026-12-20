@@ -32,7 +32,7 @@ from mitmproxy import connection, ctx, exceptions, http
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RoutePolicy, RuntimeConfig, VaultScope, child_runtime_config
 from agent_dlp.dlp.engine import (
     BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES,
-    CacheMetrics, Scanner, SensitiveJsonField, VaultMetrics, mapping_bytes,
+    CacheMetrics, IncompleteEvaluation, Scanner, SensitiveJsonField, VaultMetrics, mapping_bytes,
 )
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, MalformedStream, OutputLimit, ReplacementCount, StreamProtocol, dump, output_budget, restoration_slot, restore_json
@@ -1270,8 +1270,20 @@ def _disable_script_reload() -> None:
             task.cancel()
 
 
-def _protection_error_reason(exc: Exception) -> str:
-    return "body_encoding" if isinstance(exc, BodyEncodingError) else "sensitive_field"
+def _classify_protection_failure(exc: Exception) -> tuple[int, bytes | None, str]:
+    """Map a request-protection exception to (http_status, body_or_none, reason_code)."""
+    if isinstance(exc, RequestTooLarge):
+        return 413, b"DLP request body exceeds the size limit", "request_too_large"
+    if isinstance(exc, (BodyEncodingError, SensitiveJsonField)):
+        reason = "body_encoding" if isinstance(exc, BodyEncodingError) else "sensitive_field"
+        return 422, str(exc).encode("ascii"), reason
+    if isinstance(exc, BudgetExceeded):
+        return 413, b"DLP request exceeds the mapping budget", "mapping_budget"
+    if isinstance(exc, CapacityExceeded):
+        return 503, b"DLP capacity exceeded; retry later", "capacity_exceeded"
+    if isinstance(exc, IncompleteEvaluation) and exc.status == "incomplete":
+        return 422, b"DLP evaluation did not complete", "incomplete_evaluation"
+    return 422, None, "sanitize_error"
 
 
 class DLP:
@@ -1607,39 +1619,12 @@ class DLP:
             self._flow_scopes[flow.id] = scope
             self._store_flow_meta(flow, endpoint=endpoint, request_bytes=size, scan_ms=scan_ms, mapping=mapping)
             flow.response = None
-        except RequestTooLarge:
+        except Exception as exc:
             mapping.clear()
+            status, body, reason = _classify_protection_failure(exc)
             await self._fail_protected(
-                flow, 413, b"DLP request body exceeds the size limit",
-                reason="request_too_large", endpoint=endpoint, request_bytes=req_bytes,
-                scan_ms=(time.perf_counter() - started) * 1000,
-            )
-        except (BodyEncodingError, SensitiveJsonField) as exc:
-            mapping.clear()
-            await self._fail_protected(
-                flow, 422, str(exc).encode("ascii"),
-                reason=_protection_error_reason(exc), endpoint=endpoint, request_bytes=req_bytes,
-                scan_ms=(time.perf_counter() - started) * 1000,
-            )
-        except BudgetExceeded:
-            mapping.clear()
-            await self._fail_protected(
-                flow, 413, b"DLP request exceeds the mapping budget",
-                reason="mapping_budget", endpoint=endpoint, request_bytes=req_bytes,
-                scan_ms=(time.perf_counter() - started) * 1000,
-            )
-        except CapacityExceeded:
-            mapping.clear()
-            await self._fail_protected(
-                flow, 503, b"DLP capacity exceeded; retry later",
-                reason="capacity_exceeded", endpoint=endpoint, request_bytes=req_bytes,
-                scan_ms=(time.perf_counter() - started) * 1000,
-            )
-        except Exception:
-            mapping.clear()
-            await self._fail_protected(
-                flow, 422,
-                reason="sanitize_error", endpoint=endpoint, request_bytes=req_bytes,
+                flow, status, body,
+                reason=reason, endpoint=endpoint, request_bytes=req_bytes,
                 scan_ms=(time.perf_counter() - started) * 1000,
             )
         else:

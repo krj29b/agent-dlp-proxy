@@ -2,11 +2,14 @@
 
 # Exact repository-relative paths and directory prefixes ending in "/".
 # Leave uncertain or broadly shared changes unmapped to request the full unit suite.
-"src/agent_dlp/dlp/local.py" = ["LocalScannerTests", "AgentCliTests"]
-"src/agent_dlp/hooks/" = ["RuntimeHooksTests", "AgentCliTests"]
-"src/agent_dlp/dlp/policy.py" = ["PolicyLoadingTests", "CodeFirstScannerTests", "DlpHookTests", "LocalScannerTests"]
-"src/agent_dlp/dlp/secrets.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "LocalScannerTests", "DlpHookTests"]
-"src/agent_dlp/dlp/pii.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "LocalScannerTests", "DlpHookTests"]
+"src/agent_dlp/dlp/local.py" = ["LocalScannerTests", "AgentCliTests", "DetectorConformanceTests"]
+"src/agent_dlp/hooks/" = ["RuntimeHooksTests", "AgentCliTests", "DetectorConformanceTests"]
+"src/agent_dlp/dlp/policy.py" = ["PolicyLoadingTests", "CodeFirstScannerTests", "DlpHookTests", "LocalScannerTests", "DetectorConformanceTests"]
+"src/agent_dlp/dlp/provenance.py" = ["PolicyLoadingTests", "LocalScannerTests", "DetectorConformanceTests"]
+"src/agent_dlp/dlp/secrets.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests"]
+"src/agent_dlp/dlp/pii.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests"]
+"benchmarks/conformance.py" = ["DetectorConformanceTests"]
+"benchmarks/conformance/" = ["DetectorConformanceTests"]
 "src/agent_dlp/proxy/addon.py" = ["CrossEventSseTests", "DlpHookTests", "TransportTests", "LifecycleTests"]
 "scripts/repo_map.py" = ["RepositoryToolTests"]
 "scripts/select_tests.py" = ["RepositoryToolTests"]
@@ -23,6 +26,7 @@
     "DlpHookTests",
     "LocalScannerTests",
     "DetectorAccuracyTests",
+    "DetectorConformanceTests",
 ]
 
 "src/agent_dlp/proxy/routes.py" = [

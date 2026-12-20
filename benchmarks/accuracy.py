@@ -22,11 +22,12 @@ from agent_dlp.dlp.types import TOKEN
 
 
 SCHEMA_VERSION = 1
-CORPUS_REVISIONS = {"evaluation": 1, "regression": 4}
+CORPUS_REVISIONS = {"evaluation": 2, "regression": 4}
 ANNOTATION = re.compile(r"⟦([A-Z][A-Z0-9_]*):([^⟦⟧]+)⟧")
 DEFAULT_CATEGORIES = frozenset({
     "SECRET", "IP_ADDRESS", "EMAIL_ADDRESS", "IBAN_CODE", "CREDIT_CARD", "PESEL",
-    "NIP", "PHONE_NUMBER", "ORGANIZATION", "USERNAME", "LITERAL",
+    "NIP", "US_SSN", "US_ITIN", "US_EIN", "US_ABA_ROUTING", "PL_ID_CARD",
+    "PHONE_NUMBER", "ORGANIZATION", "USERNAME", "LITERAL",
 })
 POLICIES = {
     "default": Policy(),
@@ -124,6 +125,11 @@ def _evaluation_pii() -> tuple[Fixture, ...]:
         fixture("card", "json", '{"number":"⟦CREDIT_CARD:4242 4242 4242 4242⟧"}'),
         fixture("pesel", "text", "Fixture PESEL: ⟦PESEL:99510100007⟧"),
         fixture("nip", "text", "Fixture NIP: ⟦NIP:012-345-67-89⟧"),
+        fixture("us-ssn", "text", "Fixture SSN: ⟦US_SSN:123-45-6789⟧"),
+        fixture("us-itin", "text", "Fixture ITIN: ⟦US_ITIN:900-70-0001⟧"),
+        fixture("us-ein", "text", "Employer ID (EIN): ⟦US_EIN:12-3456789⟧"),
+        fixture("us-aba", "text", "Bank routing ABA: ⟦US_ABA_ROUTING:021000021⟧"),
+        fixture("pl-id-card", "text", "Dowód osobisty: ⟦PL_ID_CARD:ABA300000⟧"),
         fixture("international-phone", "prose", "Fixture phone: ⟦PHONE_NUMBER:+1 202 555 0135⟧."),
         fixture("local-phone", "text", "Phone: ⟦PHONE_NUMBER:202-555-0174⟧"),
         fixture("organization", "prose", "Fixture vendor: ⟦ORGANIZATION:Zefir Testowy Sp. z o.o.⟧"),
