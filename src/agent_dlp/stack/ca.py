@@ -1,4 +1,8 @@
-"""Restrict the Windows interception CA before the proxy opens it."""
+"""Restrict the Windows interception CA before the proxy opens it.
+
+Applies a protected discretionary ACL granting full access only to the current
+user account and SYSTEM, and rejects reparse points or hard-linked key files.
+"""
 
 import os
 from pathlib import Path
@@ -34,6 +38,12 @@ foreach ($name in @('mitmproxy-ca.pem', 'mitmproxy-ca.p12')) {
 
 
 def protect_ca_directory(directory: Path) -> None:
+    """Restrict ACLs on the interception CA directory and private key files on Windows.
+
+    No-ops on non-Windows platforms. Validates that the directory and existing
+    key files are not reparse points or hard-linked before invoking PowerShell
+    to replace their ACLs.
+    """
     if os.name != "nt":
         return
     directory.mkdir(parents=True, exist_ok=True)
