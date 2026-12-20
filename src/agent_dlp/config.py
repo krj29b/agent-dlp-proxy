@@ -1,4 +1,8 @@
-"""Resolve the checkout's operational settings independently of detection policy."""
+"""Resolve the checkout's operational settings independently of detection policy.
+
+Loads ``agent-dlp.toml``, environment variable overrides, CLI flags, and child
+runtime snapshots into an immutable validated ``RuntimeConfig``.
+"""
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
@@ -36,39 +40,50 @@ class ConfigError(RuntimeError):
 
 
 class VaultScope(StrEnum):
+    """Controls whether placeholder vaults are isolated per run or shared across the stack."""
+
     SESSION = "session"
     SHARED = "shared"
 
 
 class RoutePolicy(StrEnum):
+    """Controls how unregistered paths on intercepted API hosts are handled."""
+
     COMPATIBLE = "compatible"
     STRICT = "strict"
 
 
 class Mode(StrEnum):
+    """Operational proxy mode combining DLP scanning and Headroom compression."""
+
     COMBINED = "combined"
     DLP_ONLY = "dlp-only"
     COMPRESSION_ONLY = "compression-only"
 
     @property
     def dlp_enabled(self) -> bool:
+        """Return True if DLP scanning and placeholder restoration are active."""
         return self != Mode.COMPRESSION_ONLY
 
     @property
     def uses_headroom(self) -> bool:
+        """Return True if requests are forwarded through local Headroom backends."""
         return self != Mode.DLP_ONLY
 
     @property
     def proxy_ready_message(self) -> str:
+        """Return the stdout marker logged once the mitmproxy addon is ready."""
         return "DLP scanners ready" if self.dlp_enabled else "Compression routing ready"
 
     @property
     def summary(self) -> str:
+        """Return a concise one-line description of the mode and DLP protection state."""
         protection = "DLP enabled on supported routes" if self.dlp_enabled else "DLP disabled (unprotected)"
         return f"{self.value} mode. {protection}."
 
 
 def _default_ca_dir() -> Path:
+    """Return the default mitmproxy CA directory under the user's home folder."""
     try:
         return Path.home() / ".mitmproxy"
     except RuntimeError:
@@ -78,6 +93,8 @@ def _default_ca_dir() -> Path:
 
 @dataclass(frozen=True)
 class RuntimeConfig:
+    """Immutable validated operational configuration for a local proxy stack instance."""
+
     mode: Mode = Mode.COMBINED
     vault_scope: VaultScope = VaultScope.SESSION
     route_policy: RoutePolicy = RoutePolicy.COMPATIBLE
@@ -95,30 +112,37 @@ class RuntimeConfig:
 
     @property
     def headroom(self) -> dict[str, int]:
+        """Return the backend-name to loopback-port mapping for Headroom services."""
         return {"anthropic": self.anthropic_port, "openai": self.openai_port, "google": self.google_port}
 
     @property
     def ports(self) -> tuple[int, ...]:
+        """Return all loopback TCP ports required by the active mode."""
         headroom_ports = tuple(self.headroom.values()) if self.mode.uses_headroom else ()
         return (*headroom_ports, self.proxy_port)
 
     @property
     def proxy_url(self) -> str:
+        """Return the local HTTP proxy base URL."""
         return f"http://{LOOPBACK}:{self.proxy_port}"
 
     @property
     def stats_file(self) -> Path:
+        """Return the path to ``dlp-stats.json`` under ``state_dir``."""
         return self.state_dir / "dlp-stats.json"
 
     @property
     def event_log_file(self) -> Path:
+        """Return the path to ``dlp-events.jsonl`` under ``state_dir``."""
         return self.state_dir / "dlp-events.jsonl"
 
     @property
     def ca_bundle(self) -> Path:
+        """Return the combined certifi + interception CA bundle path."""
         return (ROOT if self.state_dir == DEFAULT_CONFIG.state_dir else self.state_dir) / "ca-bundle.pem"
 
     def settings(self) -> dict[str, object]:
+        """Return a JSON-serializable dict of scalar settings excluding expanded routes."""
         fields = asdict(self)
         fields.pop("routes", None)
         fields["state_dir"], fields["ca_dir"] = str(self.state_dir), str(self.ca_dir)
@@ -126,9 +150,11 @@ class RuntimeConfig:
         return fields
 
     def snapshot(self) -> str:
+        """Serialize settings and routes for passing to child proxy subprocesses."""
         return json.dumps({**self.settings(), "routes": self.routes.to_dict()}, sort_keys=True)
 
     def fingerprint(self) -> str:
+        """Return a SHA-256 digest uniquely identifying the effective configuration."""
         return hashlib.sha256(self.snapshot().encode("utf-8")).hexdigest()
 
 
@@ -309,6 +335,7 @@ def load_runtime_config(
     *, config_file: str | None = None, overrides: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> RuntimeConfig:
+    """Load, merge, and validate runtime configuration from file, env, and CLI overrides."""
     env = os.environ if environ is None else environ
     file_values = _flatten(_config_data(config_file, env))
     env_values = {key: env[name] for key, name in ENV_KEYS.items() if name in env}
@@ -319,6 +346,7 @@ def load_runtime_config(
 
 
 def child_runtime_config() -> RuntimeConfig:
+    """Load the parent-supplied runtime snapshot from env, or fall back to full resolution."""
     snapshot = os.environ.get(SNAPSHOT_ENV)
     if snapshot is None:
         return load_runtime_config()
