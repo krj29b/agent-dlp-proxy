@@ -14,6 +14,8 @@ Native runs remain the default for fast unit tests (`tests.test_dlp`), Windows C
 Run from the repository root via `tests/docker/run.sh`. Output logs are written under `.build/docker-tests/` except for the session-free native probe.
 
 ```bash
+bash tests/docker/run.sh unit                            # full default unit suite
+bash tests/docker/run.sh unit --case SessionReportTests  # one test class
 bash tests/docker/run.sh clean-install dlp-only          # clean checkout install + POSIX CA access check
 bash tests/docker/run.sh clean-install combined          # clean checkout install in combined mode
 bash tests/docker/run.sh clean-install compression-only  # clean checkout install in compression-only mode
@@ -21,6 +23,14 @@ bash tests/docker/run.sh integration                     # transport + loopback 
 bash tests/docker/run.sh e2e combined                    # hermetic two-container E2E (combined or dlp-only)
 bash tests/docker/run.sh all                             # clean-install (dlp-only), integration, and e2e
 ```
+
+## Unit tests with loopback only
+
+Use `unit` when the host sandbox blocks local connections needed by Python's asyncio event loop. Docker must be reachable from the shell. On Windows, the launcher checks Docker Desktop's standard installation directory if the CLI is missing from PATH.
+
+The image build may download base images, Python and locked dependencies. The test container runs as the image's unprivileged user with `--network none`, no host mounts, all capabilities dropped and privilege escalation disabled. Loopback remains available inside the container.
+
+Repeat `--case` to select multiple classes or individual `Class.test_method` names. The launcher writes a summary and failure details to `.build/docker-tests/unit-*.log` and returns a nonzero status on failure. The `all` target already runs the default suite through the clean installer.
 
 ## Native command execution
 
@@ -40,6 +50,7 @@ The probe checks exact file contents, a passing test, an assertion failure and a
 
 | Target | Definition | What it verifies |
 | --- | --- | --- |
+| `unit` | `tests/docker/Dockerfile.test` (integration stage) | Default `tests.test_dlp` suite or selected cases with loopback only. Optional prose models are excluded. |
 | `clean-install` | `tests/docker/Dockerfile.test` | Fresh checkout (`.dockerignore` excludes `.venvs/`, local config, and secrets), `tests/test_install.sh`, and `tests/test_posix_ca_access.sh` (`dlp-only` mode). |
 | `integration` | `tests/docker/Dockerfile.test` | Hash-locked `.venvs/runtime` + `.venvs/headroom` install using a BuildKit `uv` cache mount (`--mount=type=cache,target=/home/tester/.cache/uv`), followed by `tests.test_dlp --transport-only` and `tests.test_integration`. |
 | `e2e` | `tests/docker/compose.e2e.yml` | Two containers (`proxy-under-test` and stdlib-only `synthetic-client`) on an `internal: true` Docker network (`dlp-e2e-internal`) with zero internet egress. |

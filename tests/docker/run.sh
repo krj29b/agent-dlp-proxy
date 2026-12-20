@@ -12,6 +12,8 @@ usage() {
 Usage: bash tests/docker/run.sh <command> [args]
 
 Commands:
+  unit [--case Class[.test_method] ...]
+      Run the default unit suite or selected cases with loopback only.
   clean-install [dlp-only|combined|compression-only]
       Build and run clean-room install tests (+ POSIX CA access check in dlp-only).
   integration
@@ -28,12 +30,19 @@ EOF
 }
 
 require_docker() {
+    # Git Bash and MSYS2 may start without Docker Desktop on PATH.
+    if ! command -v docker >/dev/null 2>&1 && command -v cygpath >/dev/null 2>&1; then
+        local program_files
+        if program_files="$(cygpath -F 38)" && [[ -n "$program_files" ]]; then
+            export PATH="$PATH:$program_files/Docker/Docker/resources/bin"
+        fi
+    fi
     if ! command -v docker >/dev/null 2>&1; then
         printf 'Error: docker CLI not found on PATH.\n' >&2
         exit 1
     fi
     if ! docker info >/dev/null 2>&1; then
-        printf 'Error: Docker daemon is not running. Start Docker Desktop / dockerd and retry.\n' >&2
+        printf 'Error: cannot reach Docker. Check daemon status and permissions with docker info.\n' >&2
         exit 1
     fi
 }
@@ -65,12 +74,23 @@ run_clean_install() {
     docker run --rm -e "INSTALL_MODE=$mode" agent-dlp-test:clean-install
 }
 
-run_integration() {
+build_integration_image() {
     docker build \
         --file tests/docker/Dockerfile.test \
         --target integration \
         --tag agent-dlp-test:integration \
         .
+}
+
+run_unit() {
+    build_integration_image
+    docker run --rm --pull never --network none \
+        --cap-drop ALL --security-opt no-new-privileges \
+        agent-dlp-test:integration .venvs/runtime/bin/python -m tests.test_dlp --quiet "$@"
+}
+
+run_integration() {
+    build_integration_image
     docker run --rm agent-dlp-test:integration
 }
 
@@ -128,6 +148,7 @@ shift
 require_docker
 
 case "$cmd" in
+    unit) run_logged "unit" run_unit "$@" ;;
     clean-install) run_logged "clean-install" run_clean_install "${1:-dlp-only}" ;;
     integration) run_logged "integration" run_integration ;;
     native-exec) run_native_exec ;;
