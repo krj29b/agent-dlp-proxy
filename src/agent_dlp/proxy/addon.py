@@ -1214,10 +1214,13 @@ class _SSEStream:
     buffered. Returning ``()`` omits empty ResponseData events.
     """
 
-    def __init__(self, inner: SSE) -> None:
+    def __init__(self, inner: SSE, authorized: Callable[[], bool]) -> None:
         self.inner = inner
+        self.authorized = authorized
 
     def __call__(self, chunk: bytes) -> tuple[bytes, ...]:
+        if not self.inner.failed and not self.authorized():
+            return (self.inner.abort(ValueError("session revoked")),)
         output = self.inner(chunk)
         return (output,) if output else ()
 
@@ -1286,6 +1289,9 @@ def _classify_protection_failure(exc: Exception) -> tuple[int, bytes | None, str
     return 422, None, "sanitize_error"
 
 
+SCOPE_SWEEP_SECONDS = 0.5
+
+
 class DLP:
     """mitmproxy addon enforcing request DLP sanitization and response restoration."""
 
@@ -1297,6 +1303,7 @@ class DLP:
 
     def running(self) -> None:
         """Initialize configuration, policy, scanner, and stats when mitmproxy starts."""
+        self._cancel_sweep()
         self.scanner = None
         self._conn_scopes.clear()
         self._flow_scopes.clear()
@@ -1503,12 +1510,12 @@ class DLP:
             self._conn_scopes.pop(conn_id, None)
 
     def client_disconnected(self, client: connection.Client) -> None:
-        """Drop connection scope bindings and sweep vaults for deleted session records."""
-        self._conn_scopes.pop(client.id, None)
-        self._sweep_deleted_scopes()
+        """Check only the disconnecting session. The timer handles unrelated scopes."""
+        self._scope_live(self._conn_scopes.pop(client.id, None))
 
     def done(self) -> None:
         """Clear all vaults, active flow mappings, scope maps, and capacity budgets on shutdown."""
+        self._cancel_sweep()
         if self.scanner is not None:
             self.scanner.clear_vault()
         for mapping in self.mappings.values():
@@ -1522,12 +1529,34 @@ class DLP:
         self._inflight_budget.reset()
         self._snapshot_budget.reset()
 
+    def _cancel_sweep(self) -> None:
+        if self._sweep_timer is not None:
+            self._sweep_timer.cancel()
+            self._sweep_timer = None
+
+    def _schedule_sweep(self) -> None:
+        if self._sweep_timer is None:
+            self._sweep_timer = asyncio.get_running_loop().call_later(SCOPE_SWEEP_SECONDS, self._on_sweep)
+
+    def _on_sweep(self) -> None:
+        self._sweep_timer = None
+        try:
+            self._sweep_deleted_scopes()
+        finally:
+            self._schedule_sweep()
+
+    def _scope_live(self, scope: str | None) -> bool:
+        if scope is None or scope == DEFAULT_SCOPE or session_exists(self.config.state_dir, scope):
+            return True
+        if self.scanner is not None:
+            self.scanner.delete_scope(scope)
+        return False
+
     def _sweep_deleted_scopes(self) -> None:
         if self.scanner is None or self.config.vault_scope != VaultScope.SESSION:
             return
         for scope_id in self.scanner.active_scopes():
-            if not session_exists(self.config.state_dir, scope_id):
-                self.scanner.delete_scope(scope_id)
+            self._scope_live(scope_id)
 
     def _resolve_flow_scope(self, flow: http.HTTPFlow) -> str | None:
         if self.config.vault_scope == VaultScope.SHARED:
@@ -1538,11 +1567,9 @@ class DLP:
         scope_id = self._conn_scopes.get(conn_id)
         if scope_id is None:
             return None
-        if session_exists(self.config.state_dir, scope_id):
+        if self._scope_live(scope_id):
             return scope_id
         self._conn_scopes.pop(conn_id, None)
-        if self.scanner is not None:
-            self.scanner.delete_scope(scope_id)
         return None
 
     def _release_flow_budgets(self, flow_id: str) -> None:
@@ -1596,8 +1623,9 @@ class DLP:
         req_bytes = len(request.raw_content or b"")
         started = time.perf_counter()
         try:
-            self._sweep_deleted_scopes()
             scope = self._resolve_flow_scope(flow)
+            if scope is not None and scope != DEFAULT_SCOPE:
+                self._schedule_sweep()
             content, mapping, size = await _scan_request(
                 scanner, request.raw_content, message_encoding(request), scope=scope, admission=self._admission,
                 strict=self.config.route_policy == RoutePolicy.STRICT,
@@ -1614,7 +1642,8 @@ class DLP:
                 raise CapacityExceeded("In-flight mapping byte budget exceeded")
             self._flow_mapping_bytes[flow.id] = map_bytes
             self.forward(request, port, content, spec)
-            scanner.commit_mappings(mapping, scope=scope)
+            if self._scope_live(scope):
+                scanner.commit_mappings(mapping, scope=scope)
             self.mappings[flow.id] = mapping
             self._flow_scopes[flow.id] = scope
             self._store_flow_meta(flow, endpoint=endpoint, request_bytes=size, scan_ms=scan_ms, mapping=mapping)
@@ -1664,6 +1693,7 @@ class DLP:
     ) -> None:
         self.scanner: Scanner | None = None
         self.mappings: dict[str, dict[str, str]] = {}
+        self._sweep_timer: asyncio.TimerHandle | None = None
         self._conn_scopes: dict[str, str] = {}
         self._flow_scopes: dict[str, str | None] = {}
         self._flow_mapping_bytes: dict[str, int] = {}
@@ -1739,6 +1769,9 @@ class DLP:
             return
         if flow.id in self.mappings and message_encoding(flow.response) == "identity":
             scope = self._flow_scopes.get(flow.id)
+            if not self._scope_live(scope):
+                _write_restoration_error(flow.response, "session_revoked")
+                return
             lost: set[str] = set()
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(self.mappings[flow.id], scope=scope, lost=lost)
             try:
@@ -1755,7 +1788,7 @@ class DLP:
             flow.response.stream = _SSEStream(SSE(
                 mapping, require_terminal=True, protocol=protocol, sorted_keys=sorted_keys,
                 max_key_len=max_key_len, expected_missing=frozenset(lost),
-            ))
+            ), lambda: self._scope_live(scope))
 
     async def _restore_buffered(
         self,
@@ -1767,6 +1800,7 @@ class DLP:
         max_key_len: int,
         protocol: StreamProtocol,
         expected_missing: frozenset[str],
+        scope: str | None,
     ) -> Restoration:
         encoding = message_encoding(response)
         raw = response.raw_content
@@ -1790,6 +1824,8 @@ class DLP:
             restored, result = _restore_response_body(
                 raw, encoding, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing,
             )
+        if not self._scope_live(scope):
+            raise ValueError("session revoked")
         _replace_body(response, restored)
         return result
 
@@ -1798,6 +1834,8 @@ class DLP:
     ) -> Restoration:
         cleanup = ExitStack()
         try:
+            if not self._scope_live(scope):
+                raise ValueError("session revoked")
             lost: set[str] = set()
             mapping, sorted_keys, max_key_len = self._restoration_snapshot(flow_mapping, scope=scope, lost=lost)
             cleanup.callback(mapping.clear)
@@ -1807,7 +1845,7 @@ class DLP:
             if not mapping and mime != "text/event-stream":
                 return await _inspect_unmapped_response(response, expected_missing)
             return await self._restore_buffered(
-                cleanup, response, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing,
+                cleanup, response, mime, mapping, sorted_keys, max_key_len, protocol, expected_missing, scope,
             )
         except (ValueError, TypeError, RecursionError) as exc:
             LOG.warning("DLP response restoration failed")

@@ -4353,6 +4353,69 @@ class DlpHookTests(unittest.TestCase):
             vault.snapshot(lost=lost)
             self.assertEqual(lost, set())
 
+    def test_session_cleanup_coalesces_and_runs_while_idle(self) -> None:
+        async def exercise(root: Path) -> None:
+            addon = DLP(root / "stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=root)
+            scanner = Scanner(Policy())
+            addon.scanner = scanner
+            live, conn = self._connect_scope(addon, root, "live")
+            other, _ = self._connect_scope(addon, root, "other")
+            for session in (live, other):
+                scanner.commit_mappings({"synthetic": "fixture"}, scope=session.scope_id)
+            delete_session(root, other.scope_id)
+            swept = asyncio.Event()
+            original = addon._sweep_deleted_scopes
+
+            def observe() -> None:
+                original()
+                swept.set()
+
+            with patch.object(addon, "_sweep_deleted_scopes", side_effect=observe) as sweep:
+                for index in range(3):
+                    flow = FakeFlow(str(index), FakeRequest(content=b'{"input":"clean"}'), client_conn=conn)
+                    await addon.request(cast(HTTPFlow, flow))
+                    addon.error(cast(HTTPFlow, flow))
+                addon.client_disconnected(conn)
+                sweep.assert_not_called()
+                self.assertIn(other.scope_id, scanner.active_scopes())
+                async with asyncio.timeout(5):
+                    await swept.wait()
+                sweep.assert_called_once()
+                self.assertEqual(scanner.active_scopes(), (live.scope_id,))
+                timer = addon._sweep_timer
+                assert timer is not None
+                addon.done()
+                self.assertTrue(timer.cancelled())
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(exercise(Path(folder)))
+
+    def test_revocation_blocks_inflight_json_and_open_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            addon = DLP(root / "stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=root)
+            addon.scanner = Scanner(Policy())
+            session, conn = self._connect_scope(addon, root, "active")
+            buffered = FakeFlow("json", FakeRequest(), client_conn=conn)
+            stream = FakeFlow("sse", FakeRequest(), client_conn=conn)
+            for flow in (buffered, stream):
+                addon._flow_scopes[flow.id] = session.scope_id
+                addon.mappings[flow.id] = {"[REDACTED_PROJECT_1]": "ProjectAlpha"}
+            buffered.response = FakeMessage(b'{"text":"[REDACTED_PROJECT_1]"}', {"content-type": "application/json"})
+            stream.response = FakeMessage(headers={"content-type": "text/event-stream"})
+            addon.responseheaders(cast(HTTPFlow, stream))
+            delete_session(root, session.scope_id)
+            output = b"".join(stream.response.stream(b'data: {"text":"[REDACTED_PROJECT_1]"}\n\n'))
+            self.assertIn(b"restoration_failed", output)
+            self.assertNotIn(b"ProjectAlpha", output)
+            asyncio.run(addon.response(cast(HTTPFlow, stream)))
+            asyncio.run(addon.response(cast(HTTPFlow, buffered)))
+            self.assertEqual(getattr(buffered.response, "status_code", None), 502)
+            self.assertFalse(addon.mappings)
+            self.assertFalse(addon._stream_snapshot_bytes)
+
     def test_vault_scope_isolation_concurrent_turns_deletion_untrusted_and_shutdown(self) -> None:
         with self.assertRaises(ConfigError):
             load_runtime_config(overrides={"vault_scope": "invalid"})

@@ -1,7 +1,8 @@
-"""Measure synchronous session sweeps on a private, synthetic registry."""
+"""Measure full sweeps, coalesced checks and idle cleanup on a synthetic registry."""
 
 import argparse
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 import tempfile
 import time
@@ -22,7 +23,7 @@ def _populate(root: Path, scanner: Scanner) -> str:
     return scope
 
 
-async def _sample(addon: DLP) -> tuple[float, float]:
+async def _sample(check: Callable[[], None]) -> tuple[float, float]:
     """Capture synchronous blocking and the delay of an already-ready callback."""
     loop = asyncio.get_running_loop()
     tick: asyncio.Future[int] = loop.create_future()
@@ -33,7 +34,7 @@ async def _sample(addon: DLP) -> tuple[float, float]:
 
     loop.call_soon(resume)
     start = time.perf_counter_ns()
-    addon._sweep_deleted_scopes()
+    check()
     elapsed = time.perf_counter_ns() - start
     return elapsed / 1e6, (await tick - start) / 1e6
 
@@ -63,7 +64,7 @@ async def measure(count: int, samples: int, *, churn: bool) -> list[Row]:
             removed = active.pop() if churn else None
             if removed:
                 delete_session(root, removed)
-            elapsed, delay = await _sample(addon)
+            elapsed, delay = await _sample(addon._sweep_deleted_scopes)
             _check_survivors(root, scanner, active, removed)
             if iteration:
                 sweeps.append(elapsed)
@@ -75,11 +76,55 @@ async def measure(count: int, samples: int, *, churn: bool) -> list[Row]:
         ]
 
 
+async def measure_coalesced(count: int, samples: int) -> list[Row]:
+    """Time a burst against one live session, then observe an idle deletion."""
+    swept = asyncio.Event()
+
+    class ObservedDLP(DLP):
+        def _sweep_deleted_scopes(self) -> None:
+            super()._sweep_deleted_scopes()
+            swept.set()
+
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        addon = ObservedDLP(root / "stats.json")
+        addon.config = RuntimeConfig(state_dir=root)
+        scanner = Scanner(Policy())
+        addon.scanner = scanner
+        active = {_populate(root, scanner) for _ in range(count)}
+        current = next(iter(active))
+
+        def check() -> None:
+            if not addon._scope_live(current):
+                raise RuntimeError("live session revoked")
+            addon._schedule_sweep()
+
+        try:
+            await _sample(check)
+            burst = [await _sample(check) for _ in range(samples)]
+            removed = active.pop()
+            swept.clear()
+            delete_session(root, removed)
+            start = time.perf_counter_ns()
+            async with asyncio.timeout(5):
+                await swept.wait()
+            lag = (time.perf_counter_ns() - start) / 1e6
+            _check_survivors(root, scanner, active, removed)
+            return [
+                {"workload": f"{count}/burst", **distribution("current_check", [t for t, _ in burst])},
+                {"workload": f"{count}/burst", **distribution("callback_delay", [d for _, d in burst])},
+                {"workload": f"{count}/idle", **distribution("cleanup_lag", [lag])},
+            ]
+        finally:
+            addon.done()
+
+
 async def _run(samples: int, folder: Path) -> None:
     rows = []
     for count in (1, 16, 64, 256):
         for churn in (False, True):
             rows.extend(await measure(count, samples, churn=churn))
+        rows.extend(await measure_coalesced(count, samples))
     save(folder, "scopes", rows)
 
 
