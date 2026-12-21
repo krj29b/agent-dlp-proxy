@@ -6424,6 +6424,20 @@ class RegressionGateTests(unittest.TestCase):
 
 
 class BenchmarkHarnessTests(unittest.TestCase):
+    def test_queue_profile_burst_and_overload(self) -> None:
+        from benchmarks.queue_profile import measure
+
+        rows = asyncio.run(measure("mixed", 1, 25, 1))
+        self.assertEqual(len(rows), 12)
+        self.assertEqual({row["metric"] for row in rows}, {
+            "admission", "dispatch", "worker_wall", "worker_cpu", "completion", "total",
+        })
+        self.assertTrue(all(row["ok"] == 24 and row["rejected"] == 1 for row in rows))
+        self.assertTrue(all(0 <= row["p50_ms"] <= row["p95_ms"] <= row["p99_ms"] for row in rows))
+        self.assertTrue(all(row["max_ms"] > 0 for row in rows if row["metric"] == "admission"))
+        with self.assertRaises(ValueError):
+            asyncio.run(measure("mixed", 1, 0, 1))
+
     def test_qualification_stage_matrix_and_safe_artifacts(self) -> None:
         from benchmarks.qualification import KINDS, fixture, save, stages
 

@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import time
@@ -16,7 +17,7 @@ from agent_dlp.dlp.policy import Policy
 from agent_dlp.dlp.sse import MAX_BODY, dump, restore_json
 from agent_dlp.dlp.types import resolve_spans
 from benchmarks.corpus import CLEAN_SNIPPET
-from benchmarks.profile import _git_head_sha, measure_stage, summarize_samples
+from benchmarks.profile import StageSample, _git_head_sha, measure_stage, summarize_samples
 
 
 KINDS = ("clean", "secret", "pii", "mixed")
@@ -63,6 +64,8 @@ def _stage(name: str, run: Callable[[], Any], samples: int, size: int) -> Row:
     if any(t.outcome != "ok" for t in (peak, *trials)):
         raise RuntimeError(f"stage failed or exceeded time budget: {name}")
     stats = summarize_samples(trials, size)
+    stats["tail_percentiles_reliable"] = samples >= 100
+    stats["tail_note"] = "" if samples >= 100 else "below 100 samples, indicative only"
     stats["peak_alloc_kib"] = peak.peak_alloc_kib
     return {"metric": name, **stats}
 
@@ -95,11 +98,21 @@ def stages(case: Fixture, samples: int) -> Iterator[Row]:
     yield _stage("fresh_request", uncached, samples, size)
 
 
+def distribution(metric: str, values: list[float]) -> Row:
+    stats = summarize_samples([StageSample("ok", value, 0) for value in values])
+    return {
+        "metric": metric, "tail_percentiles_reliable": len(values) >= 100,
+        **{k: stats[k] for k in ("ok", "p50_ms", "p95_ms", "p99_ms", "max_ms")},
+    }
+
+
 def save(folder: Path, suite: str, rows: list[Row]) -> None:
     meta = {
         "schema_version": 1, "suite": suite, "commit": _git_head_sha(),
         "platform": platform.platform(), "machine": platform.machine(),
-        "python": platform.python_version(), "cpu_clock_resolution_ms": round(time.get_clock_info("process_time").resolution * 1000, 7),
+        "python": platform.python_version(), "logical_cpus": os.cpu_count(),
+        "cpu_clock_resolution_ms": round(time.get_clock_info("process_time").resolution * 1000, 7),
+        "thread_clock_resolution_ms": round(time.get_clock_info("thread_time").resolution * 1000, 7),
     }
     lines = [
         f"# {suite} measurements", "", *(f"- {k} = {v}" for k, v in meta.items()), "",
