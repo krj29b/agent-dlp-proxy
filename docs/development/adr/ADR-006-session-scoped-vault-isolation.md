@@ -38,7 +38,9 @@ Amend [ADR-005](ADR-005-deterministic-session-placeholders.md) to replace the st
    - `Scanner._resolve_vault(None)` allocates a throwaway ephemeral `SessionVault` for that flow only. `commit_mappings(..., scope=None)` is a no-op, and `restoration_snapshot(..., scope=None)` returns only the flow's own `mappings[flow.id]` snapshot. Unauthenticated flows can neither read from nor write to any committed session vault.
 5. **Session deletion and cleanup:**
    - When the launched agent exits, `agent-dlp run` calls `delete_session(config.state_dir, scope_id)` in its `finally` block to remove `<state_dir>/sessions/<scope_id>.json`.
-   - The addon sweeps deleted scopes via `DLP._sweep_deleted_scopes()` on client disconnect and protected request entry, and `_resolve_flow_scope()` immediately revokes any scope whose session record no longer exists, calling `Scanner.delete_scope(scope_id)` to clear its vault and fold its counters into retired metrics.
+   - The addon checks the current session on protected request entry, before committing mappings and on disconnect. A missing record causes immediate vault retirement via `Scanner.delete_scope`. Subsequent requests on the revoked binding use ephemeral mappings.
+   - Buffered responses recheck before taking a snapshot and before replacing the body. Streaming responses check at headers and on each chunk. Revocation fails closed even when a per-flow copy survives vault deletion. Bytes already delivered cannot be recalled.
+   - The first authenticated protected request starts one event-loop timer. It sweeps unrelated vaults after 500 ms and rearms after each sweep, including while idle. Cleanup can take longer by the sweep duration and event-loop delay. New requests never postpone the timer. Shutdown and reinitialization cancel it.
    - Stack startup and shutdown call `clear_sessions(state_dir)`, and `DLP.done()` calls `Scanner.clear_vault()` and clears all active flow/connection scope tables and capacity budgets.
 6. **Resource limits across scopes (`dlp/engine.py`, `proxy/addon.py`):**
    - Active scopes are bounded to `MAX_VAULT_SCOPES = 256` (LRU eviction of the least-recently-used scope vault).

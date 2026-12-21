@@ -39,7 +39,20 @@ Each cell is p95 in milliseconds over 200 sweeps. The callback was ready before 
 | 64 | 0.632 | 0.636 | 0.658 | 3.166 | 3.177 | 3.031 |
 | 256 | 2.526 | 2.531 | 2.574 | 10.731 | 10.743 | 11.307 |
 
-Windows exceeded the 1 ms investigation threshold at 64 scopes and both hosts exceeded it at 256. The next experiment should coalesce checks for unrelated sessions within a bounded interval. Preserve immediate validation of the current scope, verify that revoked sessions cannot restore mappings, and measure cleanup lag as well as callback delay. This baseline retains the existing synchronous behavior.
+Windows exceeded the 1 ms investigation threshold at 64 scopes and both hosts exceeded it at 256. This baseline retains the original synchronous behavior.
+
+### Coalesced session checks
+
+Local Windows 10 AMD64, Python 3.12.15, four logical CPUs, F09 working tree based on `a3e4842`. Run `python -m benchmarks.scope_profile --out .build/f09 --samples 200`. The table compares operations within this run. Timing columns are p95 in milliseconds over 200 samples except for one idle deletion per size.
+
+| Vaults | Full live sweep | Full callback delay | Current check and timer | Burst callback delay | Idle cleanup lag |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 0.170 | 0.189 | 0.130 | 0.140 | 473.9 |
+| 16 | 2.097 | 2.111 | 0.157 | 0.171 | 486.9 |
+| 64 | 7.751 | 7.783 | 0.130 | 0.139 | 498.9 |
+| 256 | 30.299 | 30.328 | 0.186 | 0.202 | 518.9 |
+
+Current checks stayed below 1 ms at p95 across all sizes. The periodic full sweep still blocks the event loop when it runs. The 500 ms interval trades less frequent blocking for delayed retirement of idle vaults. The observed 518.9 ms includes the sweep and scheduling delay. Immediate request and response checks enforce revocation independently. These measurements exclude the per-chunk cost of streaming revocation checks and do not establish end-to-end latency.
 
 ## DLP-02 release check
 
