@@ -6,6 +6,7 @@ import math
 import re
 from typing import Any
 
+from agent_dlp.dlp.registry import Detector, candidates, pattern_spec
 from agent_dlp.dlp.types import PRIO_SECRET, Span
 
 
@@ -303,38 +304,50 @@ def _scan_assignments(text: str, pattern: re.Pattern[str], *, require_entropy: b
     return spans
 
 
+def _may_have_assignment(text: str) -> bool:
+    """Every ASCII key in both assignment patterns contains one of these fragments."""
+    if not text.isascii():
+        return True  # Unicode IGNORECASE and localized keys require the full regexes.
+    lowered = text.lower()
+    return any(part in lowered for part in ("pass", "has", "key", "secret", "token", "klucz"))
+
+
+DETECTORS: tuple[Detector[[str]], ...] = (
+    Detector("pem", _scan_pem_keys, (("pem_begin", PEM_BEGIN), ("pem_end", PEM_END),)),
+    Detector(
+        "structured", _scan_structured,
+        (("structured", STRUCTURED_SECRETS_PATTERN), ("webhooks", _WEBHOOK_SECRETS_PATTERN), ("telegram", _TELEGRAM_BOT_PATTERN),),
+    ),
+    Detector("jwt", _scan_jwts, (("jwt", JWT_PATTERN),)),
+    Detector("auth_uri", _scan_auth_and_uri, (("auth_header", AUTH_HEADER), ("uri_password", URI_PASSWORD),)),
+    Detector(
+        "strong_assign", lambda text: _scan_assignments(text, STRONG_ASSIGN, require_entropy=False),
+        (("strong_assign", STRONG_ASSIGN),),
+        prefilter=_may_have_assignment,
+    ),
+    Detector(
+        "moderate_assign", lambda text: _scan_assignments(text, MODERATE_ASSIGN, require_entropy=True),
+        (("moderate_assign", MODERATE_ASSIGN),),
+        prefilter=_may_have_assignment,
+    ),
+)
+
+
 def detector_spec() -> dict[str, Any]:
     """Return a deterministic descriptor of built-in secret patterns and filter rules."""
-    patterns = {
-        "pem_begin": PEM_BEGIN,
-        "pem_end": PEM_END,
-        "structured": STRUCTURED_SECRETS_PATTERN,
-        "webhooks": _WEBHOOK_SECRETS_PATTERN,
-        "telegram": _TELEGRAM_BOT_PATTERN,
-        "jwt": JWT_PATTERN,
-        "auth_header": AUTH_HEADER,
-        "uri_password": URI_PASSWORD,
-        "strong_assign": STRONG_ASSIGN,
-        "moderate_assign": MODERATE_ASSIGN,
-        "windows_env_var": WINDOWS_ENV_VAR,
-        "hex_sha": HEX_SHA,
-    }
     return {
         "max_pem_len": MAX_PEM_LEN,
         "leading_disallowed": dict(sorted(_LEADING_DISALLOWED.items())),
         "non_secret_literals": sorted(NON_SECRET_LITERALS),
         "non_secret_prefixes": list(NON_SECRET_PREFIXES),
-        "patterns": {name: [pat.pattern, int(pat.flags)] for name, pat in sorted(patterns.items())},
+        "patterns": {
+            **pattern_spec(DETECTORS),
+            "windows_env_var": [WINDOWS_ENV_VAR.pattern, int(WINDOWS_ENV_VAR.flags)],
+            "hex_sha": [HEX_SHA.pattern, int(HEX_SHA.flags)],
+        },
     }
 
 
 def scan_secrets(text: str) -> list[Span]:
     """Detect structured credentials, private keys, JWTs, URI passwords, and assignment secrets."""
-    return [
-        *_scan_pem_keys(text),
-        *_scan_structured(text),
-        *_scan_jwts(text),
-        *_scan_auth_and_uri(text),
-        *_scan_assignments(text, STRONG_ASSIGN, require_entropy=False),
-        *_scan_assignments(text, MODERATE_ASSIGN, require_entropy=True),
-    ]
+    return [span for detector in candidates(DETECTORS, text) for span in detector.scan(text)]
