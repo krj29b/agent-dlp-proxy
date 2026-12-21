@@ -6424,6 +6424,34 @@ class RegressionGateTests(unittest.TestCase):
 
 
 class BenchmarkHarnessTests(unittest.TestCase):
+    def test_qualification_stage_matrix_and_safe_artifacts(self) -> None:
+        from benchmarks.qualification import KINDS, fixture, save, stages
+
+        for kind in KINDS:
+            case = fixture(kind, 4)
+            self.assertEqual(len(case.body), 4096)
+            self.assertNotEqual(case.body, fixture(kind, 4, 1).body)
+            rows = [{"workload": kind, **row} for row in stages(case, 2)]
+            self.assertEqual({row["metric"] for row in rows}, {
+                "json_parse", "secrets", "pii", "policy", "overlap", "cached_sanitize",
+                "serialize", "restore", "fresh_request",
+            })
+            self.assertTrue(all(row["ok"] == 2 and row["peak_alloc_kib"] >= 0 for row in rows))
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                save(root, "stages", rows)
+                self.assertEqual(json.loads((root / "stages.json").read_bytes())["rows"], rows)
+                for path in root.iterdir():
+                    report = path.read_text(encoding="utf-8")
+                    self.assertNotIn("compute_checksum", report)
+                    self.assertFalse(any(value in report for value in case.expected))
+        with self.assertRaises(ValueError):
+            fixture("clean", 8193)
+        with self.assertRaisesRegex(ValueError, "detections"):
+            fixture("mixed", 4).verify(b"{}", {})
+        with self.assertRaisesRegex(ValueError, "round trip"):
+            fixture("clean", 4).verify(b"{}", {})
+
     def test_corpus_is_deterministic_and_manifest_verified(self) -> None:
         first = build_corpus(seed=42)
         second = build_corpus(seed=42)
