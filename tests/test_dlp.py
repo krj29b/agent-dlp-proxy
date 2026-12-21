@@ -6424,6 +6424,41 @@ class RegressionGateTests(unittest.TestCase):
 
 
 class BenchmarkHarnessTests(unittest.TestCase):
+    def test_controlled_stage_budgets_and_incompatible_trials(self) -> None:
+        from copy import deepcopy
+        from benchmarks.qualification_compare import compare
+
+        report: dict[str, Any] = {
+            "schema_version": 1, "suite": "stages", "platform": "test", "python": "3.12",
+            "logical_cpus": 4, "machine": "local", "commit": "abc",
+            "rows": [
+                {"workload": "clean/64KiB", "metric": name, "ok": 100, "samples": 100,
+                 "peak_alloc_kib": 1024, "p95_ms": 10}
+                for name in ("fresh_request", "json_parse", "secrets", "pii", "policy", "overlap",
+                             "cached_sanitize", "serialize", "restore")
+            ],
+        }
+        baseline = [deepcopy(report) for _ in range(3)]
+        candidate = deepcopy(baseline)
+        self.assertEqual(compare(baseline, candidate)["status"], "PASS")
+        candidate[0]["rows"][0]["p95_ms"] = 12
+        self.assertEqual(compare(baseline, candidate)["status"], "INCONCLUSIVE")
+        for trial in candidate:
+            trial["rows"][0]["p95_ms"] = 12
+        self.assertEqual(compare(baseline, candidate)["status"], "FAIL")
+        for trial in candidate:
+            trial["rows"][0]["p95_ms"] = 10
+            trial["rows"][2]["peak_alloc_kib"] = 1200
+        self.assertEqual(compare(baseline, candidate)["status"], "FAIL")
+        candidate[0]["rows"].pop()
+        with self.assertRaises(ValueError):
+            compare(baseline, candidate)
+        with self.assertRaises(ValueError):
+            compare(baseline, baseline[:2])
+        candidate[0]["machine"] = "other"
+        with self.assertRaises(ValueError):
+            compare(baseline, candidate)
+
     def test_scope_profile_checks_live_and_deleted_scopes(self) -> None:
         from benchmarks.scope_profile import measure
 
