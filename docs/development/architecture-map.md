@@ -26,6 +26,7 @@
 | scripts/repo_map.py, scripts/select_tests.py | Symbol locations and test planning |
 | scripts/quality_gate.py | Full local quality gate |
 | benchmarks/ | Accuracy, fidelity and performance |
+| benchmarks/qualification.py, queue_profile.py, scope_profile.py | [Offline detector, admission, worker and session measurements](../qualification/offline-performance.md) |
 | benchmarks/conformance.py, benchmarks/conformance/ | Synthetic per-case detector conformance suite across scanner, local CLI, hooks, and proxy surfaces |
 | benchmarks/session_analysis.py, session_schema.py, behavioral_metrics.py | [Offline session reports and replay](../guides/session-analysis.md) |
 | benchmarks/edit_cycle_review.py | [Controlled edit-cycle evaluation](../qualification/evidence/2026-12-19/independent-edit-cycles.md) |
