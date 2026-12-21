@@ -23,6 +23,7 @@ Choose a guide for a task, a reference for a contract, or a qualification record
 
 - [Runtime dependency audits](security/dependency-audit.md)
 - [Detection and protection scope](security/detection.md)
+- [Hardening against deliberate exfiltration](security/hardening.md)
 - [Local incident response](security/incident-response.md)
 - [Threat model](security/threat-model.md)
 

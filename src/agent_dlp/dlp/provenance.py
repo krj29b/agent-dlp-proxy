@@ -6,15 +6,15 @@ import hashlib
 import json
 from typing import Any, Literal
 
-from agent_dlp.dlp import pii, secrets
+from agent_dlp.dlp import encoded, pii, secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET
 
 
 DETECTOR_SET_VERSION = "1"
-LAYER_NAMES: tuple[str, ...] = ("secrets", "pii", "policy", "prose_ner")
+LAYER_NAMES: tuple[str, ...] = ("secrets", "pii", "policy", "encoded", "prose_ner")
 EVALUATION_STATUSES: tuple[str, ...] = ("complete", "incomplete", "failed", "disabled")
 
-type LayerName = Literal["secrets", "pii", "policy", "prose_ner"]
+type LayerName = Literal["secrets", "pii", "policy", "encoded", "prose_ner"]
 type ActiveEvaluationStatus = Literal["complete", "incomplete", "failed"]
 type EvaluationStatus = Literal["complete", "incomplete", "failed", "disabled"]
 
@@ -62,14 +62,16 @@ def detector_set_digest() -> str:
         },
         "secrets": secrets.detector_spec(),
         "pii": pii.detector_spec(),
+        "encoded": encoded.detector_spec(),
     }
-    encoded = json.dumps(spec, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    serialized = json.dumps(spec, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def detector_provenance(
     *,
     prose_ner_enabled: bool = False,
+    scan_encoded_values: bool = False,
     executed: bool = False,
     disabled: bool = False,
     executed_layers: tuple[LayerName, ...] | None = None,
@@ -87,7 +89,12 @@ def detector_provenance(
             executed_layers=(),
             evaluation_status="disabled",
         )
-    enabled: tuple[LayerName, ...] = (*_BASE_LAYERS, "prose_ner") if prose_ner_enabled else _BASE_LAYERS
+    enabled_list: list[LayerName] = list(_BASE_LAYERS)
+    if scan_encoded_values:
+        enabled_list.append("encoded")
+    if prose_ner_enabled:
+        enabled_list.append("prose_ner")
+    enabled: tuple[LayerName, ...] = tuple(enabled_list)
     ran = executed_layers if executed_layers is not None else (enabled if executed else ())
     status: EvaluationStatus = evaluation_status or ("incomplete" if incomplete_layers else "complete")
     return DetectorProvenance(

@@ -32,7 +32,7 @@ from mitmproxy import connection, ctx, exceptions, http
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RoutePolicy, RuntimeConfig, VaultScope, child_runtime_config
 from agent_dlp.dlp.engine import (
     BudgetExceeded, DEFAULT_SCOPE, MAX_CACHE, MAX_CACHE_BYTES, MAX_SESSION_MAPPINGS, MAX_TOTAL_VAULT_BYTES,
-    CacheMetrics, IncompleteEvaluation, Scanner, SensitiveJsonField, VaultMetrics, mapping_bytes,
+    CacheMetrics, IncompleteEvaluation, RequestScanTelemetry, Scanner, SensitiveJsonField, VaultMetrics, mapping_bytes,
 )
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, Policy, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, MAX_RESTORED_BYTES, SSE, MalformedStream, OutputLimit, ReplacementCount, StreamProtocol, dump, output_budget, restoration_slot, restore_json
@@ -299,6 +299,7 @@ def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
         "allow_terms_count": len(policy.allow_terms),
         "mask_local_usernames": policy.mask_local_usernames,
         "mask_private_ips": policy.mask_private_ips,
+        "scan_encoded_values": policy.scan_encoded_values,
         "prose_ner_enabled": policy.prose_ner.enabled,
     }
 
@@ -474,6 +475,8 @@ class DLPStats:
             "unmapped_routes": {"allowed": 0, "blocked": 0},
             "secrets_total": 0,
             "redactions_total": 0,
+            "encoded_detections": 0,
+            "encoded_scan_skipped": 0,
             "by_kind": {},
             "by_endpoint": {},
             "vault": {},
@@ -504,10 +507,20 @@ class DLPStats:
             self._warned = True
             LOG.warning("DLP could not update local statistics")
 
-    def _apply_request(self, mapping: Mapping[str, str], *, endpoint: str, client_http: str = "") -> None:
+    def _apply_request(
+        self,
+        mapping: Mapping[str, str],
+        *,
+        endpoint: str,
+        client_http: str = "",
+        encoded_detections: int = 0,
+        encoded_scan_skipped: int = 0,
+    ) -> None:
         counts = count_redactions(mapping)
         total = sum(counts.values())
         self.data["requests"] += 1
+        self.data["encoded_detections"] = self.data.get("encoded_detections", 0) + encoded_detections
+        self.data["encoded_scan_skipped"] = self.data.get("encoded_scan_skipped", 0) + encoded_scan_skipped
         self._apply_endpoint(endpoint, total)
         if client_http:
             versions: dict[str, int] = self.data.setdefault(
@@ -711,18 +724,44 @@ class DLPStats:
         if staged:
             self._schedule_flush()
 
-    def record_request(self, mapping: Mapping[str, str], *, endpoint: str = "", client_http: str = "") -> None:
+    def record_request(
+        self,
+        mapping: Mapping[str, str],
+        *,
+        endpoint: str = "",
+        client_http: str = "",
+        encoded_detections: int = 0,
+        encoded_scan_skipped: int = 0,
+    ) -> None:
         with self.lock:
-            self._apply_request(mapping, endpoint=endpoint, client_http=client_http)
+            self._apply_request(
+                mapping,
+                endpoint=endpoint,
+                client_http=client_http,
+                encoded_detections=encoded_detections,
+                encoded_scan_skipped=encoded_scan_skipped,
+            )
             staged = self._stage_snapshot()
         if staged:
             self._flush_pending()
 
     async def record_request_async(
-        self, mapping: Mapping[str, str], *, endpoint: str = "", client_http: str = "",
+        self,
+        mapping: Mapping[str, str],
+        *,
+        endpoint: str = "",
+        client_http: str = "",
+        encoded_detections: int = 0,
+        encoded_scan_skipped: int = 0,
     ) -> None:
         with self.lock:
-            self._apply_request(mapping, endpoint=endpoint, client_http=client_http)
+            self._apply_request(
+                mapping,
+                endpoint=endpoint,
+                client_http=client_http,
+                encoded_detections=encoded_detections,
+                encoded_scan_skipped=encoded_scan_skipped,
+            )
             staged = self._stage_snapshot()
         if staged:
             await self._flush_async()
@@ -1008,9 +1047,15 @@ def sanitize_request(
 
 
 def _sanitize_body(
-    scanner: Scanner, body: bytes, *, commit: bool, scope: str | None = DEFAULT_SCOPE, strict: bool = False,
+    scanner: Scanner,
+    body: bytes,
+    *,
+    commit: bool,
+    scope: str | None = DEFAULT_SCOPE,
+    strict: bool = False,
+    telemetry: RequestScanTelemetry | None = None,
 ) -> tuple[bytes, dict[str, str]]:
-    clean, mapping = scanner.sanitize(_json_body(body), commit=commit, scope=scope, strict=strict)
+    clean, mapping = scanner.sanitize(_json_body(body), commit=commit, scope=scope, strict=strict, telemetry=telemetry)
     try:
         content = dump(clean)
         if len(content) > MAX_BODY:
@@ -1025,10 +1070,16 @@ type ScanResult = tuple[bytes, dict[str, str], int]
 
 
 def _scan_uncommitted(
-    scanner: Scanner, body: bytes | None, encoding: str, scope: str | None, *, strict: bool = False,
+    scanner: Scanner,
+    body: bytes | None,
+    encoding: str,
+    scope: str | None,
+    *,
+    strict: bool = False,
+    telemetry: RequestScanTelemetry | None = None,
 ) -> ScanResult:
     decoded = _checked_body(body, encoding)
-    content, mapping = _sanitize_body(scanner, decoded, commit=False, scope=scope, strict=strict)
+    content, mapping = _sanitize_body(scanner, decoded, commit=False, scope=scope, strict=strict, telemetry=telemetry)
     return content, mapping, len(decoded)
 
 
@@ -1046,6 +1097,7 @@ async def _scan_request(
     scope: str | None = DEFAULT_SCOPE,
     admission: ScanAdmission | None = None,
     strict: bool = False,
+    telemetry: RequestScanTelemetry | None = None,
 ) -> ScanResult:
     raw_size = len(body) if body is not None else 0
     if admission is not None:
@@ -1064,8 +1116,13 @@ async def _scan_request(
         finally:
             release_once()
 
+    scan_kwargs: dict[str, Any] = {"strict": strict}
+    if telemetry is not None:
+        scan_kwargs["telemetry"] = telemetry
     try:
-        task = asyncio.create_task(asyncio.to_thread(_scan_uncommitted, scanner, body, encoding, scope, strict=strict))
+        task = asyncio.create_task(
+            asyncio.to_thread(_scan_uncommitted, scanner, body, encoding, scope, **scan_kwargs)
+        )
     except BaseException:
         release_once()
         raise
@@ -1622,13 +1679,14 @@ class DLP:
         endpoint = endpoint_label(request, spec, self.routes)
         req_bytes = len(request.raw_content or b"")
         started = time.perf_counter()
+        telemetry = RequestScanTelemetry()
         try:
             scope = self._resolve_flow_scope(flow)
             if scope is not None and scope != DEFAULT_SCOPE:
                 self._schedule_sweep()
             content, mapping, size = await _scan_request(
                 scanner, request.raw_content, message_encoding(request), scope=scope, admission=self._admission,
-                strict=self.config.route_policy == RoutePolicy.STRICT,
+                strict=self.config.route_policy == RoutePolicy.STRICT, telemetry=telemetry,
             )
             req_bytes = size
             scan_ms = (time.perf_counter() - started) * 1000
@@ -1657,7 +1715,13 @@ class DLP:
                 scan_ms=(time.perf_counter() - started) * 1000,
             )
         else:
-            await self.stats.record_request_async(mapping, endpoint=endpoint, client_http=_client_http_version(request))
+            await self.stats.record_request_async(
+                mapping,
+                endpoint=endpoint,
+                client_http=_client_http_version(request),
+                encoded_detections=telemetry.encoded_detections,
+                encoded_scan_skipped=telemetry.encoded_scan_skipped,
+            )
 
     async def _reject(
         self,

@@ -1120,6 +1120,13 @@ def _project_detector(detector: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def _project_policy_and_encoded(data: dict[str, Any], out: dict[str, Any]) -> None:
+    """Populate optional encoded-scanning policy flags and counters."""
+    if out["policy"] is not None and "scan_encoded_values" in data["policy"]:
+        out["policy"]["scan_encoded_values"] = _project_stat(data["policy"]["scan_encoded_values"], bool)
+    _project_optional_ints(data, out, ("encoded_detections", "encoded_scan_skipped"))
+
+
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
     """Populate optional v2 DLP stats sections (limits, budgets, detector, transport, usage)."""
     if out["restoration"] is not None:
@@ -1130,6 +1137,7 @@ def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> Non
         _project_optional_ints(data["vault"], out["vault"], BYTE_BUDGET_FIELDS)
     if out["performance"] is not None:
         _project_optional_ints(data["performance"]["span_cache"], out["performance"]["span_cache"], BYTE_BUDGET_FIELDS)
+    _project_policy_and_encoded(data, out)
     resources = data.get("resources")
     out["resources"] = _project_stat(resources, RESOURCE_FIELDS) if resources else None
     detector = data.get("detector")
@@ -1198,6 +1206,10 @@ def _dlp_details(data: dict[str, Any]) -> list[str]:
             f"Vault: {vault['entries']} / {vault['capacity']} ({vault['occupancy_pct']:.2f}%) | "
             f"reused {vault['reused_total']}, minted {vault['minted_total']} ({reuse:.1%} reuse)\n"
             f"  Evictions: {vault['evictions_total']}"
+        )
+    if data.get("encoded_detections") or data.get("encoded_scan_skipped"):
+        lines.append(
+            f"Encoded: {data.get('encoded_detections', 0)} detections, {data.get('encoded_scan_skipped', 0)} skipped"
         )
     if restoration := data["restoration"]:
         fallbacks = restoration["fallbacks"]

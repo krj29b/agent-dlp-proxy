@@ -28,8 +28,8 @@ FALSY = frozenset({"0", "false", "no", "off"})
 MAX_POLICY_BYTES = 256 * 1024
 MAX_VALIDATION_ERRORS = 16
 POLICY_KEYS = frozenset({
-    "mask_local_usernames", "mask_private_ips", "allow_terms", "internal_domains",
-    "deny_terms", "prose_ner",
+    "mask_local_usernames", "mask_private_ips", "scan_encoded_values",
+    "allow_terms", "internal_domains", "deny_terms", "prose_ner",
 })
 PROSE_KEYS = frozenset({"enabled", "threshold", "use_onnx", "english_model", "polish_model"})
 DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
@@ -93,6 +93,7 @@ class Policy:
 
     mask_local_usernames: bool = True
     mask_private_ips: bool = True
+    scan_encoded_values: bool = False
     allow_terms: frozenset[str] = DEFAULT_ALLOW_TERMS
     internal_domains: tuple[str, ...] = ()
     deny_terms: tuple[tuple[str, str], ...] = ()
@@ -107,6 +108,7 @@ class Policy:
         return {
             "mask_local_usernames": self.mask_local_usernames,
             "mask_private_ips": self.mask_private_ips,
+            "scan_encoded_values": self.scan_encoded_values,
             "allow_terms": sorted(self.allow_terms),
             "internal_domains": sorted(set(self.internal_domains)),
             "deny_terms": {kind: sorted(terms) for kind, terms in sorted(by_kind.items())},
@@ -249,6 +251,12 @@ def _parse_policy(data: dict[str, object]) -> Policy:
     mask_private = problems.collect(
         lambda: _boolean(data.get("mask_private_ips", True), "mask_private_ips"), True,
     )
+    scan_encoded_cfg = problems.collect(
+        lambda: _boolean(data.get("scan_encoded_values", False), "scan_encoded_values"), False,
+    )
+    scan_encoded = problems.collect(
+        lambda: _env_bool("DLP_SCAN_ENCODED_VALUES", scan_encoded_cfg), scan_encoded_cfg,
+    )
     domains = problems.collect(lambda: _parse_domains(data.get("internal_domains", [])), ())
     deny_table = problems.collect(lambda: _table(data.get("deny_terms", {}), "deny_terms"), None)
     deny_terms = _parse_deny_terms(deny_table, problems) if deny_table is not None else ()
@@ -258,6 +266,7 @@ def _parse_policy(data: dict[str, object]) -> Policy:
     return Policy(
         mask_local_usernames=mask_local,
         mask_private_ips=mask_private,
+        scan_encoded_values=scan_encoded,
         allow_terms=allow_terms,
         internal_domains=domains,
         deny_terms=deny_terms,
