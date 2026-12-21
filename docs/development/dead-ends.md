@@ -5,6 +5,7 @@ approach is abandoned, with enough detail that the next agent won't try it again
 
 | Date | Approach Tried | Why It Failed | Files Touched |
 |------|----------------|---------------|---------------|
+| 2026-12-21 | Require consecutive decimal digits for every numeric PII detector. | The card regex permits a space or dash after every digit. The shared check must accept both separators. A regression test covers each. | `pii.py`, `tests/test_dlp.py` |
 | 2026-12-20 | Filter a JSON array directly after `ConvertFrom-Json` in Windows PowerShell to find the tag workflow. | The filter missed the tag run when main and the tag shared a commit. Assign the array to a variable first, then pipe its elements to `Where-Object` and match the exact tag. | v0.10.0 release monitoring |
 | 2026-12-20 | Pass a Windows drive path to MSYS tar with `-C` from PowerShell. | Extraction failed because tar could not open the destination. Use a relative directory with forward slashes. | v0.10.0 archive smoke test |
 | 2026-12-20 | Reuse a single mock gateway across DLP-only and combined integration runs. | DLP-only wraps the listener in TLS. The Headroom fixture then sends plain HTTP to that socket and receives HTTP 502. Create a fresh mock gateway per mode. | `tests/test_integration.py` |

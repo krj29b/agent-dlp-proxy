@@ -6,6 +6,7 @@
 |---|---|
 | src/agent_dlp/dlp/engine.py | Scanner, vault, JSON traversal |
 | src/agent_dlp/dlp/types.py | Detection spans, conflict resolution |
+| src/agent_dlp/dlp/registry.py | Ordered detector descriptors, shared prefilters and pattern provenance |
 | src/agent_dlp/dlp/secrets.py | Credential detection |
 | src/agent_dlp/dlp/pii.py | Structured PII detection |
 | src/agent_dlp/dlp/policy.py | Policy loading and validation |
@@ -31,6 +32,12 @@
 | benchmarks/session_analysis.py, session_schema.py, behavioral_metrics.py | [Offline session reports and replay](../guides/session-analysis.md) |
 | benchmarks/edit_cycle_review.py | [Controlled edit-cycle evaluation](../qualification/evidence/2026-12-19/independent-edit-cycles.md) |
 | benchmarks/codex_completions.py | [Opt-in Codex JSON event export](../guides/session-analysis.md#opt-in-codex-export) and [verified native observations](../guides/session-analysis.md#verified-native-command-observations) |
+
+## Built-in detector registry
+
+The ordered `DETECTORS` tuples in `secrets.py` and `pii.py` list six secret and fourteen PII scanner groups. Each entry binds a stable ID to its scanner, named patterns and optional prefilter. A group can produce several categories. Validators, policy checks and priorities stay in the scanners. The version-one digest includes the named patterns, shared validation constants and path patterns. Execution optimizations leave this identity unchanged.
+
+When adding a group, register it in execution order and add positive and negative conformance coverage. Run `DetectorConformanceTests` to check order, coverage and equivalence against direct execution of every scanner. A prefilter may reject input only if every alternative is impossible. Review separators, Unicode and case folding whenever a pattern changes. Shared checks run once per layer and retain no input between calls.
 
 ## Documentation routing
 
