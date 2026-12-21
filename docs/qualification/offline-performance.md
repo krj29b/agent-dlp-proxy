@@ -1,5 +1,7 @@
 # Offline DLP performance qualification
 
+The [Windows and Linux baseline](evidence/2026-12-21/offline-performance.md) includes the measured costs, follow-up decisions and the separate v0.10.0 DLP-02 checks.
+
 Use the project runtime from the repository root. These commands use synthetic data, the default deterministic scanner and no provider API. Run one command at a time on an idle machine. Do not start a proxy. The queue benchmark temporarily instruments the worker function in its own process.
 
 ```bash
@@ -22,6 +24,24 @@ The default size sweep covers 4, 64, 256, 1024, 4096 and 8192 KiB. Choose one or
 - `fresh_request` constructs a new scanner, parses, sanitizes without committing and serializes. It excludes admission and network work. The isolated stages overlap with this measurement. Do not add their percentiles.
 
 Each stage has a separate traced invocation before the timed trials. Peak KiB covers new Python allocations during that invocation, including the output. It excludes previously allocated inputs and cannot establish process RSS or native memory limits. CPU times use the process clock. Throughput uses the original body size. An exception, a stage taking over 120 seconds on return, unexpected replacements or an inexact round trip invalidates the run.
+
+## Comparing clean scans
+
+Before expanding detector coverage, collect at least three independent stage reports per revision on the same controlled machine. Alternate baseline and candidate runs with matching workloads, Python, dependencies and machine load. Use at least 100 samples per run for each clean size, including a representative multi-MiB input for changes affecting large requests. A short run can use `--kind clean --kib 64 --samples 100`. Give each run its own output directory.
+
+```bash
+python -m benchmarks.qualification_compare --controlled-runner \
+  --baseline a1/stages.json a2/stages.json a3/stages.json \
+  --candidate b1/stages.json b2/stages.json b3/stages.json
+```
+
+The comparison requires all clean stages, matching recorded environments and sample counts, and a single known commit in each set. The flag attests to matching hardware, load, dependencies and independent runs, which the reports alone cannot establish. The check rejects identical files. Keep the fixture constant and rebaseline if its definition changes.
+
+- Clean fresh-request p95 uses the existing [timing budget](performance-regressions.md) of 10% or 0.25 ms, whichever is larger.
+- The initial peak Python allocation budget for each clean stage is 10% or 64 KiB, whichever is larger. The absolute floor avoids treating small allocator changes as significant on stages with very low peaks.
+- For each metric, compare the fastest or lowest candidate against the highest baseline and the highest candidate against the lowest baseline. Fail when the whole observed change range exceeds the tolerance, pass when the entire range fits, and repeat ambiguous trials. Exit codes are 0 for pass, 1 for a regression and 2 for inconclusive or incompatible evidence.
+
+Use the controlled result for review before merging detector changes. Hosted timings are descriptive. The normal PR gate checks the synthetic outcomes, reporting, admission and cleanup invariants and comparison logic without relying on runner speed.
 
 ## Concurrent requests
 
