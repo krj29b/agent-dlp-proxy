@@ -1,0 +1,41 @@
+"""Ordered built-in detector descriptors shared by scanning and provenance."""
+
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+import re
+
+from agent_dlp.dlp.types import Span
+
+
+@dataclass(frozen=True)
+class Detector[**P]:
+    """One scanner and its named patterns, including context and validation rules."""
+
+    id: str
+    scan: Callable[P, list[Span]]
+    patterns: tuple[tuple[str, re.Pattern[str]], ...]
+    prefilter: Callable[[str], bool] | None = None
+
+
+def candidates[**P](registry: tuple[Detector[P], ...], text: str) -> Iterator[Detector[P]]:
+    """Evaluate each necessary condition once per input, preserving registry order."""
+    results: dict[Callable[[str], bool], bool] = {}
+    for detector in registry:
+        check = detector.prefilter
+        if check is not None:
+            if check not in results:
+                results[check] = check(text)
+            if not results[check]:
+                continue
+        yield detector
+
+
+def pattern_spec[**P](registry: tuple[Detector[P], ...]) -> dict[str, list[str | int]]:
+    """Preserve the version-one pattern representation and reject ambiguous names."""
+    patterns: dict[str, list[str | int]] = {}
+    for detector in registry:
+        for name, pattern in detector.patterns:
+            if name in patterns:
+                raise ValueError(f"duplicate detector pattern: {name}")
+            patterns[name] = [pattern.pattern, int(pattern.flags)]
+    return dict(sorted(patterns.items()))

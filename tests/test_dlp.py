@@ -6824,6 +6824,84 @@ class DetectorAccuracyTests(unittest.TestCase):
 
 
 class DetectorConformanceTests(unittest.TestCase):
+    def test_registry_order_and_conformance_coverage(self) -> None:
+        from agent_dlp.dlp import pii, secrets
+
+        self.assertEqual(
+            [rule.id for rule in secrets.DETECTORS],
+            ["pem", "structured", "jwt", "auth_uri", "strong_assign", "moderate_assign"],
+        )
+        self.assertEqual(
+            [rule.id for rule in pii.DETECTORS],
+            ["ipv4", "ipv6", "email", "iban", "cc", "pesel", "nip", "us_ssn", "us_ein", "us_aba", "pl_id_card", "phone", "polish_org", "path_user"],
+        )
+        cases = conformance.load_conformance_cases()
+        positives = [case.text for case in cases if case.spans]
+        negatives = [case.text for case in cases if case.id.startswith("control.clean_")]
+        self.assertTrue(negatives)
+
+        def check(name: str, scan: Callable[[str], list[Span]]) -> None:
+            with self.subTest(detector=name):
+                self.assertTrue(any(scan(text) for text in positives))
+                self.assertFalse(any(scan(text) for text in negatives))
+
+        for secret in secrets.DETECTORS:
+            check(secret.id, secret.scan)
+        for rule in pii.DETECTORS:
+            check(rule.id, lambda text, scan=rule.scan: scan(text, Policy()))
+
+    def test_prefilters_skip_impossible_groups_on_clean_code(self) -> None:
+        from agent_dlp.dlp import pii, secrets
+        from agent_dlp.dlp.registry import candidates, pattern_spec
+
+        text = "def add(a, b): return a + b"
+        self.assertEqual(
+            [rule.id for rule in candidates(pii.DETECTORS, text)],
+            ["ipv6", "email", "polish_org", "path_user"],
+        )
+        self.assertEqual(
+            [rule.id for rule in candidates(secrets.DETECTORS, text)],
+            ["pem", "structured", "jwt", "auth_uri"],
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate detector pattern"):
+            pattern_spec((pii.DETECTORS[0], pii.DETECTORS[0]))
+
+    def test_card_prefilter_preserves_individually_separated_digits(self) -> None:
+        from agent_dlp.dlp.pii import scan_pii
+
+        for separator in (" ", "-"):
+            text = separator.join("42" * 8)
+            self.assertEqual(scan_pii(text, Policy()), [Span(0, len(text), "CREDIT_CARD", PRIO_PII, 1.0)])
+
+    def test_prefilter_equivalence(self) -> None:
+        from agent_dlp.dlp import pii, secrets
+
+        cases = (*conformance.load_conformance_cases(), *accuracy.evaluation_corpus(), *accuracy._regression_cases())
+        texts = [case.text for case in cases]
+        texts.extend([" ".join("42" * 8), "-".join("42" * 8), "1.1.1.1", "a" * 200_000, "a1 " * 4096])
+        unicode_phone = "phone: \u0661\u0662\u0663 \u0664\u0665\u0666 \u0667\u0668\u0669"
+        self.assertTrue(pii.scan_pii(unicode_phone, Policy()))
+        texts.append(unicode_phone)
+        keys = (
+            "password", "passwd", "haslo", "has\u0142o", "x-api-key", "apikey", "api_key", "api-key",
+            "client_secret", "aws_secret_access_key", "private_key", "secret", "access_token",
+            "auth_token", "refresh_token", "api_token", "klucz",
+        )
+        # Keep the long s intact. Uppercasing it would only test ASCII matching.
+        assignment_keys = [key.upper() for key in keys] + ["pa\u017fsword"]
+        texts.extend(f'{key} = "Fixture-89AbCd72"' for key in assignment_keys)
+        for policy in (Policy(), Policy(mask_private_ips=False, mask_local_usernames=False)):
+            for index, text in enumerate(texts):
+                with self.subTest(index=index, private=policy.mask_private_ips):
+                    expected = [span for secret in secrets.DETECTORS for span in secret.scan(text)]
+                    expected.extend(span for rule in pii.DETECTORS for span in rule.scan(text, policy))
+                    actual = scan_secrets(text) + pii.scan_pii(text, policy)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(
+                        resolve_spans(text, actual, policy.allow_terms),
+                        resolve_spans(text, expected, policy.allow_terms),
+                    )
+
     def test_corpus_passes_all_surfaces_and_covers_default_categories(self) -> None:
         cases = conformance.load_conformance_cases()
         self.assertGreaterEqual(len(cases), 60)

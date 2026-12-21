@@ -15,6 +15,19 @@ The strongest candidate for a prefilter experiment is the clean-input detector p
 
 The 2 MiB clean request allocated about 3.25 times the input size on Linux and 3.50 times on Windows at the traced peak. Each peak comes from a single separate invocation. The large-input sample count is too small to characterize the tail.
 
+## Detector prefilters (F06 and F07)
+
+Local Windows Python 3.12 experiment on the feature branch based on `ee2b862`. Each pair alternated which variant ran first. Both used the same `benchmarks.qualification.fixture("clean", kib)` body. The baseline called every registered scanner in order, preserving earlier guards. The candidate used the same scanners with the new registry checks. Timing covered fresh scanner construction, JSON parsing, sanitization with `commit=False` and serialization. Each result had to equal the original body with an empty mapping.
+
+| Size | Pairs | Baseline median ms | Filtered median ms | Reduction |
+|---|---:|---:|---:|---:|
+| 64 KiB | 100 | 52.09 | 8.17 | 84.3% |
+| 2 MiB | 20 | 1734.95 | 267.25 | 84.6% |
+
+The large clean fixture passed the 10% median improvement threshold. The repeated code lacks assignment key fragments, periods and qualifying digit pairs. A 64 KiB control replaced the prefix `# sample 0 ` with `# key. 123 ` to trigger every new check. Across 20 pairs the medians were 54.58 and 53.74 ms, a 1.5% difference too small to claim a benefit. These local medians do not establish tail latency, cross-platform budgets or a typical speedup on real repositories.
+
+Ordered raw spans matched the original implementation across 157 synthetic inputs. Differential tests compare raw and resolved spans with both policy switches enabled and disabled, including individually separated card digits, Unicode digits and assignment keys. The version-one detector digest stayed unchanged.
+
 ## Admission and concurrency (F10)
 
 Five bursts of 24 mixed 64 KiB inputs yielded 120 observations for each cache condition. Cold admission delays were substantial at capacity. The 25-request control consistently rejected one request per burst and released all capacity. The checks verified masking, restoration and the expected cache counters.

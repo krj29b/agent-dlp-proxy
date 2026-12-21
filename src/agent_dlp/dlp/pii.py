@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.registry import Detector, candidates, pattern_spec
 from agent_dlp.dlp.types import PRIO_PII, Span
 
 
@@ -380,30 +381,78 @@ def _scan_path_usernames(text: str) -> list[Span]:
     return spans
 
 
+def _scan_organizations(text: str) -> list[Span]:
+    if "sp." not in text.lower():
+        return []
+    return [
+        Span(match.start(), match.end(), "ORGANIZATION", PRIO_PII, 1.0)
+        for match in POLISH_ORG_PATTERN.finditer(text)
+    ]
+
+
+# Cards permit a space or dash between every digit. Other guarded patterns
+# require at least two consecutive digits.
+# Use the same Unicode semantics as the detector regexes.
+_DIGIT_PAIR = re.compile(r"\d[ -]?\d")
+
+
+def _has_digit_pair(text: str) -> bool:
+    return _DIGIT_PAIR.search(text) is not None
+
+
+DETECTORS: tuple[Detector[[str, Policy]], ...] = (
+    Detector(
+        "ipv4", lambda text, policy: _scan_ipv4(text, mask_private=policy.mask_private_ips),
+        (("ipv4", IPV4_PATTERN),),
+        prefilter=lambda text: "." in text,
+    ),
+    Detector(
+        "ipv6", lambda text, policy: _scan_ipv6(text, mask_private=policy.mask_private_ips),
+        (("ipv6", IPV6_PATTERN),),
+    ),
+    Detector("email", lambda text, _: _scan_emails(text), (("email", EMAIL_PATTERN),)),
+    Detector("iban", lambda text, _: _scan_ibans(text), (("iban", IBAN_PATTERN),), prefilter=_has_digit_pair),
+    Detector("cc", lambda text, _: _scan_cards(text), (("cc", CC_PATTERN),), prefilter=_has_digit_pair),
+    Detector("pesel", lambda text, _: _scan_pesels(text), (("pesel", PESEL_PATTERN),), prefilter=_has_digit_pair),
+    Detector(
+        "nip", lambda text, _: _scan_nips(text),
+        (("nip", NIP_PATTERN), ("nip_context", NIP_CONTEXT)),
+        prefilter=_has_digit_pair,
+    ),
+    Detector(
+        "us_ssn", lambda text, _: _scan_us_ssns(text),
+        (("us_ssn", US_SSN_PATTERN), ("us_itin_context", US_ITIN_CONTEXT)),
+        prefilter=_has_digit_pair,
+    ),
+    Detector(
+        "us_ein", lambda text, _: _scan_us_eins(text),
+        (("us_ein", US_EIN_PATTERN), ("us_ein_context", US_EIN_CONTEXT)),
+        prefilter=_has_digit_pair,
+    ),
+    Detector(
+        "us_aba", lambda text, _: _scan_us_abas(text),
+        (("us_aba", US_ABA_PATTERN), ("us_aba_context", US_ABA_CONTEXT)),
+        prefilter=_has_digit_pair,
+    ),
+    Detector(
+        "pl_id_card", lambda text, _: _scan_pl_id_cards(text),
+        (("pl_id_card", PL_ID_CARD_PATTERN), ("pl_id_card_context", PL_ID_CARD_CONTEXT)),
+        prefilter=_has_digit_pair,
+    ),
+    Detector(
+        "phone", lambda text, _: _scan_phones(text),
+        (("intl_phone", INTL_PHONE_PATTERN), ("local_phone", LOCAL_PHONE_PATTERN), ("phone_context", PHONE_CONTEXT)),
+        prefilter=_has_digit_pair,
+    ),
+    Detector("polish_org", lambda text, _: _scan_organizations(text), (("polish_org", POLISH_ORG_PATTERN),)),
+    Detector(
+        "path_user", lambda text, policy: _scan_path_usernames(text) if policy.mask_local_usernames else [], (),
+    ),
+)
+
+
 def detector_spec() -> dict[str, Any]:
     """Return a deterministic descriptor of built-in structured PII recognizers and constants."""
-    patterns = {
-        "ipv4": IPV4_PATTERN,
-        "ipv6": IPV6_PATTERN,
-        "email": EMAIL_PATTERN,
-        "iban": IBAN_PATTERN,
-        "cc": CC_PATTERN,
-        "pesel": PESEL_PATTERN,
-        "nip": NIP_PATTERN,
-        "nip_context": NIP_CONTEXT,
-        "us_ssn": US_SSN_PATTERN,
-        "us_itin_context": US_ITIN_CONTEXT,
-        "us_ein": US_EIN_PATTERN,
-        "us_ein_context": US_EIN_CONTEXT,
-        "us_aba": US_ABA_PATTERN,
-        "us_aba_context": US_ABA_CONTEXT,
-        "pl_id_card": PL_ID_CARD_PATTERN,
-        "pl_id_card_context": PL_ID_CARD_CONTEXT,
-        "intl_phone": INTL_PHONE_PATTERN,
-        "local_phone": LOCAL_PHONE_PATTERN,
-        "phone_context": PHONE_CONTEXT,
-        "polish_org": POLISH_ORG_PATTERN,
-    }
     return {
         "ipv4_ignored_nets": [str(net) for net in IPV4_IGNORED_NETS],
         "ipv6_doc_net": str(IPV6_DOC_NET),
@@ -417,29 +466,10 @@ def detector_spec() -> dict[str, Any]:
         "us_aba_prefixes": sorted(US_ABA_PREFIXES),
         "ignored_usernames": sorted(IGNORED_USERNAMES),
         "path_user_patterns": [[pat.pattern, int(pat.flags)] for pat in PATH_USER_PATTERNS],
-        "patterns": {name: [pat.pattern, int(pat.flags)] for name, pat in sorted(patterns.items())},
+        "patterns": pattern_spec(DETECTORS),
     }
 
 
 def scan_pii(text: str, policy: Policy) -> list[Span]:
     """Run all validated structured PII recognizers."""
-    spans = [
-        *_scan_ipv4(text, mask_private=policy.mask_private_ips),
-        *_scan_ipv6(text, mask_private=policy.mask_private_ips),
-        *_scan_emails(text),
-        *_scan_ibans(text),
-        *_scan_cards(text),
-        *_scan_pesels(text),
-        *_scan_nips(text),
-        *_scan_us_ssns(text),
-        *_scan_us_eins(text),
-        *_scan_us_abas(text),
-        *_scan_pl_id_cards(text),
-        *_scan_phones(text),
-    ]
-    if "sp." in text.lower():
-        for match in POLISH_ORG_PATTERN.finditer(text):
-            spans.append(Span(match.start(), match.end(), "ORGANIZATION", PRIO_PII, 1.0))
-    if policy.mask_local_usernames:
-        spans.extend(_scan_path_usernames(text))
-    return spans
+    return [span for detector in candidates(DETECTORS, text) for span in detector.scan(text, policy)]
