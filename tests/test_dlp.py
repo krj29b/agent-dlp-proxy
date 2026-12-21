@@ -6424,6 +6424,19 @@ class RegressionGateTests(unittest.TestCase):
 
 
 class BenchmarkHarnessTests(unittest.TestCase):
+    def test_scope_profile_checks_live_and_deleted_scopes(self) -> None:
+        from benchmarks.scope_profile import measure
+
+        for churn in (False, True):
+            for count in (1, 16):
+                sweep, delay = asyncio.run(measure(count, 3, churn=churn))
+                self.assertEqual((sweep["metric"], delay["metric"]), ("sweep", "callback_delay"))
+                self.assertEqual(sweep["ok"], 3)
+                self.assertGreaterEqual(delay["p50_ms"], sweep["p50_ms"])
+                self.assertFalse(delay["tail_percentiles_reliable"])
+        with self.assertRaises(ValueError):
+            asyncio.run(measure(0, 3, churn=False))
+
     def test_queue_profile_burst_and_overload(self) -> None:
         from benchmarks.queue_profile import measure
 

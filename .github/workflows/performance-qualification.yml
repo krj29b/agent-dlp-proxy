@@ -1,0 +1,45 @@
+name: Offline DLP performance qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: Measure synthetic workloads with the pinned runtime
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venvs/runtime
+          py=.venvs/runtime/bin/python
+          if [[ -x .venvs/runtime/Scripts/python.exe ]]; then
+            py=.venvs/runtime/Scripts/python.exe
+          fi
+          uv pip sync --require-hashes --only-binary :all: --strict --python "$py" constraints/dlp.txt
+          uv pip install --offline --no-deps --python "$py" -e .
+          out=.build/qualification
+          "$py" -m benchmarks.scope_profile --samples 200 --out "$out"
+          "$py" -m benchmarks.qualification --samples 100 --kib 64 --out "$out/small"
+          "$py" -m benchmarks.qualification --samples 3 --kib 2048 --out "$out/large"
+          "$py" -m benchmarks.queue_profile --samples 5 --kib 64 --out "$out/small"
+          "$py" -m benchmarks.queue_profile --samples 3 --kib 2048 --concurrency 1 8 --out "$out/large"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualification-${{ runner.os }}
+          path: .build/qualification/
+          if-no-files-found: error
