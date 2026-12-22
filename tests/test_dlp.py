@@ -629,6 +629,91 @@ class LocalScannerTests(unittest.TestCase):
             status = agent_dlp.main(args)
         return status, out.getvalue(), err.getvalue()
 
+    def test_batch_reports_every_input_without_paths_or_values(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            clean, sensitive, invalid = root / "clean", root / self.SECRET, root / "invalid"
+            clean.write_bytes(b"ordinary code")
+            sensitive.write_text(f"first line\n{self.EMAIL}\n{self.SECRET}", encoding="utf-8")
+            invalid.write_bytes(b"\xff")
+            paths = [str(p) for p in (clean, root / "missing", sensitive, invalid, clean)]
+            status, out, err = self._invoke("scan", "--json", *paths)
+            human_status, human, diagnostic = self._invoke("scan", *paths)
+            single = json.loads(self._invoke("scan", str(sensitive), "--json")[1])
+        self.assertEqual((status, err, human_status), (3, "", 3))
+        for value in (root.name, self.EMAIL, self.SECRET):
+            self.assertNotIn(value, out + human + diagnostic)
+        batch = json.loads(out)
+        self.assertEqual((batch["schema_version"], batch["status"], batch["decision"]), (2, "error", "indeterminate"))
+        self.assertEqual(batch["summary"], {"inputs_scanned": 3, "inputs_failed": 2, "findings": 2, "truncated": False})
+        items = batch["inputs"]
+        self.assertEqual([item["input_id"] for item in items], [f"input-{i}" for i in range(1, 6)])
+        self.assertEqual([item["summary"]["findings"] for item in items], [0, 0, 2, 0, 0])
+        self.assertEqual([items[i]["errors"][0]["code"] for i in (1, 3)], ["unreadable_input", "invalid_utf8"])
+        self.assertEqual(items[1]["errors"][0]["input_id"], "input-2")
+        self.assertEqual([(f["input_id"], f["line"]) for f in items[2]["findings"]], [("input-3", 2), ("input-3", 3)])
+        self.assertEqual(items[2]["detector"], single["detector"])
+        self.assertEqual(single["schema_version"], 1)
+        self.assertNotIn("input_id", single)
+        self.assertIn("input-3: Redact", human)
+        self.assertIn("input-4: invalid_utf8", diagnostic)
+        self.assertIn("Batch: indeterminate. 3 scanned, 2 failed, 2 finding(s).", human)
+
+    def test_batch_decision_and_per_file_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fixture"
+            path.write_bytes(b"clean")
+            args = ("scan", str(path), str(path), "--json")
+            status, out, _ = self._invoke(*args)
+            self.assertEqual((status, json.loads(out)["decision"]), (0, "allow"))
+            path.write_text(f"{self.EMAIL}\n{self.EMAIL}", encoding="utf-8")
+            with patch.object(local_dlp, "MAX_REPORTED_FINDINGS", 1):
+                status, out, err = self._invoke(*args)
+        batch = json.loads(out)
+        self.assertEqual((status, err, batch["status"], batch["decision"]), (1, "", "completed", "redact"))
+        self.assertEqual(batch["summary"], {"inputs_scanned": 2, "inputs_failed": 0, "findings": 4, "truncated": True})
+        self.assertEqual([len(item["findings"]) for item in batch["inputs"]], [1, 1])
+
+    def test_batch_execution_errors_take_precedence_and_continue(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fixture"
+            path.write_bytes(b"fixture")
+            missing = str(path.with_name(self.SECRET))
+            failures = [IncompleteEvaluation(self.SECRET), RuntimeError(self.SECRET), ()]
+            with patch.object(Scanner, "detect_text", side_effect=failures):
+                status, out, err = self._invoke("scan", "--json", missing, *([str(path)] * 3), missing)
+        self.assertEqual((status, err), (2, ""))
+        self.assertNotIn(self.SECRET, out)
+        batch = json.loads(out)
+        self.assertEqual(batch["decision"], "indeterminate")
+        self.assertEqual(batch["summary"]["inputs_failed"], 4)
+        self.assertEqual(batch["inputs"][3]["decision"], "allow")
+        self.assertEqual([e["code"] for item in batch["inputs"] for e in item["errors"]], [
+            "unreadable_input", "incomplete_evaluation", "internal_error", "unreadable_input",
+        ])
+
+    def test_batch_streams_and_releases_reports_before_reading_ahead(self) -> None:
+        import weakref
+
+        previous: weakref.ReferenceType[local_dlp.ScanReport] | None = None
+        emitted = 0
+
+        def emit(report: local_dlp.ScanReport, *, json_output: bool, batch_id: str) -> None:
+            nonlocal previous, emitted
+            self.assertTrue(json_output)
+            self.assertIsNone(previous() if previous else None)
+            previous = weakref.ref(report)
+            emitted += 1
+            self.assertEqual(batch_id, f"input-{emitted}")
+
+        def read(path: Path) -> str:
+            self.assertEqual(path.name, str(emitted))
+            return "clean"
+
+        with patch.object(agent_dlp, "_emit_scan", emit), patch.object(agent_dlp, "read_bounded_file", read):
+            status, _, _ = self._invoke("scan", "--json", *map(str, range(64)))
+        self.assertEqual((status, emitted), (0, 64))
+
     def test_detector_inventory_commands(self) -> None:
         self.assertIn("digit_pair", self._invoke("detectors", "list")[1])
         self.assertIn("rules_digest", self._invoke("detectors", "provenance")[1])
@@ -792,6 +877,9 @@ class LocalScannerTests(unittest.TestCase):
             except OSError:
                 self.skipTest("Creating symlinks requires local OS permissions.")
             self._assert_input_error("symlink_rejected", str(link))
+            status, out, _ = self._invoke("scan", "--json", str(link), str(source))
+            items = json.loads(out)["inputs"]
+            self.assertEqual((status, items[0]["errors"][0]["code"], items[1]["decision"]), (3, "symlink_rejected", "allow"))
 
     def test_read_failures_use_fixed_diagnostics(self) -> None:
         broken = Mock(spec=BytesIO)
@@ -853,7 +941,10 @@ class LocalScannerTests(unittest.TestCase):
                     self.assertEqual((status, out), (2, ""))
                     self.assertIn("policy", err)
                     self.assertNotIn(self.SECRET, err)
-        for argv in (["scan"], ["scan", "--stdin", self.SECRET], ["sanitize", "--stdin", "--" + self.SECRET]):
+        for argv in (
+            ["scan"], ["scan", "--stdin", self.SECRET], ["scan", "--stdin", self.SECRET, self.SECRET],
+            ["sanitize", self.SECRET, self.SECRET], ["sanitize", "--stdin", "--" + self.SECRET],
+        ):
             with redirect_stderr(err := StringIO()), redirect_stdout(out := StringIO()), self.assertRaises(SystemExit) as exc:
                 agent_dlp.main(argv)
             self.assertEqual((exc.exception.code, out.getvalue()), (2, ""))

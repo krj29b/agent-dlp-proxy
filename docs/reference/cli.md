@@ -110,16 +110,17 @@ Process ownership uses a PID and its creation time. Lifecycle commands use a che
 
 ## Scanning local files and stdin
 
-`agent-dlp scan` reports detections in a single UTF-8 file or on stdin. `agent-dlp sanitize` writes UTF-8 text with detected spans replaced by markers such as `[REDACTED:EMAIL_ADDRESS]`. Both commands work with the stack stopped and use the local DLP policy without requiring a CA or proxy.
+`agent-dlp scan` reports detections in one or more UTF-8 files or on stdin. `agent-dlp sanitize` writes UTF-8 text with detected spans replaced by markers such as `[REDACTED:EMAIL_ADDRESS]`. Both commands work with the stack stopped and use the local DLP policy without requiring a CA or proxy.
 
 ```bash
 agent-dlp scan --json config.py
+agent-dlp scan --json config.py settings.py deployment.yaml
 agent-dlp scan --stdin < input.txt
 agent-dlp --dlp-policy-file team-policy.toml sanitize input.txt > sanitized.txt
 agent-dlp sanitize -- --leading-dash.txt
 ```
 
-Use one file path or `--stdin`. Input is limited to 8 MiB and must be strict UTF-8. An optional UTF-8 BOM is removed. File input must be a regular file. Final-component symlinks, Windows reparse points, and input containing NUL bytes are rejected. Sanitization preserves other text and line endings, and the command never rewrites the input file.
+Use explicit paths or `--stdin`, never both. Sanitization accepts only one input. Each input is limited to 8 MiB and must be strict UTF-8. An optional UTF-8 BOM is removed. File input must be a regular file. Final-component symlinks, Windows reparse points, and input containing NUL bytes are rejected. Sanitization preserves other text and line endings, and the command never rewrites the input file.
 
 Policy selection uses `--dlp-policy-file` (relative to the working directory), then `DLP_POLICY_FILE`, then the optional `dlp_policy_file` key under `[paths]` in the selected runtime TOML. That key is used by the local commands. Relative paths from the environment or TOML resolve from the checkout root. Select the runtime TOML with `--config-file` or `DLP_CONFIG_FILE`; the default is the checkout's optional `agent-dlp.toml`. When there is no policy override, the commands use the optional checkout policy and built-in defaults described above. The optional prose NER profile is excluded from the supported release; see the [dependency audit](../security/dependency-audit.md).
 
@@ -129,6 +130,16 @@ Policy selection uses `--dlp-policy-file` (relative to the working directory), t
 | `1` | Scan found data to redact. Reserved for a future policy block in `sanitize`. |
 | `2` | Usage, configuration, policy, or execution error. |
 | `3` | Input cannot be read, is unsupported, or exceeds the size limit. |
+
+### Multiple files
+
+With two or more paths, `scan` reads each file in argument order, including repeated paths. It continues after a rejected input or scan failure. Match `input-1`, `input-2` and subsequent IDs to the original argument list. Text output labels each result and ends with batch totals. Input diagnostics go to stderr.
+
+`scan --json` streams a single schema v2 object to stdout. Its `inputs` array contains a schema v1 report for each file with an additional `input_id` field, including for clean files. Each report has its own 10,000-finding display limit. The top-level `summary` totals `inputs_scanned`, `inputs_failed` and all `findings` across files. Its `truncated` flag is true if any report omitted findings.
+
+The final `status` and `decision` describe the whole batch. Any failure yields `error` and `indeterminate`. Execution errors (exit 2) take precedence over input errors (exit 3). Otherwise the status is `completed` and the decision is `redact` (exit 1) if any file has findings or `allow` (exit 0) if all are clean. Consumers should check the exit code and parse the complete document before acting. An interrupted write can leave partial JSON.
+
+### Single file or stdin
 
 `scan --json` writes a single schema v1 report for a completed scan or a scan-time error. Usage and policy-loading errors write a diagnostic to stderr. Here is a report for one detection on line 2.
 
