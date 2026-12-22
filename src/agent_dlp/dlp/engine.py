@@ -20,7 +20,7 @@ from agent_dlp.dlp.encoded import (
 from agent_dlp.dlp.pii import scan_pii
 from agent_dlp.dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
 from agent_dlp.dlp.provenance import (
-    ActiveEvaluationStatus, DetectorProvenance, EvaluationStatus, LayerName, detector_provenance,
+    LAYER_NAMES, ActiveEvaluationStatus, DetectorProvenance, EvaluationStatus, LayerName, detector_provenance,
 )
 from agent_dlp.dlp.secrets import scan_secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, resolve_spans
@@ -595,7 +595,7 @@ class Scanner:
         self._cache_peak_bytes = 0
         self._cache_hits = 0
         self._cache_misses = 0
-        self._scans_executed = False
+        self._completed_layers: set[LayerName] = set()
         self._deny_patterns, self._domain_pattern = compile_policy_patterns(self.policy)
         self._encoded_policy: EncodedPolicyMatcher = (
             compile_encoded_policy(self.policy) if self.policy.scan_encoded_values else EncodedPolicyMatcher()
@@ -753,7 +753,7 @@ class Scanner:
             self._cache_hits = 0
             self._cache_misses = 0
             self._cache_peak_bytes = self._cache_bytes
-            self._scans_executed = False
+            self._completed_layers.clear()
 
     def detector_provenance(
         self,
@@ -764,12 +764,14 @@ class Scanner:
         incomplete_layers: tuple[LayerName, ...] = (),
     ) -> DetectorProvenance:
         """Return built-in detector-set identity and execution layer provenance."""
-        with self.lock:
-            has_executed = self._scans_executed if executed is None else executed
+        if executed is None and executed_layers is None:
+            with self.lock:
+                executed_layers = tuple(name for name in LAYER_NAMES if name in self._completed_layers)
         return detector_provenance(
             prose_ner_enabled=self.prose_ner is not None,
             scan_encoded_values=self.policy.scan_encoded_values,
-            executed=has_executed,
+            models=self.prose_ner.identities if self.prose_ner is not None else (),
+            executed=bool(executed),
             executed_layers=executed_layers,
             evaluation_status=evaluation_status,
             incomplete_layers=incomplete_layers,
@@ -877,8 +879,6 @@ class Scanner:
         skip_encoded: bool = False,
     ) -> DetectionEvaluation:
         """Evaluate ``text`` across configured layers and report explicit completeness status."""
-        with self.lock:
-            self._scans_executed = True
         spans = (
             [Span(m.start(), m.end(), "LITERAL", PRIO_LITERAL, 1.0) for m in TOKEN.finditer(text)]
             if include_literals and "[REDACTED_" in text
@@ -901,6 +901,8 @@ class Scanner:
                 "encoded", enc_spans, enc_status,
                 spans=spans, executed=executed, incomplete=incomplete, status=status,
             )
+        with self.lock:
+            self._completed_layers.update(executed)
         resolved = tuple(resolve_spans(text, spans, self.policy.allow_terms))
         return DetectionEvaluation(resolved, status, tuple(executed), tuple(incomplete))
 

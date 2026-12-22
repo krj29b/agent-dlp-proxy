@@ -29,7 +29,8 @@ from urllib.request import ProxyHandler, build_opener
 
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
-from agent_dlp.dlp.provenance import EVALUATION_STATUSES, LAYER_NAMES, detector_provenance
+from agent_dlp.dlp.identity import SCHEMA_VERSION as DETECTOR_SCHEMA_VERSION, encoded_identity_fields
+from agent_dlp.dlp.provenance import EVALUATION_STATUSES, LAYER_NAMES, ModelIdentity, detector_provenance
 from agent_dlp.dlp.usage import usage_by_model, usage_counts
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from agent_dlp.proxy.session import SCOPE_ID_RE, clear_sessions
@@ -1020,7 +1021,6 @@ DLP_RECORDS: dict[str, dict[str, Any]] = {
         "span_cache": {**dict.fromkeys(("hits", "misses", "entries", "capacity"), int), "hit_rate_pct": float},
     },
     "policy": {
-        "fingerprint_prefix": str,
         **dict.fromkeys(("deny_terms_count", "internal_domains_count", "allow_terms_count"), int),
         **dict.fromkeys(("mask_local_usernames", "mask_private_ips", "prose_ner_enabled"), bool),
     },
@@ -1099,6 +1099,44 @@ def _valid_layer_list(value: object) -> list[str]:
     return list(value)
 
 
+def _hex_digest(value: Any, length: int = 64) -> str:
+    if not isinstance(value, str) or len(value) != length or not re.fullmatch(r"[a-f0-9]+", value):
+        raise ValueError
+    return value
+
+
+def _project_model(value: Any) -> dict[str, str | None]:
+    if not isinstance(value, dict):
+        raise ValueError
+    language, backend = value.get("language"), value.get("backend")
+    if language not in ("en", "pl") or backend not in ("torch", "onnx"):
+        raise ValueError
+    revision, digest = value.get("revision"), value.get("model_digest")
+    return ModelIdentity(
+        language, backend, _hex_digest(revision, 40) if revision is not None else None,
+        _hex_digest(digest) if digest is not None else None,
+    ).to_dict()
+
+
+def _project_identity(detector: Mapping[str, Any]) -> dict[str, Any]:
+    schema = _project_stat(detector.get("schema_version", 1), int)
+    if schema == 1:
+        return {}
+    count = _project_stat(detector.get("detector_count"), int)
+    if schema != DETECTOR_SCHEMA_VERSION or count < 1:
+        raise ValueError
+    result: dict[str, Any] = {"schema_version": schema, "detector_count": count}
+    for key in ("rules_digest", "implementation_digest", "detector_digest"):
+        result[key] = _hex_digest(detector.get(key))
+    result.update(encoded_identity_fields(detector))
+    if "models" in detector:
+        models = detector["models"]
+        if not isinstance(models, list) or len(models) > 2:
+            raise ValueError
+        result["models"] = [_project_model(model) for model in models]
+    return result
+
+
 def _project_detector(detector: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and normalize detector-set identity and execution provenance."""
     version = _project_stat(detector.get("version"), str)
@@ -1108,6 +1146,7 @@ def _project_detector(detector: Mapping[str, Any]) -> dict[str, Any]:
     if status not in EVALUATION_STATUSES:
         raise ValueError
     projected: dict[str, Any] = {
+        **_project_identity(detector),
         "version": version,
         "digest": digest,
         "digest_prefix": digest_prefix,
@@ -1177,7 +1216,7 @@ def _dlp_summary(data: dict[str, Any]) -> str:
         fields.append(f"in-flight {data['in_flight']}")
     if policy := data["policy"]:
         fields.append(
-            f"policy {policy['fingerprint_prefix']}: {policy['deny_terms_count']} deny, "
+            f"policy {policy['deny_terms_count']} deny, "
             f"{policy['internal_domains_count']} domains, {policy['allow_terms_count']} allow"
         )
     return f"DLP ({' | '.join(fields)})" if fields else "DLP"

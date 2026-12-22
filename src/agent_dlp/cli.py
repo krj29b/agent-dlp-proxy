@@ -25,6 +25,7 @@ from typing import Any, Never
 from uuid import uuid4
 
 from agent_dlp.dlp.engine import Scanner
+from agent_dlp.detectors import add_detector_commands, run_detectors
 from agent_dlp.dlp.local import (
     ScanReport, UnsupportedInputError, error_report, format_scan_report, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
@@ -172,6 +173,7 @@ def _parser() -> argparse.ArgumentParser:
     _add_local_arguments(scan)
     scan.add_argument("--json", action="store_true", help="Print a versioned JSON report")
     _add_local_arguments(commands.add_parser("sanitize", help="Write redacted UTF-8 text to standard output"))
+    add_detector_commands(commands)
     _add_hook_commands(commands)
     return parser
 
@@ -857,6 +859,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("a command is required")
     if args.dlp_policy_file is not None:
         parser.error("--dlp-policy-file requires scan or sanitize")
+    if args.command == "detectors":
+        return run_detectors(args)
     return _run_stack(args, parser)
 
 

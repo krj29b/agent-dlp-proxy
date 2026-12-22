@@ -1,11 +1,13 @@
 """Layer 4 (optional): Prose-only direct Transformers/ONNX NER without Presidio or llm-guard."""
 
+import hashlib
 import importlib
 from pathlib import Path
 import re
 from typing import Any
 
 from agent_dlp.dlp.policy import ProseNerConfig
+from agent_dlp.dlp.provenance import ModelIdentity
 from agent_dlp.dlp.types import PRIO_PROSE, Span
 
 
@@ -212,6 +214,45 @@ def _span_from_pred(pred: dict, chunk: str, offset: int, threshold: float) -> Sp
     return Span(offset + trim_start, offset + trim_start + len(snippet), kind, PRIO_PROSE, score)
 
 
+def _artifact_digest(path: Path) -> str | None:
+    try:
+        if path.is_file():
+            with path.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        return None
+    return None
+
+
+def _model_identity(language: str, pipe: Any, *, onnx: bool, pinned: str | None) -> ModelIdentity:
+    """Hash a known local weight file once. Never fetch metadata or export paths."""
+    model = pipe.model
+    revision = getattr(getattr(model, "config", None), "_commit_hash", None)
+    if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        revision = pinned
+    digest = None
+    if onnx:
+        path = getattr(model, "model_path", None)
+        if isinstance(path, (str, Path)):
+            digest = _artifact_digest(Path(path))
+    elif pinned and revision == pinned:
+        digest = _cached_weights(language, pinned)
+    return ModelIdentity(language, "onnx" if onnx else "torch", revision, digest)
+
+
+def _cached_weights(language: str, revision: str) -> str | None:
+    """Only identify unambiguous single-file default models at their pinned revision."""
+    hub = _optional_import("huggingface_hub")
+    repo = DEFAULT_EN_MODEL if language == "en" else DEFAULT_PL_MODEL
+    files = ("model.safetensors",) if language == "pl" else ("model.safetensors", "pytorch_model.bin")
+    try:
+        paths = [hub.try_to_load_from_cache(repo, name, revision=revision) for name in files]
+    except (OSError, ValueError):
+        return None
+    known = [Path(path) for path in paths if isinstance(path, str)]
+    return _artifact_digest(known[0]) if len(known) == 1 else None
+
+
 class ProseNerScanner:
     """Optional direct-transformers NER restricted to non-code prose and PERSON/ORG/LOC."""
 
@@ -220,6 +261,12 @@ class ProseNerScanner:
         self.threshold = config.threshold
         self.english = _load_english_pipeline(config, local_files_only=local_files_only)
         self.polish = _load_polish_pipeline(config, local_files_only=local_files_only)
+        self.identities: tuple[ModelIdentity, ...] = (
+            _model_identity("en", self.english, onnx=config.use_onnx and not config.english_model,
+                            pinned=None if config.english_model else DEFAULT_EN_REVISION),
+            _model_identity("pl", self.polish, onnx=False,
+                            pinned=None if config.polish_model else DEFAULT_PL_REVISION),
+        )
 
     def _run_pipeline(self, pipe, segment: str, base_offset: int) -> list[Span]:
         """Run a token-classification pipeline over chunked prose and collect spans."""

@@ -676,7 +676,7 @@ def scan_encoded(
     return spans
 
 
-def detector_spec() -> dict[str, Any]:
+def detector_spec(*, extended: bool = False) -> dict[str, Any]:
     """Return a deterministic descriptor of built-in encoded-value patterns and bounds."""
     patterns = {
         "b64_candidate": B64_CANDIDATE_RE,
@@ -685,7 +685,16 @@ def detector_spec() -> dict[str, Any]:
         "hex_only": HEX_ONLY_RE,
         "data_uri_binary": DATA_URI_BINARY_RE,
     }
+    # Keep the original RFC-008 specification byte-compatible with legacy reports.
+    limits: dict[str, int] = {}
+    if extended:
+        patterns.update(b64_char=_B64_CHAR_RE, hex_char=_HEX_CHAR_RE,
+                        data_uri_payload=_DATA_URI_PAYLOAD_RE, pct_escape=_PCT_ESCAPE_RE)
+        limits.update(prefix_decode_b64_chars=PREFIX_DECODE_B64_CHARS,
+                      prefix_decode_hex_chars=PREFIX_DECODE_HEX_CHARS,
+                      max_slash_retries=MAX_SLASH_RETRIES, max_multiline_lines=MAX_MULTILINE_LINES)
     return {
+        **limits,
         "min_base64_candidate_len": MIN_BASE64_CANDIDATE_LEN,
         "min_hex_candidate_len": MIN_HEX_CANDIDATE_LEN,
         "max_encoded_candidate_bytes": MAX_ENCODED_CANDIDATE_BYTES,

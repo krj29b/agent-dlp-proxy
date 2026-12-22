@@ -13,6 +13,7 @@ import tracemalloc
 from typing import Any
 
 from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.identity import detector_identity
 from agent_dlp.dlp.policy import Policy
 from agent_dlp.dlp.sse import MAX_BODY, dump, restore_json
 from agent_dlp.dlp.types import resolve_spans
@@ -108,6 +109,7 @@ def distribution(metric: str, values: list[float]) -> Row:
 
 def save(folder: Path, suite: str, rows: list[Row]) -> None:
     meta = {
+        "detector": detector_identity().to_dict(),
         "schema_version": 1, "suite": suite, "commit": _git_head_sha(),
         "platform": platform.platform(), "machine": platform.machine(),
         "python": platform.python_version(), "logical_cpus": os.cpu_count(),

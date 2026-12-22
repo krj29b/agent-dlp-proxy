@@ -223,6 +223,16 @@ def _diff_restoration(before: Mapping[str, Any] | None, after: Mapping[str, Any]
     }
 
 
+def _detector_changed(before: Any, after: Any) -> bool | None:
+    """Compare like identities only. Missing or mixed-schema endpoints are inconclusive."""
+    if not isinstance(before, Mapping) or not isinstance(after, Mapping):
+        return None
+    key = "detector_digest" if "detector_digest" in before or "detector_digest" in after else "digest"
+    if not before.get(key) or not after.get(key):
+        return None
+    return before[key] != after[key]
+
+
 def _diff_dlp(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Compute session deltas between two DLP statistics snapshots."""
     if not isinstance(after, Mapping):
@@ -256,6 +266,7 @@ def _diff_dlp(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None)
         ),
         "policy": after.get("policy"),
         "detector": after.get("detector"),
+        "detector_changed": _detector_changed(prev.get("detector"), after.get("detector")),
         "vault_snapshot": after.get("vault"),
         "scan_latency_ms": curr_perf.get("scan_latency_ms"),
         "span_cache_snapshot": curr_perf.get("span_cache"),
