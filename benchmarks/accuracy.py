@@ -16,6 +16,7 @@ from statistics import fmean
 from typing import TypedDict
 
 from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.identity import detector_identity
 from agent_dlp.dlp.policy import Policy
 from agent_dlp.dlp.sse import restore_json
 from agent_dlp.dlp.types import TOKEN
@@ -492,6 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     suites = run_accuracy()
     passed = all(_passed(row) for row in suites["regression"].fixtures)
     report = {
+        "detector": detector_identity().to_dict(),
         "schema_version": SCHEMA_VERSION,
         "prose_ner": "disabled",
         "regression_passed": passed,

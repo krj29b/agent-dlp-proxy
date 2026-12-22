@@ -629,6 +629,39 @@ class LocalScannerTests(unittest.TestCase):
             status = agent_dlp.main(args)
         return status, out.getvalue(), err.getvalue()
 
+    def test_detector_inventory_commands(self) -> None:
+        self.assertIn("digit_pair", self._invoke("detectors", "list")[1])
+        self.assertIn("rules_digest", self._invoke("detectors", "provenance")[1])
+        with patch("agent_dlp.detectors.load_policy") as loader:
+            baseline = json.loads(self._invoke("detectors", "provenance", "--json")[1])
+            loader.assert_not_called()
+            self.assertNotIn("policy_fingerprint", baseline)
+            policy = Policy(internal_domains=("private.invalid",))
+            loader.return_value = policy
+            output = self._invoke("detectors", "provenance", "--json", "--include-policy")[1]
+            self.assertEqual(json.loads(output)["policy_fingerprint"], policy.fingerprint())
+            self.assertNotIn("private.invalid", output)
+        with tempfile.TemporaryDirectory() as folder:
+            previous = Path(folder) / "previous.json"
+            current = Path(folder) / "current.json"
+            previous.write_text(json.dumps(baseline), encoding="utf-8")
+            current.write_text(output, encoding="utf-8")
+            command = ("detectors", "compare", str(previous), str(current), "--json")
+            self.assertFalse(any(json.loads(self._invoke(*command)[1]).values()))
+            baseline["groups"][0]["rules_digest"] = "0" * 64
+            baseline["groups"].reverse()
+            current.write_text(json.dumps(baseline), encoding="utf-8")
+            diff = json.loads(self._invoke(*command)[1])
+            self.assertEqual(diff["rules_modified"], ["pem"])
+            self.assertTrue(diff["order_changed"])
+            self.assertTrue(diff["rules_changed"])
+            self.assertTrue(diff["implementation_changed"])
+            current.write_text("invalid private fixture", encoding="utf-8")
+            code, out, err = self._invoke(*command)
+            self.assertEqual((code, out), (2, ""))
+            self.assertNotIn("private", err)
+            self.assertNotIn(folder, err)
+
     def test_detector_parity_overlap_and_literal_protection(self) -> None:
         scanner = Scanner(Policy(deny_terms=(("PROJECT", "Project Canary"), ("DUPLICATE", self.SECRET))))
         text = f"żółć\r\n{self.SECRET}\n{self.EMAIL} Project Canary\r\n{self.LITERAL}"
@@ -2950,7 +2983,7 @@ class DlpHookTests(unittest.TestCase):
             addon.running()
             baseline = json.loads(addon.stats.path.read_bytes())
             self.assertEqual(baseline["schema_version"], 2)
-            self.assertEqual(len(baseline["policy"]["fingerprint_prefix"]), 12)
+            self.assertNotIn("fingerprint_prefix", baseline["policy"])
             self.assertEqual(baseline["requests"], 0)
             self.assertEqual(baseline["vault"]["minted_total"], 0)
             cache = baseline["performance"]["span_cache"]
@@ -6272,6 +6305,8 @@ class PolicyLoadingTests(unittest.TestCase):
             cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=root)
             live = stack.stats_report(config=cfg)
             self.assertEqual(live["detector"]["digest_prefix"], digest[:12])
+            self.assertEqual(live["detector"]["detector_digest"], serialized["detector"]["detector_digest"])
+            self.assertNotIn(custom_policy.fingerprint()[:12], json.dumps(live))
             self.assertEqual(live["detector"]["executed_layers"], [])
             self.assertEqual(live["dlp"]["detector"], live["detector"])
             diff = _diff_dlp(None, live["dlp"])
@@ -6823,6 +6858,158 @@ class DetectorAccuracyTests(unittest.TestCase):
         self.assertIn("Overlapping spans", markdown)
 
 
+class DetectorIdentityTests(unittest.TestCase):
+    def test_identity_golden_and_order(self) -> None:
+        from agent_dlp.dlp.identity import aggregate, detector_identity, inventory
+
+        identity = detector_identity()
+        self.assertEqual(detector_set_digest(), "0d2a2233c7798fd8576e94980dd4a5087871843f4799b35d48b0fe2511bdefa9")
+        self.assertEqual(identity.detector_digest, "c28caf11446a08238daeb6016f5f1b2e8b87387973c8b899b5369215dc10f469")
+        self.assertEqual(identity.detector_count, 20)
+        swapped = aggregate(inventory()[::-1])
+        self.assertEqual(identity.rules_digest, swapped.rules_digest)
+        self.assertNotEqual(identity.implementation_digest, swapped.implementation_digest)
+        self.assertNotEqual(identity.detector_digest, swapped.detector_digest)
+        with patch("agent_dlp.dlp.identity.canonical_digest", side_effect=AssertionError):
+            data = detector_provenance().to_dict()
+        self.assertEqual(data["schema_version"], 2)
+        self.assertEqual(data["detector_digest"], identity.detector_digest)
+        self.assertLess(len(json.dumps(identity.to_dict())), 1024)
+
+    def test_encoded_layer_identity_and_limits(self) -> None:
+        from agent_dlp.dlp import encoded, identity
+        from agent_dlp.detectors import _compare, _export
+
+        original = _export()
+        groups = identity.inventory()
+        with patch.object(encoded, "MAX_DECODED_BYTES_PER_REQUEST", 123):
+            changed = identity.aggregate(groups).to_dict()
+        diff = _compare(original, {**original, **changed})
+        self.assertTrue(diff["encoded_rules_changed"])
+        self.assertTrue(diff["rules_changed"])
+        self.assertFalse(diff["implementation_changed"])
+        self.assertFalse(diff["rules_modified"])
+        with patch.object(identity, "ENCODED_REVISION", 2):
+            changed = identity.aggregate(groups).to_dict()
+        diff = _compare(original, {**original, **changed})
+        self.assertTrue(diff["encoded_revision_changed"])
+        self.assertTrue(diff["implementation_changed"])
+        self.assertFalse(diff["rules_changed"])
+        with patch.object(encoded, "MAX_MULTILINE_LINES", 100):
+            self.assertNotEqual(identity.aggregate(groups).encoded_rules_digest, original["encoded_rules_digest"])
+
+    def test_encoded_execution_and_projection(self) -> None:
+        active = Scanner(Policy(scan_encoded_values=True))
+        idle = active.detector_provenance().to_dict()
+        default = Scanner(Policy()).detector_provenance().to_dict()
+        self.assertEqual(default["detector_digest"], idle["detector_digest"])
+        self.assertNotIn("encoded", default["enabled_layers"])
+        self.assertIn("encoded", idle["enabled_layers"])
+        active.evaluate_text("clean", skip_encoded=True)
+        self.assertNotIn("encoded", active.detector_provenance().executed_layers)
+        result = active.evaluate_text("clean")
+        self.assertIn("encoded", result.executed_layers)
+        self.assertEqual(active.detector_provenance().executed_layers, result.executed_layers)
+        active.reset_metrics()
+        self.assertEqual(active.detector_provenance().executed_layers, ())
+        self.assertEqual(stack._project_detector(idle), idle)
+        for key in ("encoded_rules_digest", "encoded_revision"):
+            with self.assertRaises(ValueError):
+                stack._project_detector({**idle, key: 0})
+
+    def test_rule_and_shared_dependencies(self) -> None:
+        from agent_dlp.dlp import identity, pii, secrets
+
+        spec = pii.detector_spec()
+        original = {group.id: group for group in identity.inventory()}
+        spec["iban_lengths"]["PL"] += 1
+        changed = [g.id for g in pii.DETECTORS if identity.group_identity("pii", g, spec) != original[g.id]]
+        self.assertEqual(changed, ["iban"])
+        spec = secrets.detector_spec()
+        spec["non_secret_literals"].append("synthetic")
+        changed = [g.id for g in secrets.DETECTORS if identity.group_identity("secrets", g, spec) != original[g.id]]
+        self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign"])
+        group = secrets.DETECTORS[0]
+        updated = identity.group_identity("secrets", replace(group, validator_revision=2), spec)
+        self.assertEqual(updated.rules_digest, original[group.id].rules_digest)
+        self.assertNotEqual(updated.implementation_digest, original[group.id].implementation_digest)
+
+    def test_dependency_inventory_and_patterns(self) -> None:
+        from agent_dlp.dlp import identity, pii, secrets
+
+        for layer in (pii, secrets):
+            spec = layer.detector_spec()
+            registered = {name for group in layer.DETECTORS for name, _ in group.patterns}
+            declared = {name for group in layer.DETECTORS for name in group.constants}
+            self.assertEqual(registered | declared, set(spec["patterns"]) | (set(spec) - {"patterns"}))
+        spec = pii.detector_spec()
+        group = pii.DETECTORS[0]
+        before = identity.group_identity("pii", group, spec)
+        spec["patterns"]["ipv4"][0] += "fixture"
+        after = identity.group_identity("pii", group, spec)
+        self.assertNotEqual(before.rules_digest, after.rules_digest)
+        self.assertEqual(before.implementation_digest, after.implementation_digest)
+
+    def test_registry_validation_and_revision(self) -> None:
+        from agent_dlp.dlp import identity, pii
+
+        group = pii.DETECTORS[0]
+        assert group.prefilter is not None
+        guard = replace(group.prefilter, revision=2)
+        updated = replace(group, prefilter=guard)
+        spec = pii.detector_spec()
+        old = identity.group_identity("pii", group, spec)
+        new = identity.group_identity("pii", updated, spec)
+        self.assertEqual(old.rules_digest, new.rules_digest)
+        self.assertNotEqual(old.implementation_digest, new.implementation_digest)
+        for invalid in (
+            group, replace(group, id="bad", categories=()), replace(group, id="bad", validator_revision=0),
+            replace(group, id="bad", prefilter=guard),
+        ):
+            with self.assertRaises(ValueError):
+                identity._validate_groups((group, invalid))
+
+    def test_old_reports_and_changed_identity(self) -> None:
+        from agent_dlp.dlp.identity import detector_identity
+        from agent_dlp.stack.report import _detector_changed
+
+        data = detector_provenance(executed=True).to_dict()
+        legacy = {key: value for key, value in data.items() if key not in detector_identity().to_dict()}
+        self.assertEqual(stack._project_detector(legacy), legacy)
+        self.assertEqual(stack._project_detector(data), data)
+        self.assertIsNone(_detector_changed(legacy, data))
+        self.assertFalse(_detector_changed(legacy, legacy))
+        self.assertTrue(_detector_changed(data, {**data, "detector_digest": "0" * 64}))
+        for invalid in ({"schema_version": 3}, {"rules_digest": "bad"}, {"models": [{"language": "bad"}]}):
+            with self.assertRaises(ValueError):
+                stack._project_detector({**data, **invalid})
+
+    def test_optional_model_metadata_is_local_and_cached(self) -> None:
+        from agent_dlp.dlp import prose
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "fixture.onnx"
+            path.write_bytes(b"synthetic model")
+            english = SimpleNamespace(model=SimpleNamespace(model_path=path))
+            polish = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(_commit_hash="private/path")))
+            with (
+                patch.object(prose, "_load_english_pipeline", return_value=english),
+                patch.object(prose, "_load_polish_pipeline", return_value=polish),
+            ):
+                config = ProseNerConfig(enabled=True, use_onnx=True, polish_model="private/path")
+                scanner = Scanner(Policy(prose_ner=config, scan_encoded_values=True))
+                evaluation = scanner.evaluate_text("")
+                self.assertEqual(evaluation.executed_layers, scanner.detector_provenance().enabled_layers)
+            with patch.object(prose, "_artifact_digest", side_effect=AssertionError):
+                data = scanner.detector_provenance().to_dict()
+            self.assertEqual(stack._project_detector(data), data)
+            self.assertEqual(data["models"][0]["identity_status"], "hashed")
+            self.assertEqual(data["models"][1]["identity_status"], "unverified")
+            self.assertNotIn("private/path", json.dumps(data))
+            self.assertNotIn(path.name, json.dumps(data))
+            self.assertNotIn("models", detector_provenance().to_dict())
+
+
 class DetectorConformanceTests(unittest.TestCase):
     def test_registry_order_and_conformance_coverage(self) -> None:
         from agent_dlp.dlp import pii, secrets
@@ -6840,15 +7027,15 @@ class DetectorConformanceTests(unittest.TestCase):
         negatives = [case.text for case in cases if case.id.startswith("control.clean_")]
         self.assertTrue(negatives)
 
-        def check(name: str, scan: Callable[[str], list[Span]]) -> None:
+        def check(name: str, categories: tuple[str, ...], scan: Callable[[str], list[Span]]) -> None:
             with self.subTest(detector=name):
-                self.assertTrue(any(scan(text) for text in positives))
+                self.assertEqual({span.kind for text in positives for span in scan(text)}, set(categories))
                 self.assertFalse(any(scan(text) for text in negatives))
 
         for secret in secrets.DETECTORS:
-            check(secret.id, secret.scan)
+            check(secret.id, secret.categories, secret.scan)
         for rule in pii.DETECTORS:
-            check(rule.id, lambda text, scan=rule.scan: scan(text, Policy()))
+            check(rule.id, rule.categories, lambda text, scan=rule.scan: scan(text, Policy()))
 
     def test_prefilters_skip_impossible_groups_on_clean_code(self) -> None:
         from agent_dlp.dlp import pii, secrets
@@ -8888,6 +9075,9 @@ class EncodedScanningTests(unittest.TestCase):
             self.assertEqual(rep.errors[0].code, "incomplete_evaluation")
             assert rep.detector is not None
             self.assertEqual(rep.detector.incomplete_layers, ("encoded",))
+            projected = stack._project_detector(rep.detector.to_dict())
+            self.assertEqual(projected["incomplete_layers"], ["encoded"])
+            self.assertNotIn("encoded", projected["executed_layers"])
             self.assertIsNone(sanitize_text_input(scanner, exhaust_text).output)
 
             # Runtime hooks fail closed on encoded budget exhaustion in enforce mode.
@@ -9009,7 +9199,7 @@ def main(argv: list[str] | None = None) -> int:
         classes.extend((
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, EncodedScanningTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
-            TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, DetectorConformanceTests,
+            TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, DetectorIdentityTests, DetectorConformanceTests,
             QualityGateTests, RepositoryToolTests,
             SessionReportTests, SkillPackageTests, EvalReportTests, SessionAnalysisTests, CodexCompletionTests,
             RuntimeHooksTests,

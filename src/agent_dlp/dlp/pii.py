@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from agent_dlp.dlp.policy import Policy
-from agent_dlp.dlp.registry import Detector, candidates, pattern_spec
+from agent_dlp.dlp.registry import Detector, Prefilter, candidates, pattern_spec
 from agent_dlp.dlp.types import PRIO_PII, Span
 
 
@@ -400,53 +400,96 @@ def _has_digit_pair(text: str) -> bool:
     return _DIGIT_PAIR.search(text) is not None
 
 
+_DIGITS = Prefilter("digit_pair", 1, _has_digit_pair)
+_PERIOD = Prefilter("period", 1, lambda text: "." in text)
+
 DETECTORS: tuple[Detector[[str, Policy]], ...] = (
     Detector(
         "ipv4", lambda text, policy: _scan_ipv4(text, mask_private=policy.mask_private_ips),
         (("ipv4", IPV4_PATTERN),),
-        prefilter=lambda text: "." in text,
+        categories=("IP_ADDRESS",),
+        constants=("ipv4_ignored_nets", "version_prefix_ops"),
+        prefilter=_PERIOD,
     ),
     Detector(
         "ipv6", lambda text, policy: _scan_ipv6(text, mask_private=policy.mask_private_ips),
         (("ipv6", IPV6_PATTERN),),
+        categories=("IP_ADDRESS",),
+        constants=("ipv6_doc_net", "ipv6_two_colon_prefixes"),
     ),
-    Detector("email", lambda text, _: _scan_emails(text), (("email", EMAIL_PATTERN),)),
-    Detector("iban", lambda text, _: _scan_ibans(text), (("iban", IBAN_PATTERN),), prefilter=_has_digit_pair),
-    Detector("cc", lambda text, _: _scan_cards(text), (("cc", CC_PATTERN),), prefilter=_has_digit_pair),
-    Detector("pesel", lambda text, _: _scan_pesels(text), (("pesel", PESEL_PATTERN),), prefilter=_has_digit_pair),
+    Detector(
+        "email", lambda text, _: _scan_emails(text),
+        (("email", EMAIL_PATTERN),),
+        categories=("EMAIL_ADDRESS",),
+        constants=("ignored_email_domains", "image_tlds"),
+    ),
+    Detector(
+        "iban", lambda text, _: _scan_ibans(text),
+        (("iban", IBAN_PATTERN),),
+        categories=("IBAN_CODE",),
+        constants=("iban_lengths",),
+        prefilter=_DIGITS,
+    ),
+    Detector(
+        "cc", lambda text, _: _scan_cards(text),
+        (("cc", CC_PATTERN),),
+        categories=("CREDIT_CARD",),
+        prefilter=_DIGITS,
+    ),
+    Detector(
+        "pesel", lambda text, _: _scan_pesels(text),
+        (("pesel", PESEL_PATTERN),),
+        categories=("PESEL",),
+        prefilter=_DIGITS,
+    ),
     Detector(
         "nip", lambda text, _: _scan_nips(text),
         (("nip", NIP_PATTERN), ("nip_context", NIP_CONTEXT)),
-        prefilter=_has_digit_pair,
+        categories=("NIP",),
+        prefilter=_DIGITS,
     ),
     Detector(
         "us_ssn", lambda text, _: _scan_us_ssns(text),
         (("us_ssn", US_SSN_PATTERN), ("us_itin_context", US_ITIN_CONTEXT)),
-        prefilter=_has_digit_pair,
+        categories=("US_SSN", "US_ITIN"),
+        constants=("us_itin_groups",),
+        prefilter=_DIGITS,
     ),
     Detector(
         "us_ein", lambda text, _: _scan_us_eins(text),
         (("us_ein", US_EIN_PATTERN), ("us_ein_context", US_EIN_CONTEXT)),
-        prefilter=_has_digit_pair,
+        categories=("US_EIN",),
+        constants=("us_ein_prefixes",),
+        prefilter=_DIGITS,
     ),
     Detector(
         "us_aba", lambda text, _: _scan_us_abas(text),
         (("us_aba", US_ABA_PATTERN), ("us_aba_context", US_ABA_CONTEXT)),
-        prefilter=_has_digit_pair,
+        categories=("US_ABA_ROUTING",),
+        constants=("us_aba_prefixes",),
+        prefilter=_DIGITS,
     ),
     Detector(
         "pl_id_card", lambda text, _: _scan_pl_id_cards(text),
         (("pl_id_card", PL_ID_CARD_PATTERN), ("pl_id_card_context", PL_ID_CARD_CONTEXT)),
-        prefilter=_has_digit_pair,
+        categories=("PL_ID_CARD",),
+        prefilter=_DIGITS,
     ),
     Detector(
         "phone", lambda text, _: _scan_phones(text),
         (("intl_phone", INTL_PHONE_PATTERN), ("local_phone", LOCAL_PHONE_PATTERN), ("phone_context", PHONE_CONTEXT)),
-        prefilter=_has_digit_pair,
+        categories=("PHONE_NUMBER",),
+        prefilter=_DIGITS,
     ),
-    Detector("polish_org", lambda text, _: _scan_organizations(text), (("polish_org", POLISH_ORG_PATTERN),)),
+    Detector(
+        "polish_org", lambda text, _: _scan_organizations(text),
+        (("polish_org", POLISH_ORG_PATTERN),),
+        categories=("ORGANIZATION",),
+    ),
     Detector(
         "path_user", lambda text, policy: _scan_path_usernames(text) if policy.mask_local_usernames else [], (),
+        categories=("USERNAME",),
+        constants=("path_user_patterns", "ignored_usernames"),
     ),
 )
 

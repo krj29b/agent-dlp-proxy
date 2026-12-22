@@ -293,7 +293,6 @@ def _add_usage_bucket(bucket: dict[str, int], usage: UsageSnapshot) -> None:
 
 def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
     return {
-        "fingerprint_prefix": policy.fingerprint()[:12],
         "deny_terms_count": len(policy.deny_terms),
         "internal_domains_count": len(policy.internal_domains),
         "allow_terms_count": len(policy.allow_terms),

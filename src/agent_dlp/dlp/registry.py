@@ -8,20 +8,32 @@ from agent_dlp.dlp.types import Span
 
 
 @dataclass(frozen=True)
+class Prefilter:
+    """Named necessary condition shared by one or more scanner groups."""
+
+    id: str
+    revision: int
+    check: Callable[[str], bool]
+
+
+@dataclass(frozen=True)
 class Detector[**P]:
     """One scanner and its named patterns, including context and validation rules."""
 
     id: str
     scan: Callable[P, list[Span]]
     patterns: tuple[tuple[str, re.Pattern[str]], ...]
-    prefilter: Callable[[str], bool] | None = None
+    categories: tuple[str, ...]
+    constants: tuple[str, ...] = ()
+    validator_revision: int = 1
+    prefilter: Prefilter | None = None
 
 
 def candidates[**P](registry: tuple[Detector[P], ...], text: str) -> Iterator[Detector[P]]:
     """Evaluate each necessary condition once per input, preserving registry order."""
     results: dict[Callable[[str], bool], bool] = {}
     for detector in registry:
-        check = detector.prefilter
+        check = detector.prefilter.check if detector.prefilter else None
         if check is not None:
             if check not in results:
                 results[check] = check(text)

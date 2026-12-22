@@ -11,6 +11,8 @@
 | src/agent_dlp/dlp/pii.py | Structured PII detection |
 | src/agent_dlp/dlp/encoded.py | Opt-in bounded encoded-value inspection and encoded policy matching |
 | src/agent_dlp/dlp/policy.py | Policy loading and validation |
+| src/agent_dlp/dlp/identity.py | [Schema 2 per-group and aggregate identities](adr/ADR-007-detector-provenance.md) |
+| src/agent_dlp/detectors.py | [Offline detector inventory and comparison](../reference/cli.md#detector-inventory) |
 | src/agent_dlp/dlp/provenance.py | Built-in detector-set identity and execution provenance |
 | src/agent_dlp/dlp/prose.py | Optional prose NER |
 | src/agent_dlp/dlp/local.py | Standalone scanning |

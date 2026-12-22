@@ -2,6 +2,25 @@
 
 [Documentation index](../README.md) · [Project overview](../../README.md)
 
+## Detector inventory
+
+These local commands work without starting the proxy or loading a model.
+
+```bash
+agent-dlp detectors list
+agent-dlp detectors provenance
+agent-dlp detectors provenance --json > before.json
+# After upgrading, export the second inventory.
+agent-dlp detectors provenance --json > after.json
+agent-dlp detectors compare before.json after.json --json
+```
+
+The list shows each detector group in execution order, its declared validator revision, shared prefilter and categories. Both list and provenance support `--json` for full schema 2 inventories. Compare accepts two local inventory exports up to 1 MiB each. It reports added and removed IDs, rule and implementation changes, and changes in relative order. A successful comparison exits 0 even when differences exist. Invalid input exits 2. Compare uses reported digests and does not authenticate exports.
+
+Use `agent-dlp detectors provenance --include-policy` only for local diagnostics. It reads the effective default policy or the file selected through `DLP_POLICY_FILE`. The fingerprint can reveal whether configurations match. Keep it private. The comparison command considers built-in detectors only. It reports encoded rule and revision changes separately from changes to the 20 detector groups.
+
+The nested detector record in scan reports and stats preserves the legacy digest. Schema 2 adds `rules_digest`, `implementation_digest`, `detector_digest` and `detector_count`. The `encoded_rules_digest` and `encoded_revision` fields identify installed encoded inspection rules and behavior even when disabled. Check `enabled_layers` for the runtime setting. When available, optional model identities describe locally loaded weights. Session `detector_changed` compares endpoint identities and is null when they cannot be compared. See [ADR-007](../development/adr/ADR-007-detector-provenance.md) for version semantics and limitations.
+
 ## Command behavior and legacy wrappers
 
 Management commands return `0` on success, `1` for a stack or local I/O failure, `2` for invalid usage or policy, and `3` for a missing stack runtime. Before launching a child, `run` returns `127` for an unavailable agent. Once launched, the child supplies the exit status. An interrupted CLI returns `130`. Use `agent-dlp stats --help` for the refresh and recent-event options.

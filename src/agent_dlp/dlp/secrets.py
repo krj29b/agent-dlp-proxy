@@ -6,7 +6,7 @@ import math
 import re
 from typing import Any
 
-from agent_dlp.dlp.registry import Detector, candidates, pattern_spec
+from agent_dlp.dlp.registry import Detector, Prefilter, candidates, pattern_spec
 from agent_dlp.dlp.types import PRIO_SECRET, Span
 
 
@@ -312,23 +312,45 @@ def _may_have_assignment(text: str) -> bool:
     return any(part in lowered for part in ("pass", "has", "key", "secret", "token", "klucz"))
 
 
+_ASSIGNMENT = Prefilter("assignment", 1, _may_have_assignment)
+
 DETECTORS: tuple[Detector[[str]], ...] = (
-    Detector("pem", _scan_pem_keys, (("pem_begin", PEM_BEGIN), ("pem_end", PEM_END),)),
+    Detector(
+        "pem", _scan_pem_keys,
+        (("pem_begin", PEM_BEGIN), ("pem_end", PEM_END),),
+        categories=("SECRET",),
+        constants=("max_pem_len",),
+    ),
     Detector(
         "structured", _scan_structured,
         (("structured", STRUCTURED_SECRETS_PATTERN), ("webhooks", _WEBHOOK_SECRETS_PATTERN), ("telegram", _TELEGRAM_BOT_PATTERN),),
+        categories=("SECRET",),
+        constants=("leading_disallowed",),
     ),
-    Detector("jwt", _scan_jwts, (("jwt", JWT_PATTERN),)),
-    Detector("auth_uri", _scan_auth_and_uri, (("auth_header", AUTH_HEADER), ("uri_password", URI_PASSWORD),)),
+    Detector(
+        "jwt", _scan_jwts,
+        (("jwt", JWT_PATTERN),),
+        categories=("SECRET",),
+    ),
+    Detector(
+        "auth_uri", _scan_auth_and_uri,
+        (("auth_header", AUTH_HEADER), ("uri_password", URI_PASSWORD),),
+        categories=("SECRET",),
+        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+    ),
     Detector(
         "strong_assign", lambda text: _scan_assignments(text, STRONG_ASSIGN, require_entropy=False),
         (("strong_assign", STRONG_ASSIGN),),
-        prefilter=_may_have_assignment,
+        categories=("SECRET",),
+        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        prefilter=_ASSIGNMENT,
     ),
     Detector(
         "moderate_assign", lambda text: _scan_assignments(text, MODERATE_ASSIGN, require_entropy=True),
         (("moderate_assign", MODERATE_ASSIGN),),
-        prefilter=_may_have_assignment,
+        categories=("SECRET",),
+        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var", "hex_sha"),
+        prefilter=_ASSIGNMENT,
     ),
 )
 
