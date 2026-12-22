@@ -10,7 +10,7 @@
 | src/agent_dlp/dlp/secrets.py | Credential detection |
 | src/agent_dlp/dlp/pii.py | Structured PII detection |
 | src/agent_dlp/dlp/normalization.py | [Bounded Unicode inspection and source offsets](adr/ADR-008-unicode-normalization.md) |
-| src/agent_dlp/dlp/encoded.py | Opt-in bounded encoded-value inspection and encoded policy matching |
+| src/agent_dlp/dlp/encoded.py | [Opt-in bounded encoded inspection and policy matching](adr/ADR-009-encoded-inspection-scope.md) |
 | src/agent_dlp/dlp/policy.py | Policy loading and validation |
 | src/agent_dlp/dlp/identity.py | [Schema 2 per-group and aggregate identities](adr/ADR-007-detector-provenance.md) |
 | src/agent_dlp/detectors.py | [Offline detector inventory and comparison](../reference/cli.md#detector-inventory) |
