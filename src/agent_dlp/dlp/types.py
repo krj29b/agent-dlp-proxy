@@ -28,6 +28,7 @@ class Span:
     priority: int
     score: float = 1.0
     encoded: bool = False
+    normalized: bool = False
 
 
 def is_allowed(snippet: str, allow_terms: frozenset[str]) -> bool:

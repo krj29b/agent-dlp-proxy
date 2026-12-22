@@ -17,6 +17,7 @@ from agent_dlp.dlp.encoded import (
     is_binary_media_type,
     scan_encoded,
 )
+from agent_dlp.dlp.normalization import NormalizationBudget, NormalizationLimit, inspection_view
 from agent_dlp.dlp.pii import scan_pii
 from agent_dlp.dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
 from agent_dlp.dlp.provenance import (
@@ -140,10 +141,11 @@ class DetectionEvaluation:
 
 @dataclass
 class RequestScanTelemetry:
-    """Per-request metadata-only encoded scanning counters committed alongside mappings."""
+    """Per-request metadata-only scanning counters committed alongside mappings."""
 
     encoded_detections: int = 0
     encoded_scan_skipped: int = 0
+    normalized_detections: int = 0
 
 
 def _utf8_len(text: str) -> int:
@@ -161,9 +163,9 @@ def mapping_bytes(mapping: Mapping[str, str]) -> int:
     return sum(_utf8_len(placeholder) + _utf8_len(original) for placeholder, original in mapping.items())
 
 
-def _cache_entry_bytes(digest: bytes, compact: tuple[tuple[int, int, str, bool], ...]) -> int:
+def _cache_entry_bytes(digest: bytes, compact: tuple[tuple[int, int, str, bool, bool], ...]) -> int:
     """Estimate logical byte cost of one offset-only span cache entry."""
-    return len(digest) + sum(17 + _utf8_len(kind) for _, _, kind, _ in compact)
+    return len(digest) + sum(18 + _utf8_len(kind) for _, _, kind, _, _ in compact)
 
 
 def _token_kind(placeholder: str) -> str:
@@ -589,7 +591,7 @@ class Scanner:
         self._retired_minted = 0
         self._retired_reused = 0
         self._retired_evictions = 0
-        self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str, bool], ...]] = OrderedDict()
+        self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str, bool, bool], ...]] = OrderedDict()
         self._cache_sizes: dict[bytes, int] = {}
         self._cache_bytes = 0
         self._cache_peak_bytes = 0
@@ -769,6 +771,7 @@ class Scanner:
                 executed_layers = tuple(name for name in LAYER_NAMES if name in self._completed_layers)
         return detector_provenance(
             prose_ner_enabled=self.prose_ner is not None,
+            scan_normalized_values=self.policy.scan_normalized_values,
             scan_encoded_values=self.policy.scan_encoded_values,
             models=self.prose_ner.identities if self.prose_ner is not None else (),
             executed=bool(executed),
@@ -778,7 +781,7 @@ class Scanner:
         )
 
     def _remember(self, digest: bytes, spans: list[Span]) -> None:
-        compact = tuple((span.start, span.end, span.kind, span.encoded) for span in spans)
+        compact = tuple((span.start, span.end, span.kind, span.encoded, span.normalized) for span in spans)
         size = _cache_entry_bytes(digest, compact)
         if size > self.max_cache_bytes:
             return
@@ -813,10 +816,23 @@ class Scanner:
         """Run one detection layer, classifying budget exhaustion separately from errors."""
         try:
             return scan_fn(), "complete"
+        except NormalizationLimit:
+            return [], "incomplete"
         except IncompleteEvaluation as exc:
             return [], exc.status
         except Exception:
             return [], "failed"
+
+    def _normalized_spans(self, text: str, budget: NormalizationBudget | None) -> list[Span]:
+        view = inspection_view(text, budget or NormalizationBudget())
+        if view is None:
+            return []
+        findings = [
+            *scan_secrets(view.text),
+            *scan_pii(view.text, self.policy),
+            *scan_policy(view.text, self._deny_patterns, self._domain_pattern),
+        ]
+        return [view.project(span) for span in findings]
 
     def _rescan_decoded(self, decoded: str) -> list[Span]:
         """Run deterministic Layers 1 and 3 on decoded text without recursion or PII scanning."""
@@ -874,6 +890,7 @@ class Scanner:
         text: str,
         *,
         include_literals: bool = False,
+        normalization_budget: NormalizationBudget | None = None,
         encoded_budget: EncodedScanBudget | None = None,
         fail_on_encoded_budget: bool = True,
         skip_encoded: bool = False,
@@ -901,6 +918,12 @@ class Scanner:
                 "encoded", enc_spans, enc_status,
                 spans=spans, executed=executed, incomplete=incomplete, status=status,
             )
+        if self.policy.scan_normalized_values and not skip_encoded:
+            normalized, outcome = self._run_layer(lambda: self._normalized_spans(text, normalization_budget))
+            status = self._record_layer_outcome(
+                "normalized", normalized, outcome,
+                spans=spans, executed=executed, incomplete=incomplete, status=status,
+            )
         with self.lock:
             self._completed_layers.update(executed)
         resolved = tuple(resolve_spans(text, spans, self.policy.allow_terms))
@@ -917,9 +940,13 @@ class Scanner:
             )
         return evaluation.spans
 
-    def detect_text(self, text: str, *, include_literals: bool = False) -> tuple[Span, ...]:
+    def detect_text(
+        self, text: str, *, include_literals: bool = False, normalization_budget: NormalizationBudget | None = None,
+    ) -> tuple[Span, ...]:
         """Resolve detections without updating the vault or the span cache (fails closed)."""
-        return self._require_complete(self.evaluate_text(text, include_literals=include_literals))
+        return self._require_complete(self.evaluate_text(
+            text, include_literals=include_literals, normalization_budget=normalization_budget,
+        ))
 
     def _detect(self, text: str) -> list[Span]:
         return list(self.detect_text(text, include_literals=True))
@@ -928,6 +955,7 @@ class Scanner:
         self,
         text: str,
         *,
+        normalization_budget: NormalizationBudget | None = None,
         encoded_budget: EncodedScanBudget | None = None,
         skip_encoded: bool = False,
     ) -> list[Span]:
@@ -940,11 +968,15 @@ class Scanner:
             if cached is not None:
                 self._cache_hits += 1
                 self.sanitize_cache.move_to_end(digest)
-                return [Span(start, end, kind, 0, encoded=encoded) for start, end, kind, encoded in cached]
+                return [
+                    Span(start, end, kind, 0, encoded=encoded, normalized=normalized)
+                    for start, end, kind, encoded, normalized in cached
+                ]
             self._cache_misses += 1
         skipped_before = encoded_budget.skipped if encoded_budget is not None else 0
         evaluation = self.evaluate_text(
             text, include_literals=True, encoded_budget=encoded_budget, fail_on_encoded_budget=False,
+            normalization_budget=normalization_budget,
         )
         resolved = list(self._require_complete(evaluation))
         if encoded_budget is None or encoded_budget.skipped == skipped_before:
@@ -952,11 +984,13 @@ class Scanner:
                 self._remember(digest, resolved)
         return resolved
 
-    def _check_preserved(self, text: str, key: str, field: PreservedField) -> None:
+    def _check_preserved(self, text: str, key: str, field: PreservedField, limits: NormalizationBudget) -> None:
         if field == "number" and key.lower() in SECRET_KEYS:
             raise SensitiveJsonField(f"DLP detected sensitive data in a JSON {field}")
         budget = EncodedScanBudget(max_encoded_bytes=self.max_original_bytes) if self.policy.scan_encoded_values else None
-        evaluation = self.evaluate_text(text, encoded_budget=budget, fail_on_encoded_budget=False)
+        evaluation = self.evaluate_text(
+            text, encoded_budget=budget, fail_on_encoded_budget=False, normalization_budget=limits,
+        )
         if self._require_complete(evaluation):
             raise SensitiveJsonField(f"DLP detected sensitive data in a JSON {field}")
 
@@ -971,12 +1005,15 @@ class Scanner:
     ) -> tuple[Any, dict[str, str]]:
         """Sanitize a JSON payload, returning (sanitized_payload, mapping)."""
         if strict:
-            walk(payload, lambda text, _key: text, check_preserved=self._check_preserved)
+            limits = NormalizationBudget()
+            walk(payload, lambda text, _key: text, check_preserved=lambda t, k, f: self._check_preserved(t, k, f, limits))
         vault = self._resolve_vault(scope)
         mapping: dict[str, str] = {}
         by_value: dict[tuple[str, str], str] = {}
         local_reverse: dict[str, tuple[str, str]] = {}
         request_bytes = 0
+        normalization_budget = NormalizationBudget() if self.policy.scan_normalized_values else None
+        normalized_placeholders: set[str] = set()
         encoded_placeholders: set[str] = set()
         encoded_budget = (
             EncodedScanBudget(max_encoded_bytes=self.max_original_bytes)
@@ -1011,6 +1048,8 @@ class Scanner:
             for span in spans:
                 parts.append(text[cursor:span.start])
                 placeholder = mask(span.kind, text[span.start:span.end])
+                if span.normalized:
+                    normalized_placeholders.add(placeholder)
                 if span.encoded:
                     encoded_placeholders.add(placeholder)
                 parts.append(placeholder)
@@ -1023,7 +1062,9 @@ class Scanner:
                 return mask("SECRET", text)
             if not text.strip():
                 return text
-            spans = self._resolve_cached(text, encoded_budget=encoded_budget, skip_encoded=skip_encoded)
+            spans = self._resolve_cached(
+                text, encoded_budget=encoded_budget, skip_encoded=skip_encoded, normalization_budget=normalization_budget,
+            )
             return apply_with_tracking(text, spans)
 
         sanitized = _walk(
@@ -1034,6 +1075,7 @@ class Scanner:
             lambda text, key: sanitize_text(text, key, skip_encoded=True),
         )
         if telemetry is not None:
+            telemetry.normalized_detections = len(normalized_placeholders)
             telemetry.encoded_detections = len(encoded_placeholders)
             telemetry.encoded_scan_skipped = encoded_budget.skipped if encoded_budget is not None else 0
         if commit and scope:

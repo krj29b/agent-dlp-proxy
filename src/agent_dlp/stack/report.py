@@ -252,6 +252,12 @@ def _diff_dlp(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None)
         "unmapped_routes": _diff_int_map(prev.get("unmapped_routes"), after.get("unmapped_routes")),
         "secrets_total": max(0, _as_int(after.get("secrets_total", 0)) - _as_int(prev.get("secrets_total", 0))),
         "redactions_total": max(0, _as_int(after.get("redactions_total", 0)) - _as_int(prev.get("redactions_total", 0))),
+        "normalized_detections": max(
+            0, _as_int(after.get("normalized_detections", 0)) - _as_int(prev.get("normalized_detections", 0)),
+        ),
+        "normalization_incomplete": max(
+            0, _as_int(after.get("normalization_incomplete", 0)) - _as_int(prev.get("normalization_incomplete", 0)),
+        ),
         "encoded_detections": max(
             0, _as_int(after.get("encoded_detections", 0)) - _as_int(prev.get("encoded_detections", 0)),
         ),

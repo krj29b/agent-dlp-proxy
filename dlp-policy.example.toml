@@ -8,6 +8,10 @@ mask_local_usernames = true
 # Loopback (127.0.0.0/8, ::1), unspecified (0.0.0.0, ::), and RFC 5737/3849 doc IPs are always allowed.
 mask_private_ips = true
 
+# Inspect a Unicode view for secrets, structured PII and policy terms.
+# Override with DLP_SCAN_NORMALIZED_VALUES=1 or 0.
+scan_normalized_values = false
+
 # Optional bounded single-level encoded-value scanning (OFF by default).
 # When enabled, decodes bounded base64/base64url/hex runs and matches encoded forms of long deny_terms.
 # Override with DLP_SCAN_ENCODED_VALUES=1 or 0.

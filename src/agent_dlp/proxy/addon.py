@@ -298,6 +298,7 @@ def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
         "allow_terms_count": len(policy.allow_terms),
         "mask_local_usernames": policy.mask_local_usernames,
         "mask_private_ips": policy.mask_private_ips,
+        "scan_normalized_values": policy.scan_normalized_values,
         "scan_encoded_values": policy.scan_encoded_values,
         "prose_ner_enabled": policy.prose_ner.enabled,
     }
@@ -474,6 +475,8 @@ class DLPStats:
             "unmapped_routes": {"allowed": 0, "blocked": 0},
             "secrets_total": 0,
             "redactions_total": 0,
+            "normalized_detections": 0,
+            "normalization_incomplete": 0,
             "encoded_detections": 0,
             "encoded_scan_skipped": 0,
             "by_kind": {},
@@ -512,12 +515,14 @@ class DLPStats:
         *,
         endpoint: str,
         client_http: str = "",
+        normalized_detections: int = 0,
         encoded_detections: int = 0,
         encoded_scan_skipped: int = 0,
     ) -> None:
         counts = count_redactions(mapping)
         total = sum(counts.values())
         self.data["requests"] += 1
+        self.data["normalized_detections"] += normalized_detections
         self.data["encoded_detections"] = self.data.get("encoded_detections", 0) + encoded_detections
         self.data["encoded_scan_skipped"] = self.data.get("encoded_scan_skipped", 0) + encoded_scan_skipped
         self._apply_endpoint(endpoint, total)
@@ -573,6 +578,11 @@ class DLPStats:
     def end_flow(self) -> None:
         with self.lock:
             self.data["in_flight"] -= 1
+
+    def record_incomplete(self, exc: Exception) -> None:
+        if isinstance(exc, IncompleteEvaluation) and "normalized" in exc.incomplete_layers:
+            with self.lock:
+                self.data["normalization_incomplete"] += 1
 
     def record_scan(self, size: int, elapsed_ms: float) -> None:
         with self.lock:
@@ -729,6 +739,7 @@ class DLPStats:
         *,
         endpoint: str = "",
         client_http: str = "",
+        normalized_detections: int = 0,
         encoded_detections: int = 0,
         encoded_scan_skipped: int = 0,
     ) -> None:
@@ -737,6 +748,7 @@ class DLPStats:
                 mapping,
                 endpoint=endpoint,
                 client_http=client_http,
+                normalized_detections=normalized_detections,
                 encoded_detections=encoded_detections,
                 encoded_scan_skipped=encoded_scan_skipped,
             )
@@ -750,6 +762,7 @@ class DLPStats:
         *,
         endpoint: str = "",
         client_http: str = "",
+        normalized_detections: int = 0,
         encoded_detections: int = 0,
         encoded_scan_skipped: int = 0,
     ) -> None:
@@ -758,6 +771,7 @@ class DLPStats:
                 mapping,
                 endpoint=endpoint,
                 client_http=client_http,
+                normalized_detections=normalized_detections,
                 encoded_detections=encoded_detections,
                 encoded_scan_skipped=encoded_scan_skipped,
             )
@@ -1707,6 +1721,7 @@ class DLP:
             flow.response = None
         except Exception as exc:
             mapping.clear()
+            self.stats.record_incomplete(exc)
             status, body, reason = _classify_protection_failure(exc)
             await self._fail_protected(
                 flow, status, body,
@@ -1718,6 +1733,7 @@ class DLP:
                 mapping,
                 endpoint=endpoint,
                 client_http=_client_http_version(request),
+                normalized_detections=telemetry.normalized_detections,
                 encoded_detections=telemetry.encoded_detections,
                 encoded_scan_skipped=telemetry.encoded_scan_skipped,
             )

@@ -29,7 +29,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
-from agent_dlp.dlp.identity import SCHEMA_VERSION as DETECTOR_SCHEMA_VERSION, encoded_identity_fields
+from agent_dlp.dlp.identity import SCHEMA_VERSION as DETECTOR_SCHEMA_VERSION, layer_identity_fields
 from agent_dlp.dlp.provenance import EVALUATION_STATUSES, LAYER_NAMES, ModelIdentity, detector_provenance
 from agent_dlp.dlp.usage import usage_by_model, usage_counts
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
@@ -1128,7 +1128,7 @@ def _project_identity(detector: Mapping[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {"schema_version": schema, "detector_count": count}
     for key in ("rules_digest", "implementation_digest", "detector_digest"):
         result[key] = _hex_digest(detector.get(key))
-    result.update(encoded_identity_fields(detector))
+    result.update(layer_identity_fields(detector))
     if "models" in detector:
         models = detector["models"]
         if not isinstance(models, list) or len(models) > 2:
@@ -1163,7 +1163,10 @@ def _project_policy_and_encoded(data: dict[str, Any], out: dict[str, Any]) -> No
     """Populate optional encoded-scanning policy flags and counters."""
     if out["policy"] is not None and "scan_encoded_values" in data["policy"]:
         out["policy"]["scan_encoded_values"] = _project_stat(data["policy"]["scan_encoded_values"], bool)
+    if out["policy"] is not None and "scan_normalized_values" in data["policy"]:
+        out["policy"]["scan_normalized_values"] = _project_stat(data["policy"]["scan_normalized_values"], bool)
     _project_optional_ints(data, out, ("encoded_detections", "encoded_scan_skipped"))
+    _project_optional_ints(data, out, ("normalized_detections", "normalization_incomplete"))
 
 
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
@@ -1236,6 +1239,20 @@ def _format_transport(transport: Mapping[str, Any]) -> str | None:
     return f"Transport: {' | '.join(parts)}" if parts else None
 
 
+def _inspection_details(data: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if data.get("normalized_detections") or data.get("normalization_incomplete"):
+        lines.append(
+            f"Normalized: {data.get('normalized_detections', 0)} detections, "
+            f"{data.get('normalization_incomplete', 0)} incomplete"
+        )
+    if data.get("encoded_detections") or data.get("encoded_scan_skipped"):
+        lines.append(
+            f"Encoded: {data.get('encoded_detections', 0)} detections, {data.get('encoded_scan_skipped', 0)} skipped"
+        )
+    return lines
+
+
 def _dlp_details(data: dict[str, Any]) -> list[str]:
     """Format detailed vault, restoration, performance, resource, and transport lines."""
     lines = []
@@ -1246,10 +1263,7 @@ def _dlp_details(data: dict[str, Any]) -> list[str]:
             f"reused {vault['reused_total']}, minted {vault['minted_total']} ({reuse:.1%} reuse)\n"
             f"  Evictions: {vault['evictions_total']}"
         )
-    if data.get("encoded_detections") or data.get("encoded_scan_skipped"):
-        lines.append(
-            f"Encoded: {data.get('encoded_detections', 0)} detections, {data.get('encoded_scan_skipped', 0)} skipped"
-        )
+    lines.extend(_inspection_details(data))
     if restoration := data["restoration"]:
         fallbacks = restoration["fallbacks"]
         lines.append(

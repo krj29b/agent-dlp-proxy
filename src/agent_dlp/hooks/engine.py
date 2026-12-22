@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 import time
 from typing import Any, BinaryIO, Literal
 
+from agent_dlp.dlp.normalization import NormalizationBudget
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.dlp.local import UnsupportedInputError, read_bounded_stdin
 from agent_dlp.hooks.types import (
@@ -174,9 +175,10 @@ def evaluate_error(
 def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[str, ...]:
     """Scan extracted text fields and return sorted unique finding category names."""
     categories: set[str] = set()
+    budget = NormalizationBudget()
     for text in texts:
         if text:
-            for span in scanner.detect_text(text):
+            for span in scanner.detect_text(text, normalization_budget=budget):
                 categories.add(span.kind)
     return tuple(sorted(categories))
 
