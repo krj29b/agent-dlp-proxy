@@ -8,7 +8,7 @@ import json
 import re
 from typing import Any
 
-from agent_dlp.dlp import encoded, pii, secrets
+from agent_dlp.dlp import encoded, normalization, pii, secrets
 from agent_dlp.dlp.registry import Detector, Prefilter
 from agent_dlp.dlp.types import PRIO_LITERAL, PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET
 
@@ -20,19 +20,24 @@ PRIORITIES = {
 }
 # Increment when shared code changes behavior independently of individual validators.
 ENCODED_REVISION = 1
+NORMALIZATION_REVISION = 1
 ALGORITHMS = {"overlap": 1, "dispatch": 1, "policy_matching": 1}
 
 
-def encoded_identity_fields(data: Mapping[str, Any]) -> dict[str, int | str]:
-    """Accept earlier inventories without encoded fields or validate the complete pair."""
-    if "encoded_rules_digest" not in data and "encoded_revision" not in data:
+def _layer_fields(data: Mapping[str, Any], layer: str) -> dict[str, int | str]:
+    """Accept earlier inventories without layer fields or validate the complete pair."""
+    if f"{layer}_rules_digest" not in data and f"{layer}_revision" not in data:
         return {}
-    revision, digest = data.get("encoded_revision"), data.get("encoded_rules_digest")
+    revision, digest = data.get(f"{layer}_revision"), data.get(f"{layer}_rules_digest")
     if type(revision) is not int or revision < 1:
-        raise ValueError("invalid encoded revision")
+        raise ValueError("invalid layer revision")
     if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise ValueError("invalid encoded rules digest")
-    return {"encoded_rules_digest": digest, "encoded_revision": revision}
+        raise ValueError("invalid layer rules digest")
+    return {f"{layer}_rules_digest": digest, f"{layer}_revision": revision}
+
+
+def layer_identity_fields(data: Mapping[str, Any]) -> dict[str, int | str]:
+    return {**_layer_fields(data, "encoded"), **_layer_fields(data, "normalization")}
 
 
 def canonical_digest(spec: object) -> str:
@@ -104,12 +109,16 @@ class Identity:
     detector_digest: str
     encoded_rules_digest: str
     encoded_revision: int
+    normalization_rules_digest: str
+    normalization_revision: int
 
     def to_dict(self) -> dict[str, str | int]:
         return {
             "schema_version": SCHEMA_VERSION, "rules_digest": self.rules_digest,
             "implementation_digest": self.implementation_digest, "detector_digest": self.detector_digest,
             "detector_count": self.detector_count,
+            "normalization_rules_digest": self.normalization_rules_digest,
+            "normalization_revision": self.normalization_revision,
             "encoded_rules_digest": self.encoded_rules_digest, "encoded_revision": self.encoded_revision,
         }
 
@@ -117,9 +126,13 @@ class Identity:
 def aggregate(groups: tuple[GroupIdentity, ...]) -> Identity:
     # Decoding invokes existing groups and has independent limits and matching semantics.
     encoded_rules = canonical_digest(encoded.detector_spec(extended=True))
-    rules = canonical_digest([PRIORITIES, {group.id: group.rules_digest for group in groups}, encoded_rules])
-    execution = canonical_digest([ALGORITHMS, [group.implementation_digest for group in groups], ENCODED_REVISION])
-    return Identity(rules, execution, len(groups), canonical_digest([rules, execution]), encoded_rules, ENCODED_REVISION)
+    normalized_rules = canonical_digest(normalization.detector_spec())
+    rules = canonical_digest([PRIORITIES, {group.id: group.rules_digest for group in groups}, encoded_rules, normalized_rules])
+    execution = canonical_digest([ALGORITHMS, [group.implementation_digest for group in groups], ENCODED_REVISION, NORMALIZATION_REVISION])
+    return Identity(
+        rules, execution, len(groups), canonical_digest([rules, execution]), encoded_rules, ENCODED_REVISION,
+        normalized_rules, NORMALIZATION_REVISION,
+    )
 
 
 @cache

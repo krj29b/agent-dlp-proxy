@@ -11,12 +11,12 @@ from agent_dlp.dlp.identity import PRIORITIES, canonical_digest, detector_identi
 DETECTOR_SET_VERSION = "1"
 EVALUATION_STATUSES: tuple[str, ...] = ("complete", "incomplete", "failed", "disabled")
 
-type LayerName = Literal["secrets", "pii", "policy", "encoded", "prose_ner"]
+type LayerName = Literal["secrets", "pii", "policy", "normalized", "encoded", "prose_ner"]
 type ActiveEvaluationStatus = Literal["complete", "incomplete", "failed"]
 type EvaluationStatus = Literal["complete", "incomplete", "failed", "disabled"]
 
 _BASE_LAYERS: tuple[LayerName, ...] = ("secrets", "pii", "policy")
-LAYER_NAMES: tuple[LayerName, ...] = (*_BASE_LAYERS, "prose_ner", "encoded")
+LAYER_NAMES: tuple[LayerName, ...] = (*_BASE_LAYERS, "prose_ner", "encoded", "normalized")
 
 
 @dataclass(frozen=True)
@@ -82,6 +82,7 @@ def detector_provenance(
     *,
     prose_ner_enabled: bool = False,
     scan_encoded_values: bool = False,
+    scan_normalized_values: bool = False,
     models: tuple[ModelIdentity, ...] = (),
     executed: bool = False,
     disabled: bool = False,
@@ -105,6 +106,8 @@ def detector_provenance(
         enabled_list.append("prose_ner")
     if scan_encoded_values:
         enabled_list.append("encoded")
+    if scan_normalized_values:
+        enabled_list.append("normalized")
     enabled: tuple[LayerName, ...] = tuple(enabled_list)
     ran = executed_layers if executed_layers is not None else (enabled if executed else ())
     status: EvaluationStatus = evaluation_status or ("incomplete" if incomplete_layers else "complete")

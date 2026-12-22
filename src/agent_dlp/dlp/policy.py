@@ -28,7 +28,7 @@ FALSY = frozenset({"0", "false", "no", "off"})
 MAX_POLICY_BYTES = 256 * 1024
 MAX_VALIDATION_ERRORS = 16
 POLICY_KEYS = frozenset({
-    "mask_local_usernames", "mask_private_ips", "scan_encoded_values",
+    "mask_local_usernames", "mask_private_ips", "scan_encoded_values", "scan_normalized_values",
     "allow_terms", "internal_domains", "deny_terms", "prose_ner",
 })
 PROSE_KEYS = frozenset({"enabled", "threshold", "use_onnx", "english_model", "polish_model"})
@@ -98,6 +98,7 @@ class Policy:
     internal_domains: tuple[str, ...] = ()
     deny_terms: tuple[tuple[str, str], ...] = ()
     prose_ner: ProseNerConfig = ProseNerConfig()
+    scan_normalized_values: bool = False
 
     def canonical_dict(self) -> dict[str, Any]:
         """Return a normalized dictionary capturing every setting that affects detection."""
@@ -108,6 +109,7 @@ class Policy:
         return {
             "mask_local_usernames": self.mask_local_usernames,
             "mask_private_ips": self.mask_private_ips,
+            "scan_normalized_values": self.scan_normalized_values,
             "scan_encoded_values": self.scan_encoded_values,
             "allow_terms": sorted(self.allow_terms),
             "internal_domains": sorted(set(self.internal_domains)),
@@ -251,6 +253,12 @@ def _parse_policy(data: dict[str, object]) -> Policy:
     mask_private = problems.collect(
         lambda: _boolean(data.get("mask_private_ips", True), "mask_private_ips"), True,
     )
+    normalized_cfg = problems.collect(
+        lambda: _boolean(data.get("scan_normalized_values", False), "scan_normalized_values"), False,
+    )
+    scan_normalized = problems.collect(
+        lambda: _env_bool("DLP_SCAN_NORMALIZED_VALUES", normalized_cfg), normalized_cfg,
+    )
     scan_encoded_cfg = problems.collect(
         lambda: _boolean(data.get("scan_encoded_values", False), "scan_encoded_values"), False,
     )
@@ -267,6 +275,7 @@ def _parse_policy(data: dict[str, object]) -> Policy:
         mask_local_usernames=mask_local,
         mask_private_ips=mask_private,
         scan_encoded_values=scan_encoded,
+        scan_normalized_values=scan_normalized,
         allow_terms=allow_terms,
         internal_domains=domains,
         deny_terms=deny_terms,

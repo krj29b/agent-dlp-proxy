@@ -8,7 +8,7 @@ import re
 import sys
 from typing import Any
 
-from agent_dlp.dlp.identity import SCHEMA_VERSION, detector_identity, encoded_identity_fields, inventory
+from agent_dlp.dlp.identity import SCHEMA_VERSION, detector_identity, layer_identity_fields, inventory
 from agent_dlp.dlp.policy import PolicyError, load_policy
 from agent_dlp.dlp.provenance import DETECTOR_SET_VERSION, detector_set_digest
 
@@ -75,9 +75,11 @@ def _index(data: dict[str, Any]) -> dict[str, tuple[str, str]]:
 
 def _compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     left, right = _index(before), _index(after)
-    old, new = encoded_identity_fields(before), encoded_identity_fields(after)
+    old, new = layer_identity_fields(before), layer_identity_fields(after)
     encoded_rules = old.get("encoded_rules_digest") != new.get("encoded_rules_digest")
     encoded_revision = old.get("encoded_revision") != new.get("encoded_revision")
+    norm_rules = old.get("normalization_rules_digest") != new.get("normalization_rules_digest")
+    norm_revision = old.get("normalization_revision") != new.get("normalization_revision")
     common = sorted(left.keys() & right.keys())
     rule_changes = [key for key in common if left[key][0] != right[key][0]]
     code_changes = [key for key in common if left[key][1] != right[key][1]]
@@ -90,10 +92,12 @@ def _compare(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
         "rules_modified": rule_changes,
         "implementation_modified": code_changes,
         "order_changed": reordered,
+        "normalization_rules_changed": norm_rules,
+        "normalization_revision_changed": norm_revision,
         "encoded_rules_changed": encoded_rules,
         "encoded_revision_changed": encoded_revision,
-        "rules_changed": any((rules_changed, rule_changes, encoded_rules, left.keys() != right.keys())),
-        "implementation_changed": any((code_changed, code_changes, encoded_revision, reordered, left.keys() != right.keys())),
+        "rules_changed": any((rules_changed, rule_changes, encoded_rules, norm_rules, left.keys() != right.keys())),
+        "implementation_changed": any((code_changed, code_changes, encoded_revision, norm_revision, reordered, left.keys() != right.keys())),
     }
 
 

@@ -84,3 +84,7 @@ The local mock-provider suite covers JSON round trips and provider-specific SSE 
 | INV-08 · Bound per-flow state and clean up | `test_cancelled_request_discards_late_restoration_mapping` and `test_adversarial_brackets_keep_pending_bounded_and_fast` cover cancellation and SSE bounds. `test_streaming_parallel_and_telemetry_failure` and `test_stalled_provider_request_times_out_and_clears_mapping` exercise cleanup after a disconnect, malformed response, and an upstream timeout. [Unit tests](../../tests/test_dlp.py) [Integration tests](../../tests/test_integration.py) |
 
 Before each release and whenever a change affects interception, route selection, request decoding, response restoration, or diagnostics, review this document against the implementation and its qualification tests. Update the documented limits and evidence with the change. See the [security policy](../../.github/SECURITY.md) for vulnerability reporting and the [incident response playbook](incident-response.md) for local recovery.
+
+## Unicode inspection
+
+Opt-in [Unicode inspection](../development/adr/ADR-008-unicode-normalization.md) covers compatibility forms and five invisible characters. It does not cover arbitrary cross-script lookalikes, recursive encodings or obfuscation split across fields. NFKC may collapse distinct identifiers. Combining sequences and expansion can exhaust the inspection budget and cause a request rejection. Test on representative text before deployment.
