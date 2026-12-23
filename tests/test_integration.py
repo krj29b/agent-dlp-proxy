@@ -1759,6 +1759,7 @@ class FullStackTests(unittest.TestCase):
                 "response_framing": {"chunked": 1},
                 "flow_errors": 0,
                 "disconnect_before_terminal": 0,
+                "disconnect_after_terminal": 0,
             })
 
 

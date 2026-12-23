@@ -3931,13 +3931,34 @@ class DlpHookTests(unittest.TestCase):
                 "response_framing": {"chunked": 1, "h2": 1, "content_length": 1, "eof": 1},
                 "flow_errors": 1,
                 "disconnect_before_terminal": 1,
+                "disconnect_after_terminal": 0,
             })
             rendered = stack.format_stats_snapshot(
                 config=replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=Path(folder)),
             )
             self.assertIn("Transport: client HTTP/1.1=1, HTTP/2.0=1, other=2", rendered)
             self.assertIn("framing chunked=1, content_length=1, eof=1, h2=1", rendered)
-            self.assertIn("errors 1 (1 before terminal)", rendered)
+            self.assertIn("errors 1 (1 before terminal, 0 after terminal)", rendered)
+
+    def test_unclassified_flow_errors_do_not_count_as_stream_disconnects(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            for name in ("no-response", "optional", "aborted"):
+                flow = FakeFlow(flow_id=name, request=FakeRequest(content=b'{"input":"clean"}'))
+                asyncio.run(addon.request(cast(HTTPFlow, flow)))
+                if name != "no-response":
+                    response = FakeMessage(headers={"content-type": "text/event-stream"})
+                    stream = SSE({}, require_terminal=name == "aborted")
+                    if name == "aborted":
+                        stream(b"")
+                        self.assertTrue(stream.aborted)
+                    response.stream = stream
+                    flow.response = response
+                addon.error(cast(HTTPFlow, flow))
+            transport = json.loads(addon.stats.path.read_text(encoding="utf-8"))["transport"]
+            self.assertEqual(transport["flow_errors"], 3)
+            self.assertEqual(transport["disconnect_before_terminal"], 0)
+            self.assertEqual(transport["disconnect_after_terminal"], 0)
 
     def test_client_close_after_responses_terminal_before_http_end(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -3955,6 +3976,11 @@ class DlpHookTests(unittest.TestCase):
             stats = json.loads(addon.stats.path.read_text(encoding="utf-8"))
             self.assertEqual(stats["transport"]["flow_errors"], 1)
             self.assertEqual(stats["transport"]["disconnect_before_terminal"], 0)
+            self.assertEqual(stats["transport"]["disconnect_after_terminal"], 1)
+            rendered = stack.format_stats_snapshot(
+                config=replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=Path(folder)),
+            )
+            self.assertIn("errors 1 (0 before terminal, 1 after terminal)", rendered)
             self.assertEqual(stats["restoration"]["fallbacks"]["sse_abort"], 0)
             self.assertNotIn(flow.id, addon.mappings)
 
@@ -9764,7 +9790,7 @@ class ProxyModuleTests(unittest.TestCase):
         proxy_transport.write_restoration_error(resp, "session_revoked")
         self.assertEqual(resp.status_code, 502)
         self.assertEqual(json.loads(resp.content or b""), {"error": {"code": "session_revoked"}})
-        self.assertFalse(proxy_response_handler.stream_disconnected_before_terminal(resp))
+        self.assertIsNone(proxy_response_handler.terminal_at_disconnect(resp))
         self.assertEqual(proxy_response_handler.finish_stream(resp), proxy_telemetry.Restoration())
         copied, keys, max_len = proxy_response_handler.restoration_snapshot(None, {"b": "2", "aa": "1"})
         self.assertEqual((copied, keys, max_len), ({"b": "2", "aa": "1"}, ("aa", "b"), 2))

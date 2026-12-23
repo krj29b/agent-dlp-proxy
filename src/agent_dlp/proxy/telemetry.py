@@ -57,7 +57,7 @@ class TransportOutcome:
 
     response_framing: str = ""
     flow_error: bool = False
-    disconnect_before_terminal: bool = False
+    terminal_at_disconnect: bool | None = None
 
 
 EMPTY_TRANSPORT = TransportOutcome()
@@ -85,6 +85,16 @@ class Restoration:
             stream.usage,
             stream.expected_mapping_misses,
         )
+
+
+def _empty_transport() -> dict[str, Any]:
+    return {
+        "client_http": {},
+        "response_framing": {},
+        "flow_errors": 0,
+        "disconnect_before_terminal": 0,
+        "disconnect_after_terminal": 0,
+    }
 
 
 def _empty_usage_bucket() -> dict[str, int]:
@@ -248,12 +258,7 @@ class DLPStats:
             "resources": {},
             "policy": None,
             "detector": None,
-            "transport": {
-                "client_http": {},
-                "response_framing": {},
-                "flow_errors": 0,
-                "disconnect_before_terminal": 0,
-            },
+            "transport": _empty_transport(),
             "upstream_usage": {"total": _empty_usage_bucket(), "by_model": {}, "by_session": {}},
             "recent": [],
         }
@@ -281,10 +286,7 @@ class DLPStats:
         self.data["encoded_scan_skipped"] = self.data.get("encoded_scan_skipped", 0) + encoded_scan_skipped
         self._apply_endpoint(endpoint, total)
         if client_http:
-            versions: dict[str, int] = self.data.setdefault(
-                "transport",
-                {"client_http": {}, "response_framing": {}, "flow_errors": 0, "disconnect_before_terminal": 0},
-            )["client_http"]
+            versions: dict[str, int] = self.data.setdefault("transport", _empty_transport())["client_http"]
             versions[client_http] = versions.get(client_http, 0) + 1
         if total:
             self.data["requests_with_redactions"] += 1
@@ -598,19 +600,17 @@ class DLPStats:
         _add_usage_bucket(entry["by_model"].setdefault(model_key, _empty_usage_bucket()), usage)
 
     def _apply_transport_terminal(self, transport: TransportOutcome) -> None:
-        if not (transport.response_framing or transport.flow_error or transport.disconnect_before_terminal):
+        if not (transport.response_framing or transport.flow_error):
             return
-        block: dict[str, Any] = self.data.setdefault(
-            "transport",
-            {"client_http": {}, "response_framing": {}, "flow_errors": 0, "disconnect_before_terminal": 0},
-        )
+        block: dict[str, Any] = self.data.setdefault("transport", _empty_transport())
         if transport.response_framing:
             framing: dict[str, int] = block["response_framing"]
             framing[transport.response_framing] = framing.get(transport.response_framing, 0) + 1
         if transport.flow_error:
             block["flow_errors"] += 1
-        if transport.disconnect_before_terminal:
-            block["disconnect_before_terminal"] += 1
+            if transport.terminal_at_disconnect is not None:
+                key = "disconnect_after_terminal" if transport.terminal_at_disconnect else "disconnect_before_terminal"
+                block[key] = block.get(key, 0) + 1
 
     def _stage_terminal(
         self,

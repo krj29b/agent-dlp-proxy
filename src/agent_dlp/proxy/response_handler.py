@@ -163,10 +163,12 @@ def finish_stream(response: http.Response | None) -> Restoration:
     return Restoration()
 
 
-def stream_disconnected_before_terminal(response: http.Response | None) -> bool:
-    """Return True if an attached stream requiring a terminal marker ended early."""
+def terminal_at_disconnect(response: http.Response | None) -> bool | None:
+    """Return the required marker state, or None for aborted or unclassified streams."""
     stream = unwrap_stream(response)
-    return bool(stream is not None and stream.require_terminal and not stream.terminal and not stream.aborted)
+    if stream is None or not stream.require_terminal or stream.aborted:
+        return None
+    return stream.terminal
 
 
 def attach_sse_stream(

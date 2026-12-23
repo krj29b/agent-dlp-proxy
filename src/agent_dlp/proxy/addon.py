@@ -43,7 +43,7 @@ from agent_dlp.proxy.response_handler import (
     attach_sse_stream,
     finish_stream,
     restore_flow_response,
-    stream_disconnected_before_terminal,
+    terminal_at_disconnect,
 )
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, RouteMatchError, RoutePathTooLongError, RouteRegistry, RouteSpec
 from agent_dlp.proxy.session import session_exists, verify_proxy_authorization
@@ -654,7 +654,7 @@ class DLP:
             transport = TransportOutcome(
                 response_framing=response_framing(response),
                 flow_error=True,
-                disconnect_before_terminal=stream_disconnected_before_terminal(response),
+                terminal_at_disconnect=terminal_at_disconnect(response),
             )
             restoration = finish_stream(response)
             event = build_terminal_event(
