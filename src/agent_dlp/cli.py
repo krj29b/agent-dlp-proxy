@@ -27,7 +27,7 @@ from uuid import uuid4
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.detectors import add_detector_commands, run_detectors
 from agent_dlp.dlp.local import (
-    ScanReport, UnsupportedInputError, error_report, format_scan_report, read_bounded_file, read_bounded_stdin,
+    ScanReport, ScanSummary, UnsupportedInputError, error_report, format_scan_report, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
 )
 from agent_dlp.dlp.policy import PolicyError, load_policy
@@ -57,7 +57,7 @@ LOCAL_COMMANDS = ("scan", "sanitize")
 HOOK_COMMANDS = ("hook", "hooks")
 HOOK_RUNTIMES = ("claude-code", "codex", "cursor", "gemini-cli", "opencode")
 HOOK_MODES = ("monitor", "enforce", "strict")
-LOCAL_USAGE_ERROR = "specify --stdin or one file path. See the command's --help."
+LOCAL_USAGE_ERROR = "specify --stdin or file paths (one path for sanitize). See the command's --help."
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -70,9 +70,11 @@ class _ArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
-def _add_local_arguments(command: argparse.ArgumentParser) -> None:
-    """Attach the mutually exclusive ``--stdin`` / file path input arguments."""
-    source = command.add_mutually_exclusive_group(required=True)
+def _add_local_arguments(scan: argparse.ArgumentParser, sanitize: argparse.ArgumentParser) -> None:
+    scan.add_argument("--stdin", action="store_true", help="Read UTF-8 bytes instead of files")
+    scan.add_argument("paths", metavar="path", nargs="*", help="Scan one or more files in order")
+    scan.add_argument("--json", action="store_true", help="Print a versioned JSON report")
+    source = sanitize.add_mutually_exclusive_group(required=True)
     source.add_argument("--stdin", action="store_true", help="Read UTF-8 bytes from standard input")
     source.add_argument("path", nargs="?", help="Read a single local file")
 
@@ -169,10 +171,10 @@ def _parser() -> argparse.ArgumentParser:
     explain = config_actions.add_parser("explain-route", help="Show route matches for a host and request path")
     explain.add_argument("host", help="DNS hostname without a port")
     explain.add_argument("path", help="Request path")
-    scan = commands.add_parser("scan", help="Check UTF-8 text locally for sensitive data")
-    _add_local_arguments(scan)
-    scan.add_argument("--json", action="store_true", help="Print a versioned JSON report")
-    _add_local_arguments(commands.add_parser("sanitize", help="Write redacted UTF-8 text to standard output"))
+    _add_local_arguments(
+        commands.add_parser("scan", help="Check UTF-8 text locally for sensitive data"),
+        commands.add_parser("sanitize", help="Write redacted UTF-8 text to standard output"),
+    )
     add_detector_commands(commands)
     _add_hook_commands(commands)
     return parser
@@ -656,20 +658,73 @@ def _write_local_stdout(output: str) -> None:
     stream.flush()
 
 
-def _emit_scan(report: ScanReport, *, json_output: bool) -> None:
+def _emit_scan(report: ScanReport, *, json_output: bool, batch_id: str = "") -> None:
     if json_output:
-        _write_local_stdout(json.dumps(report.to_dict(), sort_keys=True) + "\n")
-    elif report.errors:
-        print(format_scan_report(report), file=sys.stderr)
+        payload = report.to_dict()
+        if batch_id:
+            payload["input_id"] = batch_id
+        _write_local_stdout(json.dumps(payload, sort_keys=True) + "\n")
+        return
+    prefix = f"{batch_id}: " if batch_id else ""
+    message = prefix + format_scan_report(report)
+    if report.errors:
+        print(message, file=sys.stderr)
     else:
-        _write_local_stdout(format_scan_report(report) + "\n")
+        _write_local_stdout(message + "\n")
 
 
-def _local_error(args: argparse.Namespace, code: str, message: str, exit_code: int) -> int:
-    if args.command == "scan":
-        _emit_scan(error_report(code, message), json_output=args.json)
+def _read_local_input(path: str | None) -> str:
+    return read_bounded_stdin(sys.stdin.buffer) if path is None else read_bounded_file(Path(path))
+
+
+def _scan_one(scanner: Scanner, path: str | None, input_id: str) -> tuple[ScanReport, int]:
+    try:
+        report = scan_text_input(scanner, _read_local_input(path), input_id=input_id)
+    except UnsupportedInputError as exc:
+        return error_report(exc.code, str(exc), input_id=input_id), 3
+    except Exception:
+        return error_report("internal_error", "Local scan or sanitization failed.", input_id=input_id), 2
+    if report.status == "error":
+        return report, 2
+    return report, 0 if report.decision == "allow" else 1
+
+
+def _finish_batch(summary: ScanSummary, exit_code: int, *, json_output: bool) -> None:
+    decision = {0: "allow", 1: "redact", 2: "indeterminate", 3: "indeterminate"}[exit_code]
+    if json_output:
+        status = "error" if summary.inputs_failed else "completed"
+        _write_local_stdout(
+            f'],"status":"{status}","decision":"{decision}","summary":' + json.dumps(asdict(summary)) + "}\n"
+        )
     else:
-        print(f"agent-dlp: {message}", file=sys.stderr)
+        _write_local_stdout(
+            f"Batch: {decision}. {summary.inputs_scanned} scanned, {summary.inputs_failed} failed, "
+            f"{summary.findings} finding(s).\n"
+        )
+
+
+def _scan_batch(scanner: Scanner, paths: Sequence[str], *, json_output: bool) -> int:
+    """Stream each report before reading the next file. Only counters span the batch."""
+    if json_output:
+        _write_local_stdout('{"schema_version":2,"inputs":[')
+    summary = ScanSummary(0, 0, 0)
+    # Execution failures take precedence over input errors, then findings.
+    priority = (0, 1, 3, 2)
+    exit_code = 0
+    for index, path in enumerate(paths, 1):
+        input_id = f"input-{index}"
+        report, code = _scan_one(scanner, path, input_id)
+        if json_output and index > 1:
+            _write_local_stdout(",")
+        _emit_scan(report, json_output=json_output, batch_id=input_id)
+        exit_code = max(exit_code, code, key=priority.index)
+        summary = ScanSummary(
+            summary.inputs_scanned + report.summary.inputs_scanned,
+            summary.inputs_failed + report.summary.inputs_failed,
+            summary.findings + report.summary.findings,
+            summary.truncated or report.summary.truncated,
+        )
+    _finish_batch(summary, exit_code, json_output=json_output)
     return exit_code
 
 
@@ -695,19 +750,20 @@ def _scan_or_sanitize(args: argparse.Namespace) -> int:
     except Exception:
         print("agent-dlp: Could not initialize the local scanner.", file=sys.stderr)
         return 2
+    if args.command == "scan":
+        if len(args.paths) > 1:
+            return _scan_batch(scanner, args.paths, json_output=args.json)
+        report, code = _scan_one(scanner, None if args.stdin else args.paths[0], "input-1")
+        _emit_scan(report, json_output=args.json)
+        return code
     try:
-        text = read_bounded_stdin(sys.stdin.buffer) if args.stdin else read_bounded_file(Path(args.path))
-        if args.command == "sanitize":
-            return _sanitize_to_stdout(scanner, text)
-        report = scan_text_input(scanner, text)
+        return _sanitize_to_stdout(scanner, _read_local_input(args.path))
     except UnsupportedInputError as exc:
-        return _local_error(args, exc.code, str(exc), 3)
+        print(f"agent-dlp: {exc}", file=sys.stderr)
+        return 3
     except Exception:
-        return _local_error(args, "internal_error", "Local scan or sanitization failed.", 2)
-    _emit_scan(report, json_output=args.json)
-    if report.status == "error":
+        print("agent-dlp: Local scan or sanitization failed.", file=sys.stderr)
         return 2
-    return 0 if report.decision == "allow" else 1
 
 
 def _execute_hook_command(args: argparse.Namespace) -> int:
@@ -796,7 +852,9 @@ def _run_hooks_cli(args: argparse.Namespace) -> int:
         return 130
 
 
-def _run_local(args: argparse.Namespace) -> int:
+def _run_local(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.command == "scan" and args.stdin == bool(args.paths):
+        parser.error(LOCAL_USAGE_ERROR)
     try:
         return _scan_or_sanitize(args)
     except (OSError, UnicodeError):
@@ -852,7 +910,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"agent-dlp {_cli_version()}")
         return 0
     if args.command in LOCAL_COMMANDS:
-        return _run_local(args)
+        return _run_local(args, parser)
     if args.command in HOOK_COMMANDS:
         return _run_hooks_cli(args)
     if args.command is None:
