@@ -2,16 +2,25 @@
 
 from array import array
 from bisect import bisect_right
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 import errno
+import json
 import os
 from pathlib import Path
 import re
 import stat
 from typing import Any, BinaryIO, Literal
 
-from agent_dlp.dlp.engine import IncompleteEvaluation, Scanner
+from agent_dlp.dlp.engine import (
+    BudgetExceeded,
+    IncompleteEvaluation,
+    RequestScanTelemetry,
+    Scanner,
+    SensitiveJsonField,
+)
 from agent_dlp.dlp.provenance import DetectorProvenance
+from agent_dlp.dlp.sse import MAX_BODY, dump
 from agent_dlp.dlp.types import Span, apply_spans
 
 
@@ -234,3 +243,178 @@ def sanitize_text_input(scanner: Scanner, text: str, *, input_id: str = "input-1
     if report.decision == "deny":
         return SanitizeResult(report, None)
     return SanitizeResult(report, apply_spans(text, list(spans), lambda kind, _original: f"[REDACTED:{kind}]"))
+
+
+@dataclass(frozen=True)
+class InspectReport:
+    """Offline proxy-walker request preview containing no reverse mappings."""
+
+    schema_version: int
+    status: ScanStatus
+    strict: bool
+    transformed: bool
+    blocked: bool
+    matches: int
+    categories: dict[str, int]
+    warnings: tuple[str, ...]
+    transformed_request: dict[str, Any] | None
+    errors: tuple[ScanError, ...]
+    detector: DetectorProvenance | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this inspection report to a plain JSON-compatible dictionary."""
+        payload: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "status": self.status,
+            "strict": self.strict,
+            "transformed": self.transformed,
+            "blocked": self.blocked,
+            "matches": self.matches,
+            "categories": dict(sorted(self.categories.items())),
+            "warnings": list(self.warnings),
+            "transformed_request": self.transformed_request,
+            "errors": [asdict(error) for error in self.errors],
+        }
+        if self.detector is not None:
+            payload["detector"] = self.detector.to_dict()
+        return payload
+
+
+def inspect_error_report(
+    code: str,
+    message: str,
+    *,
+    strict: bool = False,
+    blocked: bool = True,
+    input_id: str = "input-1",
+    detector: DetectorProvenance | None = None,
+) -> InspectReport:
+    """Construct an error InspectReport with a fixed safe diagnostic and no request body."""
+    return InspectReport(
+        SCHEMA_VERSION, "error", strict, False, blocked, 0, {}, (), None,
+        (ScanError(input_id, code, message),), detector=detector,
+    )
+
+
+def _parse_inspect_object(text: str) -> dict[str, Any]:
+    """Parse ``text`` as a JSON object or raise a safe ``UnsupportedInputError``."""
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        raise UnsupportedInputError("invalid_json", "Input must be a valid UTF-8 JSON object.") from None
+    if not isinstance(payload, dict):
+        raise UnsupportedInputError("invalid_json", "Input must be a valid UTF-8 JSON object.")
+    return payload
+
+
+def _mapping_categories(mapping: Mapping[str, str]) -> tuple[dict[str, int], bool]:
+    """Count non-LITERAL placeholder categories and report whether a LITERAL token was seen."""
+    counts: dict[str, int] = {}
+    had_literal = False
+    for placeholder in mapping:
+        kind = placeholder.removeprefix("[REDACTED_").rsplit("_", 1)[0]
+        if kind == "LITERAL":
+            had_literal = True
+        else:
+            counts[kind] = counts.get(kind, 0) + 1
+    return dict(sorted(counts.items())), had_literal
+
+
+def _inspect_warnings(telemetry: RequestScanTelemetry, *, had_literal: bool) -> tuple[str, ...]:
+    """Return fixed non-sensitive warnings describing proxy-walker caveats."""
+    warnings: list[str] = []
+    if telemetry.encoded_scan_skipped > 0:
+        warnings.append("Encoded inspection skipped one or more values due to scan budgets or binary media rules.")
+    if had_literal:
+        warnings.append("Input contained placeholder-like literal text that was isolated as LITERAL.")
+    return tuple(warnings)
+
+
+def _inspect_failure_report(scanner: Scanner, exc: Exception, *, strict: bool, input_id: str) -> InspectReport:
+    """Map an offline proxy-walker exception to a fixed-text InspectReport."""
+    if isinstance(exc, SensitiveJsonField):
+        raw = str(exc)
+        prefix = "DLP detected sensitive data in a JSON "
+        message = raw if raw.startswith(prefix) else "DLP detected sensitive data in a preserved JSON field."
+        return inspect_error_report("sensitive_field", message, strict=strict, input_id=input_id)
+    if isinstance(exc, BudgetExceeded) or (isinstance(exc, ValueError) and "Too many DLP mappings" in str(exc)):
+        return inspect_error_report(
+            "mapping_budget", "DLP request exceeds the mapping budget.", strict=strict, input_id=input_id,
+        )
+    if isinstance(exc, IncompleteEvaluation):
+        detector = scanner.detector_provenance(
+            executed_layers=exc.executed_layers,
+            evaluation_status=exc.status,
+            incomplete_layers=exc.incomplete_layers,
+        )
+        if exc.status == "incomplete":
+            return inspect_error_report(
+                "incomplete_evaluation",
+                "DLP evaluation did not complete across all required layers.",
+                strict=strict,
+                input_id=input_id,
+                detector=detector,
+            )
+        return inspect_error_report(
+            "internal_error", "Local request inspection failed.", strict=strict, input_id=input_id, detector=detector,
+        )
+    return inspect_error_report("internal_error", "Local request inspection failed.", strict=strict, input_id=input_id)
+
+
+def inspect_json_input(
+    scanner: Scanner,
+    text: str,
+    *,
+    strict: bool = False,
+    input_id: str = "input-1",
+) -> InspectReport:
+    """Preview the proxy JSON walker offline without committing mappings or printing them."""
+    payload = _parse_inspect_object(text)
+    telemetry = RequestScanTelemetry()
+    mapping: dict[str, str] = {}
+    try:
+        sanitized, mapping = scanner.sanitize(payload, commit=False, scope=None, strict=strict, telemetry=telemetry)
+        if len(dump(sanitized)) > MAX_BODY:
+            return inspect_error_report(
+                "request_too_large",
+                "Transformed request exceeds the proxy size limit.",
+                strict=strict,
+                input_id=input_id,
+                detector=scanner.detector_provenance(executed=True),
+            )
+        categories, had_literal = _mapping_categories(mapping)
+        warnings = _inspect_warnings(telemetry, had_literal=had_literal)
+        return InspectReport(
+            SCHEMA_VERSION,
+            "completed",
+            strict,
+            sanitized != payload,
+            False,
+            sum(categories.values()),
+            categories,
+            warnings,
+            sanitized,
+            (),
+            detector=scanner.detector_provenance(executed=True),
+        )
+    except Exception as exc:
+        return _inspect_failure_report(scanner, exc, strict=strict, input_id=input_id)
+    finally:
+        mapping.clear()
+        scanner.clear_vault()
+
+
+def format_inspect_report(report: InspectReport) -> str:
+    """Render an InspectReport as concise human-readable text."""
+    if report.errors:
+        return "\n".join(f"{error.code}: {error.message}" for error in report.errors)
+    mode = "strict" if report.strict else "compatible"
+    state = "transformed" if report.transformed else "unchanged"
+    lines = [f"Inspect ({mode}): {state}, {report.matches} match(es)."]
+    categories = ", ".join(f"{key}={count}" for key, count in sorted(report.categories.items())) or "none"
+    lines.append(f"Categories: {categories}")
+    for warning in report.warnings:
+        lines.append(f"Warning: {warning}")
+    lines.append("Transformed request:")
+    lines.append(json.dumps(report.transformed_request, indent=2, ensure_ascii=False))
+    return "\n".join(lines)

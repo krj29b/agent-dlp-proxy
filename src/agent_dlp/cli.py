@@ -27,7 +27,8 @@ from uuid import uuid4
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.detectors import add_detector_commands, run_detectors
 from agent_dlp.dlp.local import (
-    ScanReport, ScanSummary, UnsupportedInputError, error_report, format_scan_report, read_bounded_file, read_bounded_stdin,
+    InspectReport, ScanReport, ScanSummary, UnsupportedInputError, error_report, format_inspect_report,
+    format_scan_report, inspect_error_report, inspect_json_input, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
 )
 from agent_dlp.dlp.policy import PolicyError, load_policy
@@ -53,11 +54,11 @@ class AgentUnavailable(RuntimeError):
     """The selected agent has no supported executable."""
 
 
-LOCAL_COMMANDS = ("scan", "sanitize")
+LOCAL_COMMANDS = ("scan", "sanitize", "inspect")
 HOOK_COMMANDS = ("hook", "hooks")
 HOOK_RUNTIMES = ("claude-code", "codex", "cursor", "gemini-cli", "opencode")
 HOOK_MODES = ("monitor", "enforce", "strict")
-LOCAL_USAGE_ERROR = "specify --stdin or file paths (one path for sanitize). See the command's --help."
+LOCAL_USAGE_ERROR = "specify --stdin or file paths (one path for sanitize or inspect). See the command's --help."
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -77,6 +78,24 @@ def _add_local_arguments(scan: argparse.ArgumentParser, sanitize: argparse.Argum
     source = sanitize.add_mutually_exclusive_group(required=True)
     source.add_argument("--stdin", action="store_true", help="Read UTF-8 bytes from standard input")
     source.add_argument("path", nargs="?", help="Read a single local file")
+
+
+def _add_inspect_command(commands: Any) -> None:
+    """Register the offline proxy-walker ``inspect`` subcommand."""
+    inspect_cmd = commands.add_parser(
+        "inspect",
+        help="Preview the proxy JSON walker offline without network calls or reverse mappings",
+        description=(
+            "Run the proxy JSON request walker locally against a JSON object. "
+            "Never writes proxy logs/stats and never outputs reverse mappings. "
+            "Warning: transformed_request prints any undetected input text to stdout."
+        ),
+    )
+    source = inspect_cmd.add_mutually_exclusive_group(required=True)
+    source.add_argument("--stdin", action="store_true", help="Read a UTF-8 JSON object from standard input")
+    source.add_argument("path", nargs="?", help="Read a single local UTF-8 JSON file")
+    inspect_cmd.add_argument("--strict", action="store_true", help="Check preserved JSON fields under strict policy")
+    inspect_cmd.add_argument("--json", action="store_true", help="Print a versioned JSON report")
 
 
 def _add_hooks_output_flags(subparser: argparse.ArgumentParser) -> None:
@@ -121,7 +140,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(prog="agent-dlp", description="Scan local text or manage the DLP and Headroom stack.")
     parser.add_argument("--version", action="store_true", help="Show the project version")
     parser.add_argument("--config-file", help="Select the runtime configuration TOML file")
-    parser.add_argument("--dlp-policy-file", help="Select the policy TOML file for scan or sanitize")
+    parser.add_argument("--dlp-policy-file", help="Select the policy TOML file for scan, sanitize, or inspect")
     for key, variable in ENV_KEYS.items():
         flag = "--" + key.replace("_", "-")
         if key in BOOL_KEYS:
@@ -175,6 +194,7 @@ def _parser() -> argparse.ArgumentParser:
         commands.add_parser("scan", help="Check UTF-8 text locally for sensitive data"),
         commands.add_parser("sanitize", help="Write redacted UTF-8 text to standard output"),
     )
+    _add_inspect_command(commands)
     add_detector_commands(commands)
     _add_hook_commands(commands)
     return parser
@@ -741,6 +761,43 @@ def _sanitize_to_stdout(scanner: Scanner, text: str) -> int:
     return 0
 
 
+def _inspect_exit_code(report: InspectReport) -> int:
+    if report.status == "completed":
+        return 0
+    code = report.errors[0].code if report.errors else "internal_error"
+    if code in {"sensitive_field", "mapping_budget", "request_too_large"}:
+        return 1
+    if code in {
+        "input_too_large", "invalid_utf8", "unsupported_file_type",
+        "symlink_rejected", "unreadable_input", "invalid_json",
+    }:
+        return 3
+    return 2
+
+
+def _emit_inspect(report: InspectReport, *, json_output: bool) -> None:
+    if json_output:
+        _write_local_stdout(json.dumps(report.to_dict(), sort_keys=True) + "\n")
+        return
+    message = format_inspect_report(report)
+    if report.errors:
+        print(f"agent-dlp: {message}", file=sys.stderr)
+    else:
+        _write_local_stdout(message + "\n")
+
+
+def _run_inspect(scanner: Scanner, args: argparse.Namespace) -> int:
+    strict = bool(args.strict)
+    try:
+        report = inspect_json_input(scanner, _read_local_input(args.path), strict=strict)
+    except UnsupportedInputError as exc:
+        report = inspect_error_report(exc.code, str(exc), strict=strict)
+    except Exception:
+        report = inspect_error_report("internal_error", "Local request inspection failed.", strict=strict)
+    _emit_inspect(report, json_output=args.json)
+    return _inspect_exit_code(report)
+
+
 def _scan_or_sanitize(args: argparse.Namespace) -> int:
     try:
         scanner = Scanner(load_policy(local_policy_path(args.config_file, args.dlp_policy_file)), local_models_only=True)
@@ -750,6 +807,8 @@ def _scan_or_sanitize(args: argparse.Namespace) -> int:
     except Exception:
         print("agent-dlp: Could not initialize the local scanner.", file=sys.stderr)
         return 2
+    if args.command == "inspect":
+        return _run_inspect(scanner, args)
     if args.command == "scan":
         if len(args.paths) > 1:
             return _scan_batch(scanner, args.paths, json_output=args.json)
@@ -916,7 +975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.error("a command is required")
     if args.dlp_policy_file is not None:
-        parser.error("--dlp-policy-file requires scan or sanitize")
+        parser.error("--dlp-policy-file requires scan, sanitize, or inspect")
     if args.command == "detectors":
         return run_detectors(args)
     return _run_stack(args, parser)

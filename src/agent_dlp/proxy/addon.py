@@ -207,7 +207,9 @@ class DLP:
                 reason="request_too_large",
                 request_bytes=declared,
             )
-            self.stats.record_outcome_deferred(RequestOutcome.FAILED, status=413, event=event)
+            self.stats.record_outcome_deferred(
+                RequestOutcome.FAILED, reason="request_too_large", status=413, event=event,
+            )
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
         """Early-reject strict unmapped hosts and oversized declared Content-Length bodies."""
@@ -448,7 +450,7 @@ class DLP:
             request_bytes=request_bytes,
             scan_ms=scan_ms,
         )
-        await self.stats.record_outcome_async(RequestOutcome.FAILED, status=status, event=event)
+        await self.stats.record_outcome_async(RequestOutcome.FAILED, reason=reason, status=status, event=event)
 
     async def _forward_protected(
         self,

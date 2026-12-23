@@ -222,6 +222,7 @@ class DLPStats:
             "rejected_by_reason": {},
             "blocked": 0,
             "blocked_by_status": {"413": 0, "422": 0, "503": 0},
+            "blocked_by_reason": {},
             "unmapped_routes": {"allowed": 0, "blocked": 0},
             "secrets_total": 0,
             "redactions_total": 0,
@@ -320,6 +321,9 @@ class DLPStats:
         self.data[field] += 1
         if field == RequestOutcome.FAILED:
             self.data["blocked_by_status"][str(status)] += 1
+            if reason:
+                blocked_reasons: dict[str, int] = self.data.setdefault("blocked_by_reason", {})
+                blocked_reasons[reason] = blocked_reasons.get(reason, 0) + 1
         if field == RequestOutcome.REJECTED and reason:
             reasons: dict[str, int] = self.data.setdefault("rejected_by_reason", {})
             reasons[reason] = reasons.get(reason, 0) + 1

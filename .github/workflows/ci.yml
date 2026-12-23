@@ -110,6 +110,15 @@ jobs:
           fi
           "$quality_python" scripts/quality_gate.py
 
+      - name: Run deterministic property fuzz checks
+        shell: bash
+        run: |
+          dlp_python=.venvs/runtime/bin/python
+          if [[ -x .venvs/runtime/Scripts/python.exe ]]; then
+            dlp_python=.venvs/runtime/Scripts/python.exe
+          fi
+          "$dlp_python" -m benchmarks.property_fuzz --cases 500
+
       - name: Lint PowerShell scripts (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

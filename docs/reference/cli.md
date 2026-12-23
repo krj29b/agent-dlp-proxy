@@ -165,6 +165,20 @@ With zero detections, the decision is `allow`. Completed reports also include a 
 
 `sanitize` applies every resolved detection and buffers the result before writing it to stdout. Usage, policy, input, and scanning errors produce a diagnostic on stderr and leave stdout empty. The commands process the supplied text as plain text, so sanitization can change the syntax of structured files. Their coverage depends on the configured detectors and is limited to the supplied input. See the [standalone scanner trust boundary](../security/threat-model.md#standalone-local-scanner).
 
+### Offline proxy-walker preview (`inspect`)
+
+`agent-dlp inspect` runs the exact proxy JSON request walker (`Scanner.sanitize(..., commit=False, scope=None)`) offline against a single UTF-8 JSON object without starting `mitmdump`, touching the network, writing proxy logs/stats, or outputting reverse mappings.
+
+```bash
+agent-dlp inspect request.json
+agent-dlp inspect --stdin --json < request.json
+agent-dlp --dlp-policy-file team-policy.toml inspect --strict --json request.json
+```
+
+> **Warning:** `transformed_request` prints any **undetected** sensitive input text to stdout. Never run `inspect` on live captures in shared logs, and treat stdout as potentially sensitive. Reverse placeholder mappings and raw policy literals are never emitted in metadata or errors.
+
+The JSON report (`--json`, `schema_version: 1`) includes `status` (`"completed"` or `"error"`), `strict`, `transformed`, `blocked`, `matches`, `categories` (counts of non-`LITERAL` placeholder kinds), `warnings`, `transformed_request` (`null` on error or block), `errors` (`input_id`, fixed `code`, safe `message`), and metadata-only `detector` provenance. Exit codes are `0` (completed), `1` (blocked by policy or budget: `sensitive_field`, `mapping_budget`, `request_too_large`), `2` (usage, policy, or execution error: `incomplete_evaluation`, `internal_error`), and `3` (input error: `input_too_large`, `invalid_utf8`, `unsupported_file_type`, `symlink_rejected`, `unreadable_input`, `invalid_json`).
+
 ## Agent-native runtime hooks
 
 `agent-dlp hook` runs a synchronous, stdlib-only local runtime adapter on stdin without starting the proxy, Headroom, or consulting a local CA. `agent-dlp hooks` manages opt-in user-settings installation, inspection, and readiness verification.
@@ -201,6 +215,8 @@ Use `agent-dlp stats --json` or `python -m agent_dlp.stack.manager stats --json`
 DLP uptime and in-flight counts reflect the latest saved snapshot. The proxy resets the snapshot at startup and updates it after request processing and response or transport completion. Headroom statistics use live service probes with local logs as a fallback. When running services are stopped with `agent-dlp stop`, the CLI best-effort freezes a combined snapshot to `<state_dir>/last-run-stats.json` (or `--save-stats PATH`) before terminating Headroom.
 
 To record a bounded per-flow metadata timeline during workload evaluation, pass `--event-log` before the command (or set `DLP_EVENT_LOG=1` or `[observability] event_log = true`) to write `<state_dir>/dlp-events.jsonl` (rotated at 5 MiB to `dlp-events.jsonl.1`), and summarize runs offline with `python -m benchmarks.eval_report <events.jsonl> [--stats <exported.json>] [--compare <baseline.json>]`.
+
+When a rejection or block carries a fixed proxy reason code, `agent-dlp stats` tracks `blocked_by_reason` alongside `rejected_by_reason` and adds static `reason_explanations` (`explanation` and `next_step`) in both text and JSON output. Event log records with a known reason code include matching static `reason_explanation` and `reason_next_step` fields (omitted when `reason` is `null`). These strings never include provider error text, headers, or request values.
 
 ## Session reports
 

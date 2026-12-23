@@ -68,6 +68,9 @@ class StabilitySuiteTests(unittest.TestCase):
             self.assertTrue(report["passed"])
             self.assertEqual(report["types"]["cases"], 25)
             self.assertEqual(report["sse"]["cases"], 25)
+            self.assertEqual(set(report["sse"]["by_dialect"]), set(property_fuzz.SSE_DIALECTS))
+            self.assertTrue(report["error_hygiene"]["passed"])
+            self.assertEqual(report["error_hygiene"]["cases"], 25)
 
 
 if __name__ == "__main__":
