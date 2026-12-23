@@ -36,7 +36,9 @@ from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, decode_stream, e
 from agent_dlp import cli as agent_dlp
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RoutePolicy, RuntimeConfig
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
-from agent_dlp.proxy.addon import DLP, ENDPOINTS, _unwrap_stream, route
+from agent_dlp.proxy.addon import DLP
+from agent_dlp.proxy.response_handler import unwrap_stream
+from agent_dlp.proxy.transport import ENDPOINTS, route
 from agent_dlp.proxy.routes import load_route_registry
 from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session, session_exists
 from agent_dlp.stack import manager as stack
@@ -195,7 +197,7 @@ class IntegrationDLP(DLP):
             self._observe("response", flow)
 
     def error(self, flow: mitm_http.HTTPFlow) -> None:
-        stream = _unwrap_stream(flow.response)
+        stream = unwrap_stream(flow.response)
         terminal = bool(stream and stream.terminal)
         super().error(flow)
         if not self.probe:

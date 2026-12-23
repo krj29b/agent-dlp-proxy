@@ -6,7 +6,7 @@
 
 - `src/agent_dlp/dlp/` — deterministic DLP engine (`types.py`, `secrets.py`, `pii.py`, `policy.py`, `provenance.py`, `engine.py`, `sse.py`, `local.py`, `usage.py`) plus optional Layer 4 prose NER (`prose.py`).
 - `src/agent_dlp/hooks/` — extensible agent-native DLP runtime hook adapters and lifecycle manager (`types.py`, `engine.py`, `adapters.py`, `lifecycle.py`) for `claude-code`, `codex`, `gemini-cli`, `cursor`, and `opencode`.
-- `src/agent_dlp/proxy/` — mitmproxy addon (`addon.py`) routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders, plus `routes.py` and `session.py`.
+- `src/agent_dlp/proxy/` — modular mitmproxy addon (`addon.py`) routing mapped HTTPS JSON/SSE endpoints (`ENDPOINTS`) through Headroom and restoring per-request placeholders, split across `request_handler.py`, `response_handler.py`, `transport.py`, `resource_budget.py`, `telemetry.py`, `events.py`, `routes.py`, and `session.py`.
 - `src/agent_dlp/stack/` — cross-platform lifecycle manager (`manager.py`: `start`, `ensure`, `stop`, `stats`) for mitmproxy (`8080`) and Headroom backends (`8781` Anthropic, `8782` OpenAI/Codex, `8783` Google), plus `state.py`, `runner.py`, `report.py`, and `ca.py`.
 - `src/agent_dlp/cli.py`, `src/agent_dlp/config.py`, `src/agent_dlp/diagnostics.py`, `agent-dlp.sh`, `install-wrappers.sh` — unified CLI (`python -m agent_dlp`), runtime configuration, diagnostics, Bash entry point, and PATH wrapper installer.
 - `tests/` — test suites (`tests/test_dlp.py`, `tests/test_integration.py`, `tests/test_install.sh`) and optional Dockerized Linux parity / hermetic E2E harness (`tests/docker/`).
@@ -61,7 +61,7 @@ Before every commit, run `scripts/quality_gate.py` across the entire project. It
 - **Radon**: cyclomatic complexity `CC <= 10` for every block
 - **Pyright**: zero static type errors (`pyproject.toml` `[tool.pyright]`, Python 3.12)
 - **ShellCheck**: zero warnings/errors across `*.sh`
-- **Coverage**: `>= 85%` branch coverage on `src/agent_dlp/dlp/` (excluding optional ML `src/agent_dlp/dlp/prose.py`) and `src/agent_dlp/proxy/addon.py`, and `>= 80%` across all configured coverage sources
+- **Coverage**: `>= 85%` branch coverage on `src/agent_dlp/dlp/` (excluding optional ML `src/agent_dlp/dlp/prose.py`) and `src/agent_dlp/proxy/`, and `>= 80%` across all configured coverage sources
 - **AGENTS.md exception register**: exact synchronization with inline (`# unref: ignore`, `# noqa`, `# type: ignore`) and configured suppressions
 - **Repo hygiene**: required sensitive patterns in `.gitignore` and zero tracked secret/CA/log artifacts
 

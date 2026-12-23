@@ -21,7 +21,8 @@ from mitmproxy.http import Headers, HTTPFlow, Request, Response
 from agent_dlp.dlp.engine import MAX_CACHE, MAX_SESSION_MAPPINGS, Scanner
 from agent_dlp.dlp.policy import Policy
 from agent_dlp.dlp.sse import MAX_BODY, SSE, dump, restore_json
-from agent_dlp.proxy.addon import DLP, MAX_RECENT_EVENTS
+from agent_dlp.proxy.addon import DLP
+from agent_dlp.proxy.telemetry import MAX_RECENT_EVENTS
 from agent_dlp.stack import manager as stack
 from agent_dlp.stack import runner as service_runner
 from agent_dlp.stack.state import Phase, StackState, read_state, write_state
