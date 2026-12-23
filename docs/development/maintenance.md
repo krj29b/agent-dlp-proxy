@@ -4,6 +4,25 @@
 
 This guide defines the routine maintenance operations that keep dependencies, qualification baselines, documentation, and security gates healthy between releases (`P3-08`).
 
+## macOS CI and retries
+
+[CI](../../.github/workflows/ci.yml) runs quality, three installation modes, diagnostic privacy,
+and upgrade/rollback sequentially on one macOS runner. Each install, privacy, and upgrade
+check has a separate Git worktree. Linux jobs publish the six existing check names.
+Missing or unsuccessful outcomes fail those checks. For logs, open **macOS validation**.
+
+The [retry workflow](../../.github/workflows/retry-macos.yml) runs from the default branch
+after a failed CI run. It requires an unassigned macOS job with no steps and GitHub's
+hosted runner acquisition error. It waits 30 seconds after attempt one and 60 seconds
+after attempt two, then requests a rerun of that job and its dependents. Manual reruns
+count toward the three-attempt limit. It skips superseded PR runs and cannot retry test
+failures. If the limit is reached or evidence is missing, inspect the annotations before
+manually rerunning **macOS validation**.
+
+The retry job has Actions write and Checks read access. Keep it independent of checkout,
+PR code, artifacts, and caches. Run `bash tests/test_macos_retry.sh` with jq to test its
+decision logic offline.
+
 ## Automated weekly qualification
 
 [CI](../../.github/workflows/ci.yml) runs on a weekly schedule (`0 6 * * 1` UTC, Monday 06:00 UTC) and on manual `workflow_dispatch`. In addition to the standard PR matrix (four-platform quality gate, clean-install matrix, full-stack integration, upgrade/rollback, reproducible build, and `dlp`/`headroom` dependency audits), scheduled and manually dispatched runs execute the **`weekly-qualification`** job:
