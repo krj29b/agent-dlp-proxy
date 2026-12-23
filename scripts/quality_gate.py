@@ -392,10 +392,10 @@ def _run_branch_coverage() -> bool:
             core_ok = _check_branch_scope(
                 runtime_py,
                 env,
-                "Core DLP and addon",
+                "Core DLP and proxy",
                 MIN_CORE_BRANCH_COVERAGE,
                 tmp_path / "core.json",
-                include="src/agent_dlp/dlp/*,src/agent_dlp/proxy/addon.py",
+                include="src/agent_dlp/dlp/*,src/agent_dlp/proxy/*",
             )
             total_ok = _check_branch_scope(
                 runtime_py,

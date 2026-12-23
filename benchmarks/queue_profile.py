@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from agent_dlp.dlp.engine import DEFAULT_SCOPE, Scanner
 from agent_dlp.dlp.policy import Policy
-from agent_dlp.proxy import addon
+from agent_dlp.proxy import request_handler, resource_budget
 from benchmarks.qualification import KINDS, Fixture, Row, distribution, fixture, save
 
 
@@ -26,10 +26,10 @@ class Timing:
 
 
 _CURRENT = ContextVar[Timing]("request_timing")
-_SCAN = addon._scan_uncommitted
+_SCAN = request_handler.scan_uncommitted
 
 
-class TimedAdmission(addon.ScanAdmission):
+class TimedAdmission(resource_budget.ScanAdmission):
     async def acquire(self, size: int) -> None:
         await super().acquire(size)
         _CURRENT.get().admitted = time.perf_counter_ns()
@@ -37,7 +37,7 @@ class TimedAdmission(addon.ScanAdmission):
 
 def _worker(
     scanner: Scanner, body: bytes | None, encoding: str, scope: str | None, *, strict: bool = False,
-) -> addon.ScanResult:
+) -> request_handler.ScanResult:
     # asyncio.to_thread propagates the request's ContextVar to this worker.
     timing = _CURRENT.get()
     timing.dispatched = time.perf_counter_ns()
@@ -50,20 +50,23 @@ def _worker(
 
 async def _request(
     case: Fixture, scanner: Scanner, admission: TimedAdmission,
-) -> tuple[Timing, addon.ScanResult] | None:
+) -> tuple[Timing, request_handler.ScanResult] | None:
     timing = Timing()
     _CURRENT.set(timing)
     timing.start = time.perf_counter_ns()
     try:
-        result = await addon._scan_request(scanner, case.body, admission=admission)
-    except addon.CapacityExceeded:
+        result = await request_handler.scan_request(scanner, case.body, admission=admission)
+    except resource_budget.CapacityExceeded:
         return None
     timing.end = time.perf_counter_ns()
     return timing, result
 
 
 def _capacity(size: int) -> int:
-    return min(addon.MAX_PENDING_SCAN_BYTES // size, addon.MAX_ACTIVE_SCANS + addon.MAX_QUEUED_SCANS)
+    return min(
+        resource_budget.MAX_PENDING_SCAN_BYTES // size,
+        resource_budget.MAX_ACTIVE_SCANS + resource_budget.MAX_QUEUED_SCANS,
+    )
 
 
 async def burst(cases: Sequence[Fixture], warm: bool) -> list[Timing]:
@@ -77,7 +80,7 @@ async def burst(cases: Sequence[Fixture], warm: bool) -> list[Timing]:
         scanner.reset_metrics()
     # The offline process has no other proxy traffic. Use a function replacement
     # rather than a recording mock, which would retain entire request arguments.
-    with patch.object(addon, "_scan_uncommitted", _worker):
+    with patch.object(request_handler, "scan_uncommitted", _worker):
         results = await asyncio.gather(*(_request(case, scanner, admission) for case in cases))
     timings: list[Timing] = []
     for case, result in zip(cases, results, strict=True):

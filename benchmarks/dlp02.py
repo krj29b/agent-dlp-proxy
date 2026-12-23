@@ -15,7 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 from agent_dlp.dlp.sse import MAX_BODY
-from agent_dlp.proxy.addon import MAX_ACTIVE_SCANS, MAX_PENDING_SCAN_BYTES, MAX_QUEUED_SCANS
+from agent_dlp.proxy.resource_budget import MAX_ACTIVE_SCANS, MAX_PENDING_SCAN_BYTES, MAX_QUEUED_SCANS
 from tests import test_integration
 from tests.test_integration import CANARY, Mode, ProviderCase, RunningStack, provider_cases, running_stack
 
@@ -26,11 +26,11 @@ SCAN_GATE = """
 from pathlib import Path
 import time
 
-from agent_dlp.proxy import addon
+from agent_dlp.proxy import request_handler
 from tests.test_integration import addons
 
 release = Path(__file__).with_name("release-scans")
-original_scan = addon._scan_uncommitted
+original_scan = request_handler.scan_uncommitted
 
 
 def scan(scanner, body, *args, **kwargs):
@@ -43,7 +43,7 @@ def scan(scanner, body, *args, **kwargs):
     return original_scan(scanner, body, *args, **kwargs)
 
 
-addon._scan_uncommitted = scan
+request_handler.scan_uncommitted = scan
 """
 
 

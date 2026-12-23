@@ -1,1 +1,1 @@
-"""HTTP interception, provider routing, and run-scoped proxy authorization."""
+"""HTTP interception, DLP handlers, transport helpers, routing, and session isolation."""

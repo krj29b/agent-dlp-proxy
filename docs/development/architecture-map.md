@@ -19,7 +19,13 @@
 | src/agent_dlp/dlp/local.py | Standalone scanning |
 | src/agent_dlp/hooks/ | Agent-native runtime DLP hook adapters and lifecycle |
 | src/agent_dlp/dlp/sse.py | JSON and streaming restoration |
-| src/agent_dlp/proxy/addon.py | HTTP interception and transport |
+| src/agent_dlp/proxy/addon.py | mitmproxy hook dispatch and flow/session lifecycle |
+| src/agent_dlp/proxy/request_handler.py | Request classification, scanning, and failure mapping |
+| src/agent_dlp/proxy/response_handler.py | Buffered JSON and streaming SSE restoration |
+| src/agent_dlp/proxy/transport.py | HTTP framing, codecs, and forwarding rewrites |
+| src/agent_dlp/proxy/resource_budget.py | Byte budgets and worker scan admission control |
+| src/agent_dlp/proxy/telemetry.py | Session statistics, restoration summaries, and redaction counts |
+| src/agent_dlp/proxy/events.py | Flow event schema, outcomes, and bounded JSONL logging |
 | src/agent_dlp/proxy/routes.py | Provider and gateway routing |
 | src/agent_dlp/proxy/session.py | Run-scoped proxy authorization and session cleanup |
 | src/agent_dlp/config.py | Runtime configuration |
