@@ -1,0 +1,63 @@
+name: Retry macOS runner acquisition
+
+on:
+  # Metadata only. No checkout, caches, artifacts, or PR-controlled commands.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      # Never check out PR code or consume artifacts with this write token.
+      - name: Retry only an unstarted macOS job with a hosted runner acquisition error
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          base="repos/$GITHUB_REPOSITORY"
+          run="$base/actions/runs/$RUN_ID"
+          jobs=$(gh api "$run/attempts/$ATTEMPT/jobs?per_page=100")
+          candidate=$(jq -r '
+            [.jobs[] | select(.name == "macOS validation" and .labels == ["macos-latest"]
+              and .status == "completed" and .conclusion != "success"
+              and (.steps | length) == 0 and (.runner_id // 0) == 0)]
+            | select(length == 1) | .[0] | [.id, (.check_run_url | split("/") | last | tonumber)] | @tsv' <<< "$jobs")
+          if [[ -z "$candidate" ]]; then exit 0; fi
+          read -r job check <<< "$candidate"
+          [[ "$job" =~ ^[0-9]+$ && "$check" =~ ^[0-9]+$ ]]
+
+          annotations=$(gh api "$base/check-runs/$check/annotations")
+          if ! jq -e 'any(.[]; .message == "The job was not acquired by Runner of type hosted even after multiple attempts")' <<< "$annotations" >/dev/null; then
+            exit 0
+          fi
+
+          # Back off and leave manual reruns and superseded PRs alone.
+          sleep "$((30 * ATTEMPT))"
+          current=$(gh api "$run")
+          if ! jq -e --argjson attempt "$ATTEMPT" '
+            .run_attempt == $attempt and $attempt >= 1 and $attempt < 3 and .status == "completed" and .conclusion == "failure"
+          ' <<< "$current" >/dev/null; then exit 0; fi
+          if [[ $(jq -r '.event' <<< "$current") == pull_request ]]; then
+            # A stale rerun could cancel CI for a newer commit on this PR.
+            recent=$(gh api "$base/actions/workflows/ci.yml/runs?event=pull_request&per_page=100")
+            if ! jq -e --argjson source "$current" '
+              [.workflow_runs[] | select(.head_branch == $source.head_branch
+                and .head_repository.id == $source.head_repository.id)]
+              | max_by(.run_number).id == $source.id
+            ' <<< "$recent" >/dev/null; then exit 0; fi
+          fi
+          gh api --method POST "$base/actions/jobs/$job/rerun"
