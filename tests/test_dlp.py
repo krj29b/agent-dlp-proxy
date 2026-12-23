@@ -77,23 +77,27 @@ from agent_dlp.dlp.secrets import _scan_structured, scan_secrets
 from agent_dlp.dlp.sse import split_safe_and_hold
 from agent_dlp.dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, apply_spans, is_allowed, resolve_spans
 from agent_dlp.proxy import addon as dlp_headroom_addon
-from agent_dlp.proxy.addon import (
-    DLP,
-    DLPStats,
-    MAX_BODY,
-    MAX_EVENT_TOKENS,
-    MAX_ENDPOINT_ENTRIES,
-    MAX_RECENT_EVENTS,
-    RequestOutcome,
-    SSE,
-    Scanner,
-    classify_request,
-    count_redactions,
-    restore_json,
-    route,
-    sanitize_request,
-    _scan_uncommitted,
+from agent_dlp.proxy import (
+    events as proxy_events,
+    request_handler as proxy_request_handler,
+    resource_budget as proxy_resource_budget,
+    response_handler as proxy_response_handler,
+    telemetry as proxy_telemetry,
+    transport as proxy_transport,
 )
+from agent_dlp.proxy.addon import DLP
+from agent_dlp.proxy.events import RequestOutcome
+from agent_dlp.proxy.request_handler import classify_request, sanitize_request, scan_uncommitted as _scan_uncommitted
+from agent_dlp.proxy.telemetry import (
+    DLPStats,
+    MAX_ENDPOINT_ENTRIES,
+    MAX_EVENT_TOKENS,
+    MAX_RECENT_EVENTS,
+    count_redactions,
+)
+from agent_dlp.proxy.transport import route
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.sse import MAX_BODY, SSE, restore_json
 from agent_dlp.proxy.routes import (
     DEFAULT_ROUTES,
     AgentSpec,
@@ -2218,11 +2222,11 @@ class TransportTests(unittest.TestCase):
         payload = {"arguments": json.dumps({"key": token}), "other": token}
         expected = sse_module.dump(restore_json(payload, {token: original}))
         body = json.dumps(payload).encode()
-        with patch("agent_dlp.proxy.addon.MAX_RESTORED_BYTES", len(expected)):
-            restored, result = dlp_headroom_addon._restore_response_body(body, "identity", "application/json", {token: original})
+        with patch("agent_dlp.proxy.response_handler.MAX_RESTORED_BYTES", len(expected)):
+            restored, result = proxy_response_handler.restore_response_body(body, "identity", "application/json", {token: original})
             self.assertEqual((restored, result.placeholders), (expected, 2))
-        with patch("agent_dlp.proxy.addon.MAX_RESTORED_BYTES", len(expected) - 1), self.assertRaises(sse_module.OutputLimit):
-            dlp_headroom_addon._restore_response_body(body, "identity", "application/json", {token: original})
+        with patch("agent_dlp.proxy.response_handler.MAX_RESTORED_BYTES", len(expected) - 1), self.assertRaises(sse_module.OutputLimit):
+            proxy_response_handler.restore_response_body(body, "identity", "application/json", {token: original})
 
     def test_restoration_capacity_recovers_after_overload(self) -> None:
         from contextlib import ExitStack
@@ -2244,8 +2248,8 @@ class TransportTests(unittest.TestCase):
         mapping = {token: "x" * (limit // 2)}
         tracemalloc.start()
         try:
-            with patch("agent_dlp.proxy.addon.MAX_RESTORED_BYTES", limit), self.assertRaises(sse_module.OutputLimit):
-                dlp_headroom_addon._restore_response_body(raw, "identity", "application/json", mapping)
+            with patch("agent_dlp.proxy.response_handler.MAX_RESTORED_BYTES", limit), self.assertRaises(sse_module.OutputLimit):
+                proxy_response_handler.restore_response_body(raw, "identity", "application/json", mapping)
             _, peak = tracemalloc.get_traced_memory()
             self.assertLess(peak, 8 * limit)
         finally:
@@ -2293,8 +2297,8 @@ class TransportTests(unittest.TestCase):
     def test_provider_failure_with_fragmented_and_buffered_sse(self) -> None:
         token = "[REDACTED_SECRET_123]"
         for path, transcript in TRANSCRIPTS.items():
-            spec = next(route for route in dlp_headroom_addon.DEFAULT_ROUTES.routes if route.compiled().fullmatch(path))
-            protocol = dlp_headroom_addon._stream_protocol(spec, path)
+            spec = next(route for route in DEFAULT_ROUTES.routes if route.compiled().fullmatch(path))
+            protocol = proxy_transport.stream_protocol(spec, path)
             delta = encode_stream(transcript(token)[:1])
             wrong = b'data: {"type":"message_stop"}\n\n'
             if protocol == sse_module.StreamProtocol.ANTHROPIC:
@@ -2313,7 +2317,7 @@ class TransportTests(unittest.TestCase):
                 self.assertNotIn(wrong, output)
                 self.assertFalse(stream.pending)
                 with self.assertRaisesRegex(sse_module.MalformedStream, "malformed_stream"):
-                    dlp_headroom_addon._restore_response_body(
+                    proxy_response_handler.restore_response_body(
                         wire, "identity", "text/event-stream", {token: "fixture"}, protocol=protocol,
                     )
 
@@ -2910,16 +2914,16 @@ class DlpHookTests(unittest.TestCase):
             started, resume = Event(), Event()
             snapshots: list[dict[str, str]] = []
 
-            def paused(*args: Any) -> tuple[bytes, dlp_headroom_addon.Restoration]:
+            def paused(*args: Any) -> tuple[bytes, proxy_telemetry.Restoration]:
                 snapshots.append(args[3])
                 started.set()
                 if not resume.wait(5) or fail:
                     raise ValueError("fixture")
-                return b"{}", dlp_headroom_addon.Restoration()
+                return b"{}", proxy_telemetry.Restoration()
 
             response = Response.make(200, b"{}")
             response.encode("gzip")
-            with patch.object(dlp_headroom_addon, "_restore_response_body", side_effect=paused):
+            with patch.object(proxy_response_handler, "restore_response_body", side_effect=paused):
                 task = asyncio.create_task(addon._restore_flow_response(
                     response, "application/json", {"placeholder": "fixture"}, scope=None,
                     protocol=sse_module.StreamProtocol.GENERIC,
@@ -2951,17 +2955,17 @@ class DlpHookTests(unittest.TestCase):
             path = root / "events.jsonl"
             stats = DLPStats(root / "stats.json", event_log=path)
             started, resume = Event(), Event()
-            writer = dlp_headroom_addon.EventLogWriter
+            writer = proxy_events.EventLogWriter
             write = writer.write_lines
 
-            def paused(target: dlp_headroom_addon.EventLogWriter, lines: Sequence[bytes]) -> None:
+            def paused(target: proxy_events.EventLogWriter, lines: Sequence[bytes]) -> None:
                 started.set()
                 if not resume.wait(5):
                     raise TimeoutError
                 write(target, lines)
 
-            with patch.object(writer, "write_lines", paused), patch.object(dlp_headroom_addon, "MAX_PENDING_EVENTS", 2):
-                event = dlp_headroom_addon.FlowEvent(outcome="protected")
+            with patch.object(writer, "write_lines", paused), patch.object(proxy_events, "MAX_PENDING_EVENTS", 2):
+                event = proxy_events.FlowEvent(outcome="protected")
                 try:
                     await asyncio.wait_for(stats.record_outcome_async("requests", event=event), 1)
                     self.assertTrue(await asyncio.to_thread(started.wait, 1))
@@ -2982,9 +2986,9 @@ class DlpHookTests(unittest.TestCase):
             root = Path(folder)
             path = root / "events.jsonl"
             stats = DLPStats(root / "stats.json", event_log=path, max_event_log_bytes=600)
-            event = dlp_headroom_addon.FlowEvent(outcome="protected")
+            event = proxy_events.FlowEvent(outcome="protected")
             with (
-                patch.object(dlp_headroom_addon, "MAX_PENDING_EVENTS", 2),
+                patch.object(proxy_events, "MAX_PENDING_EVENTS", 2),
                 patch.object(stats, "_schedule_flush"),
             ):
                 for _ in range(4):
@@ -2993,7 +2997,7 @@ class DlpHookTests(unittest.TestCase):
             stats._flush_pending()
             self.assertLessEqual(path.stat().st_size, 600)
             self.assertTrue(path.with_name("events.jsonl.1").exists())
-            with patch.object(dlp_headroom_addon, "MAX_PENDING_EVENT_BYTES", 10):
+            with patch.object(proxy_events, "MAX_PENDING_EVENT_BYTES", 10):
                 stats.record_outcome("requests", event=event)
             stats.record_outcome("requests", event=replace(event, endpoint="recovered"))
             self.assertIn("recovered", path.read_text(encoding="utf-8"))
@@ -3002,14 +3006,14 @@ class DlpHookTests(unittest.TestCase):
     def test_rewrites_invalidate_body_metadata_only_when_changed(self) -> None:
         headers = dict.fromkeys(("Content-Digest", "Content-MD5", "Signature", "Signature-Input"), "fixture")
         request = Request.make("POST", "https://example.invalid/", b"before", {**headers})
-        dlp_headroom_addon.prepare_origin(request, 443, b"before")
+        proxy_transport.prepare_origin(request, 443, b"before")
         self.assertTrue(all(name in request.headers for name in headers))
-        dlp_headroom_addon.prepare_origin(request, 443, b"after")
+        proxy_transport.prepare_origin(request, 443, b"after")
         self.assertFalse(any(name in request.headers for name in headers))
         response = Response.make(200, b"before", {**headers, "ETag": '"original"'})
-        dlp_headroom_addon._replace_body(response, b"before")
+        proxy_transport.replace_body(response, b"before")
         self.assertIn("etag", response.headers)
-        dlp_headroom_addon._replace_body(response, b"after")
+        proxy_transport.replace_body(response, b"after")
         self.assertNotIn("etag", response.headers)
         self.assertFalse(any(name in response.headers for name in headers))
         self.assertEqual(response.headers["content-length"], "5")
@@ -3280,13 +3284,13 @@ class DlpHookTests(unittest.TestCase):
 
     def test_single_stream_codec_boundaries(self) -> None:
         limit = 1024
-        with patch.object(dlp_headroom_addon, "MAX_BODY", limit):
+        with patch.object(proxy_transport, "MAX_BODY", limit):
             for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress), ("zstd", zstd_codec.compress)):
                 with self.subTest(encoding=encoding):
-                    decode = dlp_headroom_addon._checked_body
+                    decode = proxy_transport.decode_body
                     for payload in (b"", b"x" * limit):
                         self.assertEqual(decode(compress(payload), encoding), payload)
-                    with self.assertRaises(dlp_headroom_addon.RequestTooLarge):
+                    with self.assertRaises(proxy_transport.RequestTooLarge):
                         decode(compress(b"x" * (limit + 1)), encoding)
                     for wire, reason in (
                         (b"", "truncated_compressed_body"),
@@ -3295,7 +3299,7 @@ class DlpHookTests(unittest.TestCase):
                         (compress(b"body") + b"suffix", "trailing_compressed_data"),
                         (compress(b"x" * limit) + compress(b"more"), "trailing_compressed_data"),
                     ):
-                        with self.assertRaisesRegex(dlp_headroom_addon.BodyEncodingError, reason):
+                        with self.assertRaisesRegex(proxy_transport.BodyEncodingError, reason):
                             decode(wire, encoding)
 
     def test_trailing_compressed_data_rejected_by_proxy_hooks(self) -> None:
@@ -3397,7 +3401,7 @@ class DlpHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             addon = self._make_addon(folder)
             addon.config = replace(addon.config, mode=Mode.DLP_ONLY, route_policy=RoutePolicy.STRICT)
-            addon.forward = dlp_headroom_addon.prepare_origin
+            addon.forward = proxy_transport.prepare_origin
             authorization = "Bearer " + canary
             request = Request.make("POST", "https://api.anthropic.com/v1/messages", json.dumps(payload).encode(), {
                 "content-type": "application/json", "authorization": authorization,
@@ -3438,7 +3442,7 @@ class DlpHookTests(unittest.TestCase):
                     mapping = {"[REDACTED_SECRET_1]": "synthetic fixture"}
                     with (
                         patch.object(addon.scanner, "sanitize", return_value=({"input": transformed}, mapping)),
-                        patch("agent_dlp.proxy.addon.MAX_BODY", 64),
+                        patch("agent_dlp.proxy.request_handler.MAX_BODY", 64),
                     ):
                         flow, destinations, downstream = self._run_http_request(addon, body)
                     self.assertEqual((destinations, downstream), ([], []))
@@ -3476,7 +3480,7 @@ class DlpHookTests(unittest.TestCase):
                 return b"{}", mapping, 2
 
             real_to_thread = asyncio.to_thread
-            with patch("agent_dlp.proxy.addon.asyncio.to_thread", new=finish_scan):
+            with patch("agent_dlp.proxy.request_handler.asyncio.to_thread", new=finish_scan):
                 request = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
                 worker = await asyncio.wait_for(started, timeout=2)
                 request.cancel()
@@ -3545,7 +3549,7 @@ class DlpHookTests(unittest.TestCase):
             with self.assertLogs("ai-dlp") as logs:
                 with patch.object(Path, "replace", side_effect=InterruptedError("synthetic private diagnostic")):
                     stats.record_request({"[REDACTED_SECRET_1]": "synthetic fixture"})
-                with patch("agent_dlp.proxy.addon.json.dumps", side_effect=TypeError("synthetic private diagnostic")):
+                with patch("agent_dlp.proxy.telemetry.json.dumps", side_effect=TypeError("synthetic private diagnostic")):
                     stats.record_outcome("blocked")
             self.assertEqual(path.read_bytes(), previous)
             self.assertEqual(list(path.parent.iterdir()), [path])
@@ -3697,7 +3701,7 @@ class DlpHookTests(unittest.TestCase):
             stats = DLPStats(root / "dlp-stats.json", event_log=events_path, max_event_log_bytes=600)
             stats.reset()
             for idx in range(5):
-                event = dlp_headroom_addon.FlowEvent(
+                event = proxy_events.FlowEvent(
                     outcome="protected", endpoint=f"api.openai.com/v1/responses-{idx}", status=200,
                     request_bytes=128, scan_ms=1.2, redactions_total=1, by_kind={"SECRET": 1},
                     response_mime="json", placeholders_restored=1,
@@ -3715,7 +3719,7 @@ class DlpHookTests(unittest.TestCase):
             blocker.write_text("file", encoding="utf-8")
             fail_stats = DLPStats(root / "stats2.json", event_log=blocker / "dlp-events.jsonl")
             fail_stats.reset()
-            sample_event = dlp_headroom_addon.FlowEvent(outcome="rejected", endpoint="api.openai.com/v1/responses", status=415, reason="method")
+            sample_event = proxy_events.FlowEvent(outcome="rejected", endpoint="api.openai.com/v1/responses", status=415, reason="method")
             with self.assertLogs("ai-dlp") as logs:
                 fail_stats.record_outcome("rejected", reason="method", status=415, event=sample_event)
                 fail_stats.record_outcome("rejected", reason="method", status=415, event=sample_event)
@@ -3971,7 +3975,7 @@ class DlpHookTests(unittest.TestCase):
                     raise PermissionError("locked")
                 return real_replace(self_path, target)
 
-            with patch.object(Path, "replace", autospec=True, side_effect=flaky_replace), patch("agent_dlp.proxy.addon.time.sleep"):
+            with patch.object(Path, "replace", autospec=True, side_effect=flaky_replace), patch("agent_dlp.proxy.events.time.sleep"):
                 stats.record_outcome("blocked")
             self.assertEqual(attempts, 3)
             self.assertEqual(json.loads(stats.path.read_text(encoding="utf-8"))["blocked"], 1)
@@ -4156,7 +4160,7 @@ class DlpHookTests(unittest.TestCase):
             await release.wait()
             return fn(*args, **kwargs)
 
-        with patch("agent_dlp.proxy.addon.asyncio.to_thread", new=slow_scan):
+        with patch("agent_dlp.proxy.request_handler.asyncio.to_thread", new=slow_scan):
             req_task = asyncio.create_task(addon.request(cast(HTTPFlow, flow)))
             worker = await asyncio.wait_for(started, timeout=2)
             req_task.cancel()
@@ -4193,7 +4197,7 @@ class DlpHookTests(unittest.TestCase):
                 flow_id="f-413-out",
                 request=FakeRequest(content=b'{"i":"sk-test3333333333abcdefghij"}'),
             )
-            with patch("agent_dlp.proxy.addon.MAX_BODY", 42):
+            with patch("agent_dlp.proxy.request_handler.MAX_BODY", 42):
                 asyncio.run(addon.request(cast(HTTPFlow, big_out)))
             self.assertEqual(big_out.response.status_code, 413)
 
@@ -4717,7 +4721,7 @@ class DlpHookTests(unittest.TestCase):
                 addon.scanner = Scanner(Policy())
                 addon.config = replace(runtime_config.DEFAULT_CONFIG, vault_scope=runtime_config.VaultScope.SHARED)
                 entered, release = Event(), Event()
-                real_scan = dlp_headroom_addon._scan_uncommitted
+                real_scan = proxy_request_handler.scan_uncommitted
 
                 def blocked_scan(*args: Any, **kwargs: Any) -> Any:
                     entered.set()
@@ -4728,7 +4732,7 @@ class DlpHookTests(unittest.TestCase):
                 f1 = FakeFlow(flow_id="f-a1", request=FakeRequest(content=body))
                 f2 = FakeFlow(flow_id="f-a2", request=FakeRequest(content=body))
                 f3 = FakeFlow(flow_id="f-a3", request=FakeRequest(content=body))
-                with patch("agent_dlp.proxy.addon._scan_uncommitted", side_effect=blocked_scan):
+                with patch("agent_dlp.proxy.request_handler.scan_uncommitted", side_effect=blocked_scan):
                     t1 = asyncio.create_task(addon.request(cast(HTTPFlow, f1)))
                     await asyncio.to_thread(entered.wait, 5)
                     t2 = asyncio.create_task(addon.request(cast(HTTPFlow, f2)))
@@ -4766,7 +4770,7 @@ class DlpHookTests(unittest.TestCase):
 
     def test_scan_admission_cancel_during_handoff(self) -> None:
         async def scenario(cancel_before_release: bool) -> None:
-            admission = dlp_headroom_addon.ScanAdmission(max_active=1)
+            admission = proxy_resource_budget.ScanAdmission(max_active=1)
             await admission.acquire(1)
             first = asyncio.create_task(admission.acquire(2))
             second = asyncio.create_task(admission.acquire(4))
@@ -4792,17 +4796,17 @@ class DlpHookTests(unittest.TestCase):
 
     def test_optional_response_inspection_is_bounded_and_offloaded(self) -> None:
         async def scenario() -> None:
-            config = dlp_headroom_addon
+            config = proxy_response_handler
             body = b'{"usage":{"output_tokens":5}}'
             for encoding in ("identity", "gzip"):
                 for size in (127, 128, 129):
                     padded = body.ljust(size)
                     raw = gzip.compress(padded) if encoding == "gzip" else padded
-                    response = dlp_headroom_addon.http.Response.make(200, raw)
+                    response = proxy_response_handler.http.Response.make(200, raw)
                     response.headers["content-encoding"] = encoding
                     with (patch.object(config, "MAX_BODY", 128), patch.object(config, "RESPONSE_OFFLOAD_BYTES", 128),
                           patch.object(asyncio, "to_thread", wraps=asyncio.to_thread) as worker):
-                        result = await config._inspect_unmapped_response(response, frozenset())
+                        result = await config.inspect_unmapped_response(response, frozenset())
                     self.assertEqual(result.usage.output_tokens, 5 if size <= 128 else 0)
                     self.assertEqual(worker.await_count, int(encoding == "gzip" or size == 128))
                     self.assertEqual(response.raw_content, raw)
@@ -5007,7 +5011,7 @@ class CodeFirstScannerTests(unittest.TestCase):
 
     def test_clean_code_corpus_zero_false_positives(self):
         corpus_files = [
-            ROOT / "src" / "agent_dlp" / "proxy" / "addon.py",
+            *sorted((ROOT / "src" / "agent_dlp" / "proxy").glob("*.py")),
             ROOT / "src" / "agent_dlp" / "stack" / "manager.py",
             ROOT / "scripts" / "quality_gate.py",
             ROOT / "pyproject.toml",
@@ -7701,7 +7705,7 @@ class SessionReportTests(unittest.TestCase):
         from datetime import UTC, datetime
 
         from agent_dlp.dlp.usage import UsageSnapshot
-        from agent_dlp.proxy.addon import Restoration
+        from agent_dlp.proxy.telemetry import Restoration
         from agent_dlp.stack.report import build_session_report, write_session_report
 
         with tempfile.TemporaryDirectory() as folder:
@@ -7852,7 +7856,7 @@ class SessionReportTests(unittest.TestCase):
     def test_sse_and_dlp_stats_record_per_session_upstream_usage(self) -> None:
         from agent_dlp.dlp.sse import SSE, StreamProtocol
         from agent_dlp.dlp.usage import UsageSnapshot
-        from agent_dlp.proxy.addon import Restoration
+        from agent_dlp.proxy.telemetry import Restoration
 
         stream = SSE({}, require_terminal=True, protocol=StreamProtocol.ANTHROPIC)
         chunk = (
@@ -9458,6 +9462,109 @@ class EncodedScanningTests(unittest.TestCase):
         self.assertIsNone(encoded_module._decode_utf8_prefix(b"\xff\xfe\xfd\xfc"))
 
 
+class ProxyModuleTests(unittest.TestCase):
+    def test_events_helpers_and_serialization(self) -> None:
+        self.assertIsNone(proxy_events.event_mime(""))
+        self.assertEqual(proxy_events.event_mime("text/event-stream"), "sse")
+        self.assertEqual(proxy_events.event_mime("application/json"), "json")
+        self.assertEqual(proxy_events.event_mime("application/problem+json"), "json")
+        self.assertEqual(proxy_events.event_mime("text/plain"), "other")
+        event = proxy_events.FlowEvent(
+            outcome=RequestOutcome.PROTECTED.value,
+            endpoint="api.openai.com/v1/responses",
+            status=200,
+            request_bytes=64,
+            scan_ms=1.234,
+            redactions_total=2,
+            by_kind={"SECRET": 1, "EMAIL": 1},
+            response_mime="sse",
+            placeholders_restored=2,
+        )
+        raw = proxy_events.serialize_event(event, session_started_at="2026-12-23T00:00:00Z", vault_entries=5)
+        self.assertTrue(raw.endswith("\n"))
+        parsed = json.loads(raw)
+        self.assertEqual(parsed["schema_version"], 1)
+        self.assertEqual(parsed["scan_ms"], 1.23)
+        self.assertEqual(parsed["by_kind"], {"EMAIL": 1, "SECRET": 1})
+        self.assertEqual(parsed["vault_entries"], 5)
+
+    def test_resource_budget_and_metrics_formatting(self) -> None:
+        admission = proxy_resource_budget.ScanAdmission(max_active=2, max_queued=3, max_pending_bytes=500)
+        inflight = proxy_resource_budget.ResourceBudget(100)
+        snapshots = proxy_resource_budget.ResourceBudget(60)
+        self.assertTrue(inflight.reserve(40))
+        self.assertFalse(inflight.reserve(70))
+        inflight.release(0)
+        inflight.release(10)
+        lost = {"[REDACTED_SECRET_1]"}
+        reserved = proxy_resource_budget.reserve_snapshot_budget(snapshots, {"[REDACTED_SECRET_2]": "val"}, lost)
+        self.assertGreater(reserved, 0)
+        metrics = proxy_resource_budget.format_resource_metrics(admission, inflight, snapshots)
+        self.assertEqual(metrics["inflight_mapping_bytes"], 30)
+        self.assertEqual(metrics["inflight_mapping_peak_bytes"], 40)
+        self.assertEqual(metrics["restoration_snapshot_bytes"], reserved)
+        self.assertEqual(metrics["overload_rejections"], 1)
+        inflight.reset()
+        snapshots.reset()
+        self.assertEqual(inflight.snapshot(), (0, 0, 100, 0))
+
+    def test_telemetry_flow_meta_and_terminal_event_helpers(self) -> None:
+        mapping = {"[REDACTED_SECRET_1]": "s1", "[REDACTED_LITERAL_1]": "lit"}
+        meta = proxy_telemetry.build_flow_meta(
+            endpoint="api.openai.com/v1/responses",
+            request_bytes=128,
+            scan_ms=2.5,
+            mapping=mapping,
+        )
+        self.assertEqual(meta["redactions_total"], 1)
+        self.assertEqual(meta["by_kind"], {"SECRET": 1})
+        self.assertIsNone(
+            proxy_telemetry.build_terminal_event(False, meta, status=200, mime="application/json", result=proxy_telemetry.Restoration())
+        )
+        event = proxy_telemetry.build_terminal_event(
+            True, meta, status=200, mime="text/event-stream", result=proxy_telemetry.Restoration(placeholders=1),
+        )
+        assert event is not None
+        self.assertEqual(event.response_mime, "sse")
+        self.assertEqual(event.placeholders_restored, 1)
+
+    def test_request_handler_failure_classification_and_compression_only(self) -> None:
+        cases = (
+            (proxy_transport.RequestTooLarge(), 413, "request_too_large"),
+            (proxy_transport.BodyEncodingError("bad"), 422, "body_encoding"),
+            (proxy_resource_budget.CapacityExceeded("full"), 503, "capacity_exceeded"),
+            (RuntimeError("boom"), 422, "sanitize_error"),
+        )
+        for exc, status, reason in cases:
+            got_status, _, got_reason = proxy_request_handler.classify_protection_failure(exc)
+            self.assertEqual((got_status, got_reason), (status, reason))
+
+        req = Request.make("POST", "https://api.openai.com/v1/responses", b'{"ok":true}', {"content-type": "application/json"})
+        err = asyncio.run(proxy_request_handler.prepare_compression_only(req, 8782, None, proxy_transport.prepare_origin))
+        self.assertIsNone(err)
+        bad_req = Request.make("POST", "https://api.openai.com/v1/responses", b"{not-json", {"content-type": "application/json"})
+        bad_err = asyncio.run(proxy_request_handler.prepare_compression_only(bad_req, 8782, None, proxy_transport.prepare_origin))
+        assert bad_err is not None
+        self.assertEqual(bad_err.status_code, 422)
+
+    def test_transport_and_response_handler_helpers(self) -> None:
+        req = Request.make("POST", "https://api.openai.com/v1/responses", b"{}", {"content-length": "2"})
+        self.assertEqual(proxy_transport.declared_content_length(req), 2)
+        req.headers["content-length"] = "invalid"
+        self.assertIsNone(proxy_transport.declared_content_length(req))
+        self.assertEqual(proxy_transport.client_http_version(req), "HTTP/1.1")
+        req.http_version = "HTTP/2"
+        self.assertEqual(proxy_transport.client_http_version(req), "HTTP/2.0")
+        resp = Response.make(200, b"{}")
+        proxy_transport.write_restoration_error(resp, "session_revoked")
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(json.loads(resp.content or b""), {"error": {"code": "session_revoked"}})
+        self.assertFalse(proxy_response_handler.stream_disconnected_before_terminal(resp))
+        self.assertEqual(proxy_response_handler.finish_stream(resp), proxy_telemetry.Restoration())
+        copied, keys, max_len = proxy_response_handler.restoration_snapshot(None, {"b": "2", "aa": "1"})
+        self.assertEqual((copied, keys, max_len), ({"b": "2", "aa": "1"}, ("aa", "b"), 2))
+
+
 def _selected_suite(
     classes: Sequence[type[unittest.TestCase]], selectors: Sequence[str], parser: argparse.ArgumentParser,
 ) -> unittest.TestSuite:
@@ -9490,7 +9597,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Run Class or Class.test_method (repeatable)",
     )
     args = parser.parse_args(argv)
-    classes: list[type[unittest.TestCase]] = [TransportTests, CrossEventSseTests, DlpHookTests]
+    classes: list[type[unittest.TestCase]] = [ProxyModuleTests, TransportTests, CrossEventSseTests, DlpHookTests]
     if not args.transport_only:
         classes.extend((
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
