@@ -666,6 +666,15 @@ class DLPStats:
         if self._stage_terminal(mime, result, scope=scope, transport=transport, event=event):
             self._schedule_flush()
 
+    def refresh_deferred(self) -> None:
+        """Stage and asynchronously flush a refreshed metrics snapshot when bound to a scanner."""
+        with self.lock:
+            if self._scanner is None:
+                return
+            staged = self._stage_snapshot()
+        if staged:
+            self._schedule_flush()
+
     def _schedule_flush(self) -> None:
         try:
             loop = asyncio.get_running_loop()

@@ -4529,6 +4529,55 @@ class DlpHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(exercise(Path(folder)))
 
+    def test_scope_eviction_refreshes_stats_snapshot(self) -> None:
+        async def flush(stats: DLPStats) -> None:
+            if stats._background_flush is not None:
+                await stats._background_flush
+
+        async def exercise(root: Path) -> None:
+            unbound = DLPStats(root / "unbound-stats.json")
+            unbound.refresh_deferred()
+            self.assertFalse(unbound.path.exists())
+
+            addon = DLP(root / "stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=root)
+            scanner = Scanner(Policy())
+            addon.scanner = scanner
+            addon.stats.reset(scanner=scanner)
+            await flush(addon.stats)
+
+            swept_session, _ = self._connect_scope(addon, root, "swept")
+            scanner.commit_mappings({"[REDACTED_SECRET_1]": "synthetic-swept"}, scope=swept_session.scope_id)
+            addon.stats.refresh_deferred()
+            await flush(addon.stats)
+            before = json.loads(addon.stats.path.read_text(encoding="utf-8"))
+            self.assertGreater(before["vault"]["bytes"], 0)
+            self.assertEqual(before["vault"]["entries"], 1)
+
+            delete_session(root, swept_session.scope_id)
+            addon._sweep_deleted_scopes()
+            await flush(addon.stats)
+            after_sweep = json.loads(addon.stats.path.read_text(encoding="utf-8"))
+            self.assertEqual(after_sweep["vault"]["bytes"], 0)
+            self.assertEqual(after_sweep["vault"]["entries"], 0)
+
+            disc_session, disc_conn = self._connect_scope(addon, root, "disc")
+            scanner.commit_mappings({"[REDACTED_SECRET_2]": "synthetic-disc"}, scope=disc_session.scope_id)
+            addon.stats.refresh_deferred()
+            await flush(addon.stats)
+            self.assertGreater(json.loads(addon.stats.path.read_text(encoding="utf-8"))["vault"]["bytes"], 0)
+
+            delete_session(root, disc_session.scope_id)
+            addon.client_disconnected(disc_conn)
+            await flush(addon.stats)
+            after_disc = json.loads(addon.stats.path.read_text(encoding="utf-8"))
+            self.assertEqual(after_disc["vault"]["bytes"], 0)
+            self.assertEqual(after_disc["vault"]["entries"], 0)
+            addon.done()
+
+        with tempfile.TemporaryDirectory() as folder:
+            asyncio.run(exercise(Path(folder)))
+
     def test_revocation_blocks_inflight_json_and_open_stream(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

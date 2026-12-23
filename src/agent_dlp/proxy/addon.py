@@ -330,7 +330,9 @@ class DLP:
 
     def client_disconnected(self, client: connection.Client) -> None:
         """Check only the disconnecting session. The timer handles unrelated scopes."""
-        self._scope_live(self._conn_scopes.pop(client.id, None))
+        _, evicted = self._evict_dead_scope(self._conn_scopes.pop(client.id, None))
+        if evicted:
+            self.stats.refresh_deferred()
 
     def done(self) -> None:
         """Clear all vaults, active flow mappings, scope maps, and capacity budgets on shutdown."""
@@ -364,18 +366,24 @@ class DLP:
         finally:
             self._schedule_sweep()
 
-    def _scope_live(self, scope: str | None) -> bool:
+    def _evict_dead_scope(self, scope: str | None) -> tuple[bool, bool]:
         if scope is None or scope == DEFAULT_SCOPE or session_exists(self.config.state_dir, scope):
-            return True
-        if self.scanner is not None:
-            self.scanner.delete_scope(scope)
-        return False
+            return True, False
+        evicted = self.scanner is not None and self.scanner.delete_scope(scope)
+        return False, evicted
+
+    def _scope_live(self, scope: str | None) -> bool:
+        return self._evict_dead_scope(scope)[0]
 
     def _sweep_deleted_scopes(self) -> None:
         if self.scanner is None or self.config.vault_scope != VaultScope.SESSION:
             return
+        evicted = False
         for scope_id in self.scanner.active_scopes():
-            self._scope_live(scope_id)
+            _, removed = self._evict_dead_scope(scope_id)
+            evicted = evicted or removed
+        if evicted:
+            self.stats.refresh_deferred()
 
     def _resolve_flow_scope(self, flow: http.HTTPFlow) -> str | None:
         if self.config.vault_scope == VaultScope.SHARED:
