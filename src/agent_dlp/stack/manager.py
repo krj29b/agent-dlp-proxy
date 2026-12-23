@@ -32,6 +32,7 @@ from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_polic
 from agent_dlp.dlp.identity import SCHEMA_VERSION as DETECTOR_SCHEMA_VERSION, layer_identity_fields
 from agent_dlp.dlp.provenance import EVALUATION_STATUSES, LAYER_NAMES, ModelIdentity, detector_provenance
 from agent_dlp.dlp.usage import usage_by_model, usage_counts
+from agent_dlp.proxy.events import explain_reason
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from agent_dlp.proxy.session import SCOPE_ID_RE, clear_sessions
 from agent_dlp.stack.ca import protect_ca_directory
@@ -964,13 +965,44 @@ def _dlp_report(data: object, recent_limit: int) -> dict[str, Any]:
     recent = data.get("recent", [])
     if not _valid_recent(recent):
         raise ValueError
+    rejected_by_reason = _counter_map(data.get("rejected_by_reason", {}))
+    blocked_by_reason = _counter_map(data.get("blocked_by_reason", {}))
     return {
         "available": True, "stats_schema_version": version, **_dlp_counts(data),
         "by_kind": _counter_map(data.get("by_kind", {})),
-        "rejected_by_reason": _counter_map(data.get("rejected_by_reason", {})),
+        "rejected_by_reason": rejected_by_reason,
+        "blocked_by_reason": blocked_by_reason,
+        "reason_explanations": _reason_explanations_map(rejected_by_reason, blocked_by_reason),
         "recent": [_project_event(event) for event in recent[-recent_limit:]] if recent_limit else [],
         **_dlp_extensions(data),
     }
+
+
+def _reason_explanations_map(
+    rejected_by_reason: Mapping[str, int],
+    blocked_by_reason: Mapping[str, int],
+) -> dict[str, dict[str, str]]:
+    """Map active fixed rejection and block reason codes to static explanations."""
+    codes = sorted({
+        code for mapping in (rejected_by_reason, blocked_by_reason)
+        for code, count in mapping.items() if count > 0
+    })
+    explanations: dict[str, dict[str, str]] = {}
+    for code in codes:
+        if (info := explain_reason(code)) is not None:
+            explanations[code] = {"explanation": info.explanation, "next_step": info.next_step}
+    return explanations
+
+
+def _format_reason_explanations(data: Mapping[str, Any]) -> list[str]:
+    """Render static explanation and next-step lines for active reason codes."""
+    explanations = data.get("reason_explanations")
+    if not isinstance(explanations, Mapping) or not explanations:
+        return []
+    lines = ["Reason explanations:"]
+    for code, entry in sorted(explanations.items()):
+        lines.append(f"  {code}: {entry['explanation']} Next: {entry['next_step']}")
+    return lines
 
 
 def _counter_map(value: object) -> dict[str, int]:
@@ -1317,6 +1349,9 @@ def _render_dlp(data: dict[str, Any]) -> list[str]:
     lines = [_dlp_summary(data), *table, f"Categories: {categories}"]
     if reasons := _format_counts(data["rejected_by_reason"]):
         lines.append(f"415 reasons: {reasons}")
+    if blocked_reasons := _format_counts(data.get("blocked_by_reason", {})):
+        lines.append(f"Blocked reasons: {blocked_reasons}")
+    lines.extend(_format_reason_explanations(data))
     lines.extend(_dlp_details(data))
     if unmapped := data["unmapped_routes"]:
         lines.append(

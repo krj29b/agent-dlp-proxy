@@ -980,23 +980,123 @@ class LocalScannerTests(unittest.TestCase):
             self.assertEqual(agent_dlp.main(["scan", "--stdin", "--json"]), 2)
         self.assertNotIn(self.SECRET, err.getvalue())
 
+    def test_inspect_matches_scanner_sanitize_compatible_and_strict(self) -> None:
+        payload = {
+            "model": f"gpt-4o-{self.EMAIL}",
+            "password": "short-password-value",
+            "messages": [{"role": "user", "content": f"Contact {self.EMAIL} and {self.SECRET} Project Canary"}],
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            policy_path = Path(folder) / "policy.toml"
+            policy_path.write_text('[deny_terms]\nPROJECT = ["Project Canary"]\n', encoding="utf-8")
+            scanner = Scanner(load_policy(policy_path))
+            expected, expected_map = scanner.sanitize(payload, commit=False, scope=None)
+            status, out, err = self._invoke("--dlp-policy-file", str(policy_path), "inspect", "--stdin", "--json", data=raw)
+            strict_status, strict_out, strict_err = self._invoke(
+                "--dlp-policy-file", str(policy_path), "inspect", "--stdin", "--strict", "--json", data=raw,
+            )
+            text_status, text_out, text_err = self._invoke(
+                "--dlp-policy-file", str(policy_path), "inspect", "--stdin", "--strict", data=raw,
+            )
+        self.assertEqual((status, err), (0, ""))
+        report = json.loads(out)
+        self.assertEqual((report["schema_version"], report["status"], report["strict"]), (1, "completed", False))
+        self.assertEqual((report["transformed"], report["blocked"]), (True, False))
+        self.assertEqual(report["matches"], len(expected_map))
+        self.assertIn("PROJECT", report["categories"])
+        self.assertIn("SECRET", report["categories"])
+        self.assertEqual(report["transformed_request"]["model"], expected["model"])
+        self.assertNotIn("short-password-value", out)
+        self.assertNotIn(self.SECRET, out)
+        self.assertEqual((strict_status, strict_err), (1, ""))
+        strict_report = json.loads(strict_out)
+        self.assertEqual((strict_report["status"], strict_report["blocked"]), ("error", True))
+        self.assertIsNone(strict_report["transformed_request"])
+        self.assertEqual(strict_report["errors"][0]["code"], "sensitive_field")
+        self.assertNotIn(self.EMAIL, strict_out)
+        self.assertNotIn(self.SECRET, strict_out)
+        self.assertNotIn("Project Canary", strict_out)
+        self.assertEqual((text_status, text_out), (1, ""))
+        self.assertIn("sensitive_field:", text_err)
+
+    def test_inspect_omits_reverse_mappings_and_policy_literals_and_handles_warnings(self) -> None:
+        raw_policy_term = "UltraSecretProjectCodename"
+        payload = {"messages": [{"role": "user", "content": f"See {self.LITERAL} and {raw_policy_term}"}]}
+        scanner = Scanner(Policy(deny_terms=(("PROJECT", raw_policy_term),), scan_encoded_values=True))
+        with patch.object(engine_module, "EncodedScanBudget") as budget_cls:
+            budget_cls.return_value.skipped = 2
+            report = local_dlp.inspect_json_input(scanner, json.dumps(payload))
+        self.assertEqual(report.status, "completed")
+        self.assertEqual(report.categories, {"PROJECT": 1})
+        self.assertEqual(len(report.warnings), 2)
+        self.assertEqual(scanner.vault_metrics().entries, 0)
+        rendered = local_dlp.format_inspect_report(report)
+        self.assertIn("Warning:", rendered)
+        self.assertIn("Inspect (compatible): transformed, 1 match(es).", rendered)
+        self.assertNotIn(raw_policy_term, json.dumps(report.to_dict()) + rendered)
+        # Clean unchanged text report
+        clean = local_dlp.inspect_json_input(Scanner(Policy()), '{"messages": [{"role": "user", "content": "hi"}]}')
+        self.assertFalse(clean.transformed)
+        self.assertIn("unchanged, 0 match(es).", local_dlp.format_inspect_report(clean))
+
+    def test_inspect_rejects_oversize_symlink_invalid_json_and_budget_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.assertEqual(self._invoke("inspect", "--stdin", "--json", data=b"{not-json")[0], 3)
+            bad_json = json.loads(self._invoke("inspect", "--stdin", "--json", data=f'["{self.SECRET}"]'.encode())[1])
+            self.assertEqual((bad_json["status"], bad_json["errors"][0]["code"]), ("error", "invalid_json"))
+            self.assertNotIn(self.SECRET, json.dumps(bad_json))
+            oversize = json.loads(self._invoke("inspect", "--stdin", "--json", data=b"a" * (MAX_INPUT_BYTES + 1))[1])
+            self.assertEqual(oversize["errors"][0]["code"], "input_too_large")
+            self.assertEqual(self._invoke("inspect", str(root), "--json")[0], 3)
+            bad_utf8 = json.loads(self._invoke("inspect", "--stdin", "--json", data=b"\xff\xfe")[1])
+            self.assertEqual(bad_utf8["errors"][0]["code"], "invalid_utf8")
+            with patch.object(local_dlp, "MAX_BODY", 10):
+                too_big = local_dlp.inspect_json_input(Scanner(Policy()), '{"text":"hello world"}')
+                self.assertEqual((too_big.status, too_big.errors[0].code), ("error", "request_too_large"))
+        scanner = Scanner(Policy())
+        cases = (
+            (BudgetExceeded(self.SECRET), "mapping_budget"),
+            (ValueError("Too many DLP mappings"), "mapping_budget"),
+            (IncompleteEvaluation(self.SECRET, status="incomplete"), "incomplete_evaluation"),
+            (IncompleteEvaluation(self.SECRET, status="failed"), "internal_error"),
+            (RuntimeError(self.SECRET), "internal_error"),
+        )
+        for exc, expected_code in cases:
+            with patch.object(Scanner, "sanitize", side_effect=exc):
+                report = local_dlp.inspect_json_input(scanner, '{"a": 1}')
+            self.assertEqual((report.status, report.errors[0].code), ("error", expected_code))
+            self.assertNotIn(self.SECRET, json.dumps(report.to_dict()))
+        with patch.object(Scanner, "sanitize", side_effect=RuntimeError(self.SECRET)):
+            status, out, err = self._invoke("inspect", "--stdin", "--json", data=b'{"a":1}')
+        self.assertEqual((status, err), (2, ""))
+        self.assertEqual(json.loads(out)["errors"][0]["code"], "internal_error")
+        self.assertNotIn(self.SECRET, out)
+
     def test_standalone_subprocess_has_no_proxy_dependencies(self) -> None:
         script = (
             "import sys; from agent_dlp import cli; "
-            "status = cli.main(); "
-            "assert not {'agent_dlp.stack', 'agent_dlp.stack.manager', 'agent_dlp.diagnostics', 'psutil', 'mitmproxy'} & sys.modules.keys(); "
-            "sys.exit(status)"
+            "assert cli.main(['--ca-dir', 'unused', 'sanitize', '--', sys.argv[1]]) == 0; "
+            "assert cli.main(['--ca-dir', 'unused', 'inspect', '--json', '--', sys.argv[2]]) == 0; "
+            "assert not {'agent_dlp.stack', 'agent_dlp.stack.manager', 'agent_dlp.diagnostics', 'psutil', 'mitmproxy'} & sys.modules.keys()"
         )
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "-fixture"
             path.write_bytes("\ufeffżółć\r\n".encode())
+            json_path = Path(folder) / "req.json"
+            json_path.write_text('{"text":"clean"}', encoding="utf-8")
             env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
             env.pop("DLP_CONFIG_FILE", None)
             result = run(  # noqa: S603
-                [sys.executable, "-S", "-c", script, "--ca-dir", "unused", "sanitize", "--", path.name],
+                [sys.executable, "-S", "-c", script, path.name, json_path.name],
                 input=b"", capture_output=True, check=False, cwd=folder, env=env, timeout=15,
             )
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "żółć\r\n".encode(), b""))
+            self.assertEqual((result.returncode, result.stderr), (0, b""))
+            prefix = "żółć\r\n".encode()
+            self.assertTrue(result.stdout.startswith(prefix))
+            report = json.loads(result.stdout[len(prefix):].decode("utf-8"))
+            self.assertEqual((report["status"], report["transformed"], report["matches"]), ("completed", False, 0))
 
 
 class RuntimeConfigTests(unittest.TestCase):
@@ -9518,6 +9618,24 @@ class ProxyModuleTests(unittest.TestCase):
         self.assertEqual(proxy_events.event_mime("application/json"), "json")
         self.assertEqual(proxy_events.event_mime("application/problem+json"), "json")
         self.assertEqual(proxy_events.event_mime("text/plain"), "other")
+        self.assertIsNone(proxy_events.explain_reason(None))
+        self.assertIsNone(proxy_events.explain_reason("unknown_reason"))
+        required_codes = (
+            "request_too_large", "body_encoding", "sensitive_field", "mapping_budget",
+            "capacity_exceeded", "incomplete_evaluation", "sanitize_error",
+            "websocket_upgrade", "method", "transport", "content_type",
+            "content_encoding", "trailers", "unsupported",
+            "path_length", "ambiguous_route", "scanner_unavailable", "cancelled", "flow_error",
+            "session_revoked", "restoration_limit", "restoration_failed", "malformed_stream",
+            "truncated_compressed_body", "trailing_compressed_data",
+            "invalid_compressed_body", "unsupported_content_encoding",
+        )
+        for code in required_codes:
+            info = proxy_events.explain_reason(code)
+            self.assertIsNotNone(info, code)
+            assert info is not None
+            self.assertTrue(info.explanation)
+            self.assertTrue(info.next_step)
         event = proxy_events.FlowEvent(
             outcome=RequestOutcome.PROTECTED.value,
             endpoint="api.openai.com/v1/responses",
@@ -9536,6 +9654,44 @@ class ProxyModuleTests(unittest.TestCase):
         self.assertEqual(parsed["scan_ms"], 1.23)
         self.assertEqual(parsed["by_kind"], {"EMAIL": 1, "SECRET": 1})
         self.assertEqual(parsed["vault_entries"], 5)
+        self.assertNotIn("reason_explanation", parsed)
+        self.assertNotIn("reason_next_step", parsed)
+        blocked_event = proxy_events.FlowEvent(
+            outcome=RequestOutcome.FAILED.value,
+            endpoint="api.openai.com/v1/responses",
+            status=422,
+            reason="sensitive_field",
+        )
+        blocked_parsed = json.loads(
+            proxy_events.serialize_event(blocked_event, session_started_at="2026-12-23T00:00:00Z", vault_entries=0)
+        )
+        self.assertEqual(blocked_parsed["reason_explanation"], proxy_events.REASON_EXPLANATIONS["sensitive_field"].explanation)
+        self.assertEqual(blocked_parsed["reason_next_step"], proxy_events.REASON_EXPLANATIONS["sensitive_field"].next_step)
+
+    def test_stats_tracks_blocked_by_reason_and_renders_explanations(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            stats_path = root / "dlp-stats.json"
+            stats = DLPStats(stats_path)
+            stats.record_outcome(RequestOutcome.REJECTED, reason="method", status=415)
+            stats.record_outcome(RequestOutcome.FAILED, reason="mapping_budget", status=413)
+            self.assertEqual(stats.data["blocked_by_reason"], {"mapping_budget": 1})
+            rendered = "\n".join(format_dlp_stats(stats_path))
+            self.assertIn("Blocked reasons: mapping_budget=1", rendered)
+            self.assertIn("Reason explanations:", rendered)
+            self.assertIn("mapping_budget:", rendered)
+            self.assertIn("method:", rendered)
+            cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=root)
+            report = stack.stats_report(config=cfg)
+            self.assertEqual(report["dlp"]["blocked_by_reason"], {"mapping_budget": 1})
+            self.assertEqual(set(report["dlp"]["reason_explanations"]), {"mapping_budget", "method"})
+            # Legacy stats files without blocked_by_reason remain valid.
+            legacy = dict(stats.data)
+            legacy.pop("blocked_by_reason", None)
+            stats_path.write_text(json.dumps(legacy), encoding="utf-8")
+            legacy_report = stack.stats_report(config=cfg)
+            self.assertEqual(legacy_report["dlp"]["blocked_by_reason"], {})
+            self.assertEqual(set(legacy_report["dlp"]["reason_explanations"]), {"method"})
 
     def test_resource_budget_and_metrics_formatting(self) -> None:
         admission = proxy_resource_budget.ScanAdmission(max_active=2, max_queued=3, max_pending_bytes=500)
