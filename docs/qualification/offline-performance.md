@@ -1,6 +1,6 @@
 # Offline DLP performance qualification
 
-The [Windows and Linux baseline](evidence/2026-12-21/offline-performance.md) includes the measured costs, follow-up decisions and the separate v0.10.0 DLP-02 checks.
+The [2026-12-24 repeat](evidence/2026-12-24/proxy-qualification.md#performance-and-integration) covers the modular proxy at `11c49dc`. The [Windows and Linux baseline](evidence/2026-12-21/offline-performance.md) includes the measured costs, follow-up decisions and the separate v0.10.0 DLP-02 checks.
 
 Use the project runtime from the repository root. These commands use synthetic data, the default deterministic scanner and no provider API. Run one command at a time on an idle machine. Do not start a proxy. The queue benchmark temporarily instruments the worker function in its own process.
 

@@ -2,6 +2,15 @@
 
 Use this procedure for an existing Git checkout of the proxy. The installer recreates managed environments from the selected revision. Keep the existing checkout and its operator files together. If using source archives, use a separate directory for each release and follow the [tag and artifact verification procedure](../reference/release-verification.md).
 
+## Upgrading from v0.11.0
+
+For the proposed v0.12.0 changes, existing configuration and policy files need no edits. [PR #145 CI](https://github.com/krj29b/agent-dlp-proxy/actions/runs/51479750550) exercised upgrade from v0.11.0 and rollback on Linux x64, Linux ARM64, Windows and macOS. Repeat on the versioned candidate.
+
+- [Unicode inspection](../reference/configuration.md) defaults to off. If you opt in, restore the previous policy and unset `DLP_SCAN_NORMALIZED_VALUES` before rolling back.
+- Keep single-file consumers on schema v1. When passing [multiple paths](../reference/cli.md#multiple-files) to `scan --json`, parse the complete v2 envelope and map positional IDs to the original arguments.
+- Treat `inspect` output as sensitive. The transformed request can include undetected values. Keep it out of shared logs.
+- Allow new optional JSON fields. The [transport breakdown](evidence/2026-12-24/proxy-qualification.md#opencode-stream-completion) counts errors before and after the terminal marker within `flow_errors`. Do not add these counts to the total or infer successful delivery from the marker alone.
+
 ## Upgrade
 
 1. Finish active agent sessions. Record the current revision, configured mode, and the paths reported by `agent-dlp config show --json`. Back up `agent-dlp.toml`, `dlp-policy.toml` or the explicit policy file, external route packs, and the CA directory. Keep the CA backup private.
