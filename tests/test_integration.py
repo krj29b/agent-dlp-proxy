@@ -41,7 +41,11 @@ from agent_dlp.proxy.response_handler import unwrap_stream
 from agent_dlp.proxy.transport import ENDPOINTS, route
 from agent_dlp.proxy.routes import load_route_registry
 from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session, session_exists
+from agent_dlp.stack import dlp_stats as stack_dlp_stats
+from agent_dlp.stack import fs as stack_fs
+from agent_dlp.stack import health as stack_health
 from agent_dlp.stack import manager as stack
+from agent_dlp.stack import stats as stack_stats
 from agent_dlp.stack.state import Phase
 
 
@@ -643,7 +647,7 @@ def running_stack(
                     stack.stop(config)
                     for _name, _port, process in processes:
                         process.wait(timeout=5)
-                    if any(map(stack.listening, config.ports)):
+                    if any(map(stack_health.listening, config.ports)):
                         raise AssertionError("A proxy service remained listening after cleanup")
                 finally:
                     provider.release_stream.set()
@@ -740,14 +744,14 @@ class FullStackTests(unittest.TestCase):
         stats_path = services.folder / "logs" / "dlp-stats.json"
         expected = {"allowed": int(not strict), "blocked": int(strict)}
         deadline = time.monotonic() + 8
-        raw = stack._read_text_retry(stats_path)
+        raw = stack_fs.read_text_retry(stats_path)
         while time.monotonic() < deadline:
             if json.loads(raw)["unmapped_routes"] == expected:
                 break
             time.sleep(0.05)
-            raw = stack._read_text_retry(stats_path)
+            raw = stack_fs.read_text_retry(stats_path)
         self.assertEqual(json.loads(raw)["unmapped_routes"], expected)
-        report = stack._read_dlp_report(stats_path, 0)
+        report = stack_dlp_stats.read_dlp_report(stats_path, 0)
         self.assertEqual(report["unmapped_routes"], expected)
         for marker in ("synthetic-unregistered", "private-query", CANARY):
             self.assertNotIn(marker, raw)
@@ -1168,7 +1172,7 @@ class FullStackTests(unittest.TestCase):
                 raw, _ = self._await_stats_snapshot(stats_path)
                 self.assertNotIn(CANARY, raw)
                 cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=services.folder / "logs")
-                after = stack.stats_report(config=cfg)
+                after = stack_stats.stats_report(config=cfg)
                 report = build_session_report(
                     agent="codex", mode="dlp-only", scope_id=scope_id, exit_code=0,
                     started_at=started, ended_at=datetime.now(UTC), before_stats=None, after_stats=after, home=temp_dir,
@@ -1239,7 +1243,7 @@ class FullStackTests(unittest.TestCase):
                         self._assert_vault_restart(config, services)
                     finally:
                         stack.stop(config)
-                self.assertFalse(stack.listening(config.proxy_port))
+                self.assertFalse(stack_health.listening(config.proxy_port))
             finally:
                 provider.shutdown()
                 server.join()
@@ -1849,15 +1853,15 @@ class FullStackTests(unittest.TestCase):
         stats_path = services.folder / "logs" / "dlp-stats.json"
         events_path = services.folder / "logs" / "dlp-events.jsonl"
         deadline = time.monotonic() + 8
-        stats = json.loads(stack._read_text_retry(stats_path))
+        stats = json.loads(stack_fs.read_text_retry(stats_path))
         while time.monotonic() < deadline and stats["blocked_by_status"].get("403", 0) < expected_count:
             time.sleep(0.05)
-            stats = json.loads(stack._read_text_retry(stats_path))
+            stats = json.loads(stack_fs.read_text_retry(stats_path))
         self.assertEqual(stats["blocked_by_status"]["403"], expected_count)
         self.assertEqual(stats["blocked_by_reason"], {"policy_blocked": 1, "media_blocked": 4})
         self.assertEqual(stats["vault"]["minted_total"], 0)
-        stats_raw = stack._read_text_retry(stats_path)
-        events_raw = stack._read_text_retry(events_path)
+        stats_raw = stack_fs.read_text_retry(stats_path)
+        events_raw = stack_fs.read_text_retry(events_path)
         for marker in markers:
             self.assertNotIn(marker, stats_raw)
             self.assertNotIn(marker, events_raw)

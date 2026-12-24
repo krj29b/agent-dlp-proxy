@@ -46,3 +46,17 @@
     "LifecycleTests",
     "AgentCliTests",
 ]
+
+"src/agent_dlp/stack/manager.py" = ["LifecycleTests", "AgentCliTests"]
+"src/agent_dlp/stack/health.py" = ["LifecycleTests", "AgentCliTests"]
+"src/agent_dlp/stack/state.py" = ["LifecycleTests", "AgentCliTests"]
+"src/agent_dlp/stack/fs.py" = ["LifecycleTests", "SessionReportTests"]
+"src/agent_dlp/stack/stats.py" = ["LifecycleTests", "AgentCliTests", "SessionReportTests"]
+"src/agent_dlp/stack/dlp_stats.py" = ["LifecycleTests", "DlpHookTests", "SessionReportTests"]
+"src/agent_dlp/stack/stats_render.py" = ["LifecycleTests", "DlpHookTests"]
+"src/agent_dlp/stack/report.py" = ["SessionReportTests", "AgentCliTests"]
+"src/agent_dlp/stack/telemetry_diff.py" = ["SessionReportTests"]
+"src/agent_dlp/stack/agent_logs.py" = ["SessionReportTests"]
+"src/agent_dlp/stack/hook_state.py" = ["SessionReportTests", "AgentCliTests"]
+"src/agent_dlp/stack/ca.py" = ["LifecycleTests"]
+"src/agent_dlp/stack/runner.py" = ["LifecycleTests"]

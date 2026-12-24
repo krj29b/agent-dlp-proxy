@@ -275,10 +275,10 @@ def _launcher_session(config: RuntimeConfig) -> Iterator[SessionCredentials | No
 
 def _capture_stats_safe(config: RuntimeConfig) -> dict[str, Any] | None:
     """Capture a combined stats snapshot, suppressing errors during report handling."""
-    from agent_dlp.stack import manager as stack
+    from agent_dlp.stack import stats as stack_stats
 
     with suppress(Exception):
-        return stack.stats_report(config=config)
+        return stack_stats.stats_report(config=config)
     return None
 
 
@@ -447,7 +447,7 @@ def _eval_context(
         raise ConfigError("--self-report requires --save-report.")
     if save_report is None:
         return launch_args, None, None
-    from agent_dlp.stack.report import eval_artifacts_dir
+    from agent_dlp.stack.hook_state import eval_artifacts_dir
 
     eval_dir = eval_artifacts_dir(scope_id or uuid4().hex[:12])
     hook_file = eval_dir / "agent_hook.json"
@@ -466,7 +466,7 @@ def _self_report_command(
 ) -> list[str] | None:
     if not self_report or hook_file is None or eval_dir is None:
         return None
-    from agent_dlp.stack.report import load_agent_hook
+    from agent_dlp.stack.hook_state import load_agent_hook
 
     sr_args = _self_report_args(agent, load_agent_hook(hook_file), eval_dir / "self_report.md")
     return [*command, *sr_args] if sr_args else None
@@ -487,7 +487,7 @@ def _finalize_eval_report(
 ) -> None:
     if save_report is None or hook_file is None or eval_dir is None:
         return
-    from agent_dlp.stack.report import load_agent_hook, record_agent_hook
+    from agent_dlp.stack.hook_state import load_agent_hook, record_agent_hook
 
     hook_state = load_agent_hook(hook_file) or record_agent_hook(hook_file, hook_type="process_exit")
     sr_file = eval_dir / "self_report.md"
@@ -507,11 +507,11 @@ def _finalize_eval_report(
 def _emit_legacy_stats(config: RuntimeConfig, *, legacy_wrapper: bool) -> None:
     if not legacy_wrapper:
         return
-    from agent_dlp.stack import manager as stack
+    from agent_dlp.stack import stats as stack_stats
 
     # A statistics failure must preserve the agent's exit status.
     with suppress(Exception):
-        print(f"\n{stack.format_stats_snapshot(config=config)}", file=sys.stderr)
+        print(f"\n{stack_stats.format_stats_snapshot(config=config)}", file=sys.stderr)
 
 
 def _run_agent(
@@ -631,12 +631,14 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return doctor(
             config_file=args.config_file, overrides=overrides, protocol_probe=args.protocol_probe, json_output=args.json,
         )
-    from agent_dlp.stack import manager as stack
+    from agent_dlp.stack import manager as stack, stats as stack_stats
 
     if args.command == "stats":
-        stack.validate_stats_options(args.watch, args.recent, args.json, export_path=args.export)
+        stack_stats.validate_stats_options(args.watch, args.recent, args.json, export_path=args.export)
         config = load_runtime_config(config_file=args.config_file, overrides=overrides)
-        stack.stats(watch=args.watch, recent=args.recent, config=config, json_output=args.json, export_path=args.export)
+        stack_stats.stats(
+            watch=args.watch, recent=args.recent, config=config, json_output=args.json, export_path=args.export,
+        )
         return 0
     config = load_runtime_config(config_file=args.config_file, overrides=overrides)
     if args.command == "run":
@@ -927,11 +929,11 @@ def _run_local(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int
 
 
 def _run_stack(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    from agent_dlp.stack import manager as stack
+    from agent_dlp.stack.stats import StatsUsageError
 
     try:
         return _dispatch(args, parser)
-    except (stack.StatsUsageError, PolicyError, ConfigError) as exc:
+    except (StatsUsageError, PolicyError, ConfigError) as exc:
         print(f"agent-dlp: {exc}", file=sys.stderr)
         return 2
     except AgentUnavailable as exc:
