@@ -20,6 +20,29 @@ Headroom disables telemetry and the Kompress model while keeping its other optim
 
 The label and value must occur in the same scanned string. A quoted key in embedded JSON text can match. A separate JSON key does not supply context for a bare value. Unlabeled numbers, passport numbers, medical record numbers and CUI markings have no dedicated detection under this rule.
 
+## Identifier profile evaluation (F08)
+
+Keep labeled US NPI detection enabled. The scanner ships no default or opt-in passport, medical record number (MRN) or Controlled Unclassified Information (CUI) profile. The following candidate patterns exist only in tests.
+
+| Candidate | Exact matches / false positives / misses | Precision | Recall | Clean code snippets flagged | Repository files flagged |
+|---|---:|---:|---:|---:|---:|
+| US NPI (runtime) | 2 / 0 / 0 | 100% | 100% | 0/5 | 0/42 |
+| US next generation passport | 2 / 1 / 1 | 67% | 67% | 1/5 | 0/42 |
+| Synthetic hospital MRN | 2 / 1 / 1 | 67% | 67% | 1/5 | 0/42 |
+| Standalone CUI banner | 2 / 1 / 1 | 67% | 67% | 1/5 | 0/42 |
+
+These December 2026 results describe deliberately selected synthetic code and prose examples. Exact matches require the expected category and character offsets. The clean code controls include intentional collisions. The separate repository check covers the same files as the scanner's clean-code regression. Neither sample estimates field performance.
+
+- **Passports.** The labeled [US next generation format](https://travel.state.gov/en/passports/apply/help/security-design.html) matched a build alias and missed an abbreviated label. Reconsider a profile when a deployment can supply jurisdiction-specific field context and representative controls.
+- **MRNs.** A fictional hospital's H-prefix and six digits also matched a maintenance request. The rule missed a chart ID label. Require issuer-specific field names and validation before offering a profile.
+- **CUI.** A standalone banner matched an enum member and missed a qualified banner. Masking the banner would leave the body readable. A future document policy should reject the entire outbound request containing a marked document before forwarding any part. It would need reliable document boundaries and tests for split content. Do not rely on the current scanner to enforce that policy.
+
+Reproduce the comparison from the repository root with the runtime environment active.
+
+```sh
+python -m tests.test_dlp --case CodeFirstScannerTests.test_identifier_profile_tradeoffs --case CodeFirstScannerTests.test_clean_code_corpus_zero_false_positives --case CodeFirstScannerTests.test_npi_check_digit_and_label_scope
+```
+
 ## Scope of protection
 
 - The filter covers HTTPS POST requests with JSON payloads only for the hosts and paths listed in [the route registry](../../src/agent_dlp/proxy/routes.py). Unrecognized routes may pass through unfiltered. WebSocket traffic, traffic outside the proxy, and technical keys skipped during scanning fall outside the scope of protection.
