@@ -112,10 +112,16 @@ from agent_dlp.proxy.routes import (
 from agent_dlp.proxy.session import (
     clear_sessions, create_session, delete_session, session_exists, sessions_dir, verify_proxy_authorization,
 )
+from agent_dlp.stack import dlp_stats as stack_dlp_stats
+from agent_dlp.stack import fs as stack_fs
+from agent_dlp.stack import health as stack_health
+from agent_dlp.stack import hook_state as stack_hook_state
 from agent_dlp.stack import manager as stack
 from agent_dlp.stack import runner as service_runner
-from agent_dlp.stack.manager import format_dlp_stats, format_headroom_stats
-from agent_dlp.stack.state import Phase, StackState, read_state, write_state
+from agent_dlp.stack import stats as stack_stats
+from agent_dlp.stack import stats_render as stack_stats_render
+from agent_dlp.stack.state import Phase, StackState, StateError, read_state, write_state
+from agent_dlp.stack.stats import format_dlp_stats, format_headroom_stats
 from benchmarks import accuracy, conformance, eval_report
 from tests.test_codex_completions import CodexCompletionTests
 from tests.test_session_analysis import SessionAnalysisTests
@@ -231,22 +237,22 @@ class AgentCliTests(unittest.TestCase):
 
     def test_management_delegates_and_keeps_stats_options(self) -> None:
         lock = Mock(return_value=nullcontext())
-        with patch.multiple(stack, stack_lock=lock, start=Mock(), stop=Mock(), stats=Mock()):
+        with patch.multiple(stack, stack_lock=lock, start=Mock(), stop=Mock()), patch.object(stack_stats, "stats") as stats_mock:
             self.assertEqual(agent_dlp.main(["start"]), 0)
             self.assertEqual(agent_dlp.main(["stop"]), 0)
             self.assertEqual(agent_dlp.main(["stats", "--watch", "--recent", "0"]), 0)
             config = load_runtime_config()
             cast(Mock, stack.start).assert_called_once_with(config)
             cast(Mock, stack.stop).assert_called_once_with(config, warn=True, save_stats=None)
-            cast(Mock, stack.stats).assert_called_once_with(
+            stats_mock.assert_called_once_with(
                 watch=2.0, recent=0, config=config, json_output=False, export_path=None,
             )
             self.assertEqual(lock.call_count, 2)
             cast(Mock, stack.stop).reset_mock()
-            cast(Mock, stack.stats).reset_mock()
+            stats_mock.reset_mock()
             self.assertEqual(agent_dlp.main(["stats", "--export", "snap.json"]), 0)
             self.assertEqual(agent_dlp.main(["stop", "--save-stats", "final.json"]), 0)
-            cast(Mock, stack.stats).assert_called_once_with(
+            stats_mock.assert_called_once_with(
                 watch=None, recent=8, config=config, json_output=False, export_path=Path("snap.json"),
             )
             cast(Mock, stack.stop).assert_called_once_with(config, warn=True, save_stats=Path("final.json"))
@@ -256,12 +262,12 @@ class AgentCliTests(unittest.TestCase):
             ["--watch", "nan"], ["--watch", "0"], ["--recent", "-1"], ["--json", "--watch"],
             ["--export", "out.json", "--watch"],
         ):
-            with self.subTest(args=args), redirect_stderr(StringIO()), patch.object(stack, "stats") as stats:
+            with self.subTest(args=args), redirect_stderr(StringIO()), patch.object(stack_stats, "stats") as stats:
                 self.assertEqual(agent_dlp.main(["stats", *args]), 2)
                 stats.assert_not_called()
 
     def test_stats_json_modes_and_legacy_snapshot(self) -> None:
-        with tempfile.TemporaryDirectory() as folder, patch.object(stack, "headroom_live_stats", return_value=None):
+        with tempfile.TemporaryDirectory() as folder, patch.object(stack_stats, "headroom_live_stats", return_value=None):
             root = Path(folder)
             path = root / "dlp-stats.json"
             for mode in Mode:
@@ -477,7 +483,7 @@ class AgentCliTests(unittest.TestCase):
               redirect_stdout(StringIO()) as stdout,
               patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
-              patch.object(stack, "format_stats_snapshot", side_effect=["session stats", OSError()]) as stats,
+              patch.object(stack_stats, "format_stats_snapshot", side_effect=["session stats", OSError()]) as stats,
               patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=27)) as launch):
             (Path(folder) / "ca-bundle.pem").touch()
             args = ["--state-dir", folder, "run", "--legacy-wrapper", "claude", "--", "--", "two words"]
@@ -500,7 +506,7 @@ class AgentCliTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as folder,
               patch.object(agent_dlp, "_agent_command", return_value=["opencode"]),
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
-              patch.object(stack, "format_stats_snapshot", return_value="session stats"),
+              patch.object(stack_stats, "format_stats_snapshot", return_value="session stats"),
               redirect_stderr(StringIO()),
               patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=23)) as launch):
             (Path(folder) / "ca-bundle.pem").touch()
@@ -524,7 +530,7 @@ class AgentCliTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as folder,
               patch.object(agent_dlp, "_agent_command", return_value=["opencode"]),
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock(side_effect=lambda _: print("stack ready"))),
-              patch.object(stack, "format_stats_snapshot", return_value="session stats"),
+              patch.object(stack_stats, "format_stats_snapshot", return_value="session stats"),
               redirect_stdout(stdout := StringIO()), redirect_stderr(stderr := StringIO()),
               patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
             (Path(folder) / "ca-bundle.pem").touch()
@@ -1281,9 +1287,9 @@ class RuntimeConfigTests(unittest.TestCase):
 
     def test_active_config_change_requires_restart(self) -> None:
         config = replace(DEFAULT_CONFIG, proxy_port=18000)
-        with (patch.object(stack, "read_state", return_value=StackState(config=DEFAULT_CONFIG.fingerprint())),
-              patch.object(stack, "_owned_processes", return_value={1: object()}),
-              patch.object(stack, "ready") as ready, patch.object(stack, "start") as start):
+        with (patch.object(stack_health, "read_state", return_value=StackState(config=DEFAULT_CONFIG.fingerprint())),
+              patch.object(stack_health, "owned_processes", return_value={1: object()}),
+              patch.object(stack_health, "ready") as ready, patch.object(stack, "start") as start):
             with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH"):
                 stack.ensure(config)
             ready.assert_not_called()
@@ -1292,9 +1298,9 @@ class RuntimeConfigTests(unittest.TestCase):
     def test_mode_switch_requires_stopping_even_when_services_match(self) -> None:
         config = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY)
         self.assertEqual(config.ports, DEFAULT_CONFIG.ports)
-        with (patch.object(stack, "read_state", return_value=StackState(config=DEFAULT_CONFIG.fingerprint())),
-              patch.object(stack, "_owned_processes", return_value={1: object()}),
-              patch.object(stack, "ready") as ready, patch.object(stack, "start") as start):
+        with (patch.object(stack_health, "read_state", return_value=StackState(config=DEFAULT_CONFIG.fingerprint())),
+              patch.object(stack_health, "owned_processes", return_value={1: object()}),
+              patch.object(stack_health, "ready") as ready, patch.object(stack, "start") as start):
             with self.assertRaisesRegex(RuntimeError, "CONFIG_MISMATCH"):
                 stack.ensure(config)
             ready.assert_not_called()
@@ -1304,7 +1310,7 @@ class RuntimeConfigTests(unittest.TestCase):
         config = replace(DEFAULT_CONFIG, proxy_port=18000)
         with (tempfile.TemporaryDirectory() as folder,
               patch.object(stack, "STATE", Path(folder) / "processes.json"),
-              patch.object(stack, "listening", side_effect=lambda port: port == config.proxy_port),
+              patch.object(stack_health, "listening", side_effect=lambda port: port == config.proxy_port),
               patch.object(stack, "launch_services") as services):
             with self.assertRaisesRegex(RuntimeError, "18000 is already in use"):
                 stack.start(config)
@@ -1884,7 +1890,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_status_reports_transitions_and_interrupted_operation(self) -> None:
         for phase in (Phase.STARTING, Phase.STOPPING):
-            with self.subTest(phase=phase), patch.object(stack, "_owned_process", return_value=Mock()) as owner:
+            with self.subTest(phase=phase), patch.object(stack_health, "owned_process", return_value=Mock()) as owner:
                 write_state(self.path, replace(self._state(phase), operator={"pid": 43, "created": 100.0}))
                 self.assertEqual(stack.status(self.config)["state"], phase)
                 owner.return_value = None
@@ -1894,10 +1900,10 @@ class LifecycleTests(unittest.TestCase):
     def test_status_detects_unowned_listener_and_dependency_crash(self) -> None:
         self.config.ca_bundle.touch()
         write_state(self.path, self._state(Phase.READY))
-        with (patch.object(stack, "_owned_process", return_value=Mock()) as owner,
-              patch.object(stack, "listening", return_value=True),
-              patch.object(stack, "_has_listener", return_value=False) as listener,
-              patch.object(stack, "ready", return_value=True) as probe):
+        with (patch.object(stack_health, "owned_process", return_value=Mock()) as owner,
+              patch.object(stack_health, "listening", return_value=True),
+              patch.object(stack_health, "has_listener", return_value=False) as listener,
+              patch.object(stack_health, "ready", return_value=True) as probe):
             report = stack.status(self.config)
             self.assertEqual((report["state"], report["reason"]), (Phase.DEGRADED, "COMPONENT_UNREADY"))
             probe.assert_not_called()
@@ -1911,7 +1917,7 @@ class LifecycleTests(unittest.TestCase):
     def test_reused_pid_and_stale_registry_are_never_signaled(self) -> None:
         write_state(self.path, StackState(processes=[self.record]))
         reused = Mock(create_time=Mock(return_value=100.001))
-        with (patch.object(psutil, "Process", return_value=reused), patch.object(stack, "listening", return_value=False),
+        with (patch.object(psutil, "Process", return_value=reused), patch.object(stack_health, "listening", return_value=False),
               patch.object(stack, "_terminate") as terminate):
             report = stack.status(self.config)
             self.assertEqual((report["state"], report["reason"]), (Phase.STOPPED, "STALE_STATE"))
@@ -1923,7 +1929,7 @@ class LifecycleTests(unittest.TestCase):
     def test_start_failure_is_recoverable_only_through_explicit_management(self) -> None:
         with (patch.object(stack, "launch_services", side_effect=RuntimeError("synthetic startup failure")) as launch,
               patch.object(stack, "protect_ca_directory") as protect,
-              patch.object(stack, "listening", return_value=False)):
+              patch.object(stack_health, "listening", return_value=False)):
             with self.assertRaisesRegex(RuntimeError, "synthetic startup failure"):
                 stack.start(self.config)
             self.assertEqual((stack.status(self.config)["state"], read_state(self.path).failure), (Phase.FAILED, "START_FAILED"))
@@ -1936,7 +1942,7 @@ class LifecycleTests(unittest.TestCase):
         write_state(self.path, self._state(Phase.READY))
         service = Mock(children=Mock(return_value=[]))
         with (
-            patch.object(stack, "_owned_processes", return_value={42: service}),
+            patch.object(stack_health, "owned_processes", return_value={42: service}),
             patch.object(psutil, "wait_procs", return_value=([], [service])),
             self.assertRaisesRegex(RuntimeError, "could not be stopped"),
         ):
@@ -1951,8 +1957,8 @@ class LifecycleTests(unittest.TestCase):
             children=Mock(return_value=[]),
             net_connections=Mock(return_value=[SimpleNamespace(laddr=(runtime_config.LOOPBACK, self.config.proxy_port), status=psutil.CONN_LISTEN)]),
         )
-        with (patch.object(stack, "_owned_processes", return_value={42: owner}),
-              patch.object(stack, "listening", side_effect=lambda port: port == self.config.proxy_port),
+        with (patch.object(stack_health, "owned_processes", return_value={42: owner}),
+              patch.object(stack_health, "listening", side_effect=lambda port: port == self.config.proxy_port),
               patch.object(stack, "start") as start,
               redirect_stderr(output := StringIO()), patch.object(stack, "_terminate") as terminate):
             def check_warning(owners: object, config: object) -> None:
@@ -1971,7 +1977,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_status_json_keeps_mode_and_protection_separate(self) -> None:
         fake = replace(self.config, mode=Mode.COMPRESSION_ONLY)
-        with redirect_stdout(output := StringIO()), patch.object(stack, "listening", return_value=False):
+        with redirect_stdout(output := StringIO()), patch.object(stack_health, "listening", return_value=False):
             args = ["--mode", fake.mode, "--state-dir", str(fake.state_dir), "status", "--json"]
             self.assertEqual(agent_dlp.main(args), 0)
         report = json.loads(output.getvalue())
@@ -1983,9 +1989,9 @@ class LifecycleTests(unittest.TestCase):
 
     def test_ready_status_reports_active_route_policy_and_scope(self) -> None:
         with (
-            patch.object(stack, "_owned_process", return_value=Mock()),
-            patch.object(stack, "_has_listener", return_value=True),
-            patch.object(stack, "ready", return_value=True),
+            patch.object(stack_health, "owned_process", return_value=Mock()),
+            patch.object(stack_health, "has_listener", return_value=True),
+            patch.object(stack_health, "ready", return_value=True),
             patch.object(diagnostics, "_protocol_probe") as probe,
         ):
             for policy in RoutePolicy:
@@ -2019,9 +2025,9 @@ class LifecycleTests(unittest.TestCase):
         route = diagnostics.RouteResult("openai.responses", "json", (failed,))
         with (
             patch.object(agent_dlp, "load_runtime_config", return_value=config),
-            patch.object(stack, "_owned_process", return_value=Mock()),
-            patch.object(stack, "_has_listener", return_value=True),
-            patch.object(stack, "ready", return_value=True),
+            patch.object(stack_health, "owned_process", return_value=Mock()),
+            patch.object(stack_health, "has_listener", return_value=True),
+            patch.object(stack_health, "ready", return_value=True),
             patch.object(diagnostics, "_runtime", return_value=diagnostics.Diagnostic("RUNTIME_MISSING", "pass", 0)),
             patch.object(diagnostics, "_protocol_probe", return_value=([fixture], [route])),
         ):
@@ -2051,29 +2057,29 @@ class LifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             cfg = replace(DEFAULT_CONFIG, state_dir=root)
-            self.assertFalse(stack.listening(1))
-            with patch.object(stack.socket, "create_connection", return_value=nullcontext()):
-                self.assertTrue(stack.listening(cfg.proxy_port))
-            with patch.object(stack, "listening", return_value=False):
-                self.assertFalse(stack.ready(cfg.proxy_port, cfg))
+            self.assertFalse(stack_health.listening(1))
+            with patch.object(stack_health.socket, "create_connection", return_value=nullcontext()):
+                self.assertTrue(stack_health.listening(cfg.proxy_port))
+            with patch.object(stack_health, "listening", return_value=False):
+                self.assertFalse(stack_health.ready(cfg.proxy_port, cfg))
             (root / "mitmdump.log").write_text(cfg.mode.proxy_ready_message, encoding="utf-8")
-            with patch.object(stack, "listening", return_value=True):
-                self.assertTrue(stack.ready(cfg.proxy_port, cfg))
+            with patch.object(stack_health, "listening", return_value=True):
+                self.assertTrue(stack_health.ready(cfg.proxy_port, cfg))
             fake_resp = SimpleNamespace(status=200)
-            with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(fake_resp)))):
-                self.assertTrue(stack.ready(cfg.openai_port, cfg))
-            with patch.object(stack, "build_opener", side_effect=OSError):
-                self.assertFalse(stack.ready(cfg.openai_port, cfg))
+            with patch.object(stack_health, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(fake_resp)))):
+                self.assertTrue(stack_health.ready(cfg.openai_port, cfg))
+            with patch.object(stack_health, "build_opener", side_effect=OSError):
+                self.assertFalse(stack_health.ready(cfg.openai_port, cfg))
 
             with patch.object(psutil, "Process", side_effect=psutil.NoSuchProcess(1)):
-                self.assertIsNone(stack._owned_process({"pid": 1, "created": 1.0}))
-            with patch.object(psutil, "Process", side_effect=psutil.AccessDenied(1)), self.assertRaises(stack.StateError):
-                stack._owned_process({"pid": 1, "created": 1.0})
+                self.assertIsNone(stack_health.owned_process({"pid": 1, "created": 1.0}))
+            with patch.object(psutil, "Process", side_effect=psutil.AccessDenied(1)), self.assertRaises(StateError):
+                stack_health.owned_process({"pid": 1, "created": 1.0})
 
             conn = SimpleNamespace(laddr=(runtime_config.LOOPBACK, cfg.proxy_port), status=psutil.CONN_LISTEN)
             owner = Mock(children=Mock(return_value=[]), net_connections=Mock(return_value=[conn]))
-            self.assertTrue(stack._has_listener(owner, cfg.proxy_port))
-            self.assertFalse(stack._has_listener(Mock(children=Mock(side_effect=psutil.AccessDenied(1))), cfg.proxy_port))
+            self.assertTrue(stack_health.has_listener(owner, cfg.proxy_port))
+            self.assertFalse(stack_health.has_listener(Mock(children=Mock(side_effect=psutil.AccessDenied(1))), cfg.proxy_port))
             with self.assertRaises(FileNotFoundError):
                 stack._bounded_command("mitmdump", [str(root / "missing.exe")], root / "m.log")
 
@@ -2084,23 +2090,23 @@ class LifecycleTests(unittest.TestCase):
                     "cost": {"total_saved_usd": 0.5},
                 },
             }).encode("utf-8")
-            with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: stats_payload))))):
-                live = stack.headroom_live_stats(cfg.openai_port)
+            with patch.object(stack_stats, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: stats_payload))))):
+                live = stack_stats.headroom_live_stats(cfg.openai_port)
             assert live is not None
             self.assertEqual((live["source"], live["tokens_before"], live["tokens_saved"]), ("live", 100, 25))
-            with patch.object(stack, "build_opener", side_effect=OSError):
-                self.assertIsNone(stack.headroom_live_stats(cfg.openai_port))
+            with patch.object(stack_stats, "build_opener", side_effect=OSError):
+                self.assertIsNone(stack_stats.headroom_live_stats(cfg.openai_port))
 
             (root / "openai.log.1").write_text("PERF tok_before=40 total_saved=10\nignored\n", encoding="utf-8")
             (root / "openai.log").write_text("PERF tok_before=60 total_saved=0\n", encoding="utf-8")
-            from_logs = stack.headroom_log_stats("openai", cfg)
+            from_logs = stack_stats.headroom_log_stats("openai", cfg)
             assert from_logs is not None
             self.assertEqual((from_logs["requests"], from_logs["compressed"], from_logs["tokens_before"], from_logs["tokens_saved"]), (2, 1, 100, 10))
             self.assertIn("offline", "\n".join(format_headroom_stats([("openai", 8782, None)])))
             self.assertIn("No stats file", "\n".join(format_dlp_stats(root / "missing-stats.json")))
 
-            with patch.object(stack, "headroom_live_stats", return_value=None):
-                snapshot = stack.format_stats_snapshot(config=cfg)
+            with patch.object(stack_stats, "headroom_live_stats", return_value=None):
+                snapshot = stack_stats.format_stats_snapshot(config=cfg)
             self.assertIn("Headroom", snapshot)
             self.assertIn("DLP", snapshot)
 
@@ -2113,8 +2119,8 @@ class LifecycleTests(unittest.TestCase):
                     "tokens_before": 0, "tokens_saved": 0, "compression_pct": 0.0, "saved_usd": 0.0,
                 }
 
-            with patch.object(stack, "headroom_live_stats", side_effect=fake_live):
-                ordered = stack.format_stats_snapshot(config=cfg)
+            with patch.object(stack_stats, "headroom_live_stats", side_effect=fake_live):
+                ordered = stack_stats.format_stats_snapshot(config=cfg)
             self.assertEqual(set(seen_ports), set(cfg.headroom.values()))
             self.assertLess(ordered.index("anthropic"), ordered.index("openai"))
             self.assertLess(ordered.index("openai"), ordered.index("google"))
@@ -2123,12 +2129,12 @@ class LifecycleTests(unittest.TestCase):
                 cfg.stats_file.write_text(bad_body, encoding="utf-8")
                 with self.assertRaisesRegex(RuntimeError, "unreadable or corrupt"):
                     format_dlp_stats(cfg.stats_file)
-            with (patch.object(stack, "headroom_live_stats", return_value=None),
+            with (patch.object(stack_stats, "headroom_live_stats", return_value=None),
                   redirect_stderr(err_out := StringIO())):
                 self.assertEqual(agent_dlp.main(["--state-dir", str(root), "stats"]), 1)
             self.assertIn("unreadable or corrupt", err_out.getvalue())
 
-            with patch.object(stack, "stats") as stats_mock:
+            with patch.object(stack_stats, "stats") as stats_mock:
                 stack._legacy_action(argparse.Namespace(action="stats", watch=None, recent=0, json=False), cfg)
                 stats_mock.assert_called_once()
             with patch.object(stack, "stack_lock", return_value=nullcontext()), patch.object(stack, "stop") as stop_mock:
@@ -2147,7 +2153,7 @@ class LifecycleTests(unittest.TestCase):
             root = Path(folder)
             state_file = root / "processes.json"
             state_file.write_text("x" * 9000, encoding="utf-8")
-            with self.assertRaises(stack.StateError):
+            with self.assertRaises(StateError):
                 read_state(state_file)
             for bad in (
                 json.dumps({"processes": []}),
@@ -2157,9 +2163,9 @@ class LifecycleTests(unittest.TestCase):
                 json.dumps({"config": "c", "processes": [], "policy": 123}),
             ):
                 state_file.write_text(bad, encoding="utf-8")
-                with self.assertRaises(stack.StateError):
+                with self.assertRaises(StateError):
                     read_state(state_file)
-            with patch.object(Path, "replace", side_effect=[PermissionError, None]), patch("agent_dlp.stack.state.time.sleep"):
+            with patch.object(Path, "replace", side_effect=[PermissionError, None]), patch("agent_dlp.stack.fs.time.sleep"):
                 write_state(state_file, StackState(config="ok"))
 
             self.assertEqual(agent_dlp._npm_command(root / "missing.cmd", "codex"), [])
@@ -2283,10 +2289,10 @@ class LifecycleTests(unittest.TestCase):
             42: mitm_owner,
         }
         with (
-            patch.object(stack, "_has_listener", side_effect=lambda owner, port: owner is mitm_owner and port == dlp_cfg.proxy_port),
-            patch.object(stack, "ready", return_value=True),
+            patch.object(stack_health, "has_listener", side_effect=lambda owner, port: owner is mitm_owner and port == dlp_cfg.proxy_port),
+            patch.object(stack_health, "ready", return_value=True),
         ):
-            components = stack._components(dlp_cfg, combined_state, owners, probe=True)
+            components = stack_health.components(dlp_cfg, combined_state, owners, probe=True)
         self.assertEqual(components, [{"name": "mitmdump", "port": dlp_cfg.proxy_port, "state": "ready"}])
 
         combined_cfg = replace(DEFAULT_CONFIG, mode=Mode.COMBINED)
@@ -2296,11 +2302,11 @@ class LifecycleTests(unittest.TestCase):
             phase=Phase.READY,
         )
         with (
-            patch.object(stack, "_has_listener", return_value=True),
-            patch.object(stack, "ready", return_value=True),
-            patch.object(stack, "listening", return_value=False),
+            patch.object(stack_health, "has_listener", return_value=True),
+            patch.object(stack_health, "ready", return_value=True),
+            patch.object(stack_health, "listening", return_value=False),
         ):
-            partial = stack._components(combined_cfg, partial_state, {42: mitm_owner}, probe=True)
+            partial = stack_health.components(combined_cfg, partial_state, {42: mitm_owner}, probe=True)
         self.assertEqual(
             partial,
             [
@@ -2314,10 +2320,10 @@ class LifecycleTests(unittest.TestCase):
         legacy_state = StackState(processes=[{"pid": 10, "created": 10.5}], phase=Phase.READY)
         legacy_owner = cast(psutil.Process, Mock())
         with (
-            patch.object(stack, "_has_listener", side_effect=lambda owner, port: owner is legacy_owner and port == dlp_cfg.proxy_port),
-            patch.object(stack, "ready", return_value=True),
+            patch.object(stack_health, "has_listener", side_effect=lambda owner, port: owner is legacy_owner and port == dlp_cfg.proxy_port),
+            patch.object(stack_health, "ready", return_value=True),
         ):
-            legacy = stack._components(dlp_cfg, legacy_state, {10: legacy_owner}, probe=True)
+            legacy = stack_health.components(dlp_cfg, legacy_state, {10: legacy_owner}, probe=True)
         self.assertEqual(legacy, [{"name": "mitmdump", "port": dlp_cfg.proxy_port, "state": "ready"}])
 
 
@@ -2778,14 +2784,14 @@ class TransportTests(unittest.TestCase):
 
     def test_stack_stats_watch_validates_and_stops_on_interrupt(self):
         with self.assertRaises(RuntimeError):
-            stack.stats(watch=0)
+            stack_stats.stats(watch=0)
         printed: list[str] = []
         with (
-            patch.object(stack, "format_stats_snapshot", return_value="SNAPSHOT"),
-            patch.object(stack.time, "sleep", side_effect=KeyboardInterrupt),
+            patch.object(stack_stats, "format_stats_snapshot", return_value="SNAPSHOT"),
+            patch.object(stack_stats.time, "sleep", side_effect=KeyboardInterrupt),
             patch("builtins.print", side_effect=lambda *a, **kw: printed.append(str(a[0]))),
         ):
-            stack.stats(watch=1.5)
+            stack_stats.stats(watch=1.5)
         self.assertEqual(len(printed), 1)
         self.assertIn("SNAPSHOT", printed[0])
         self.assertIn("every 1.5s", printed[0])
@@ -2799,8 +2805,8 @@ class TransportTests(unittest.TestCase):
                 "cost": {"total_saved_usd": 0.0},
             },
         }).encode("utf-8")
-        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: payload))))):
-            live = stack.headroom_live_stats(8782)
+        with patch.object(stack_stats, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: payload))))):
+            live = stack_stats.headroom_live_stats(8782)
         assert live is not None
         self.assertEqual((live["tokens_before"], live["tokens_saved"]), (3900, 1000))
         self.assertAlmostEqual(live["compression_pct"], 1000 * 100.0 / 3900, places=4)
@@ -2812,8 +2818,8 @@ class TransportTests(unittest.TestCase):
                 "codex_ws": {"tokens_saved": -5},
             },
         }).encode("utf-8")
-        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: invalid_ws))))):
-            live_invalid = stack.headroom_live_stats(8782)
+        with patch.object(stack_stats, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: invalid_ws))))):
+            live_invalid = stack_stats.headroom_live_stats(8782)
         assert live_invalid is not None
         self.assertEqual((live_invalid["tokens_before"], live_invalid["tokens_saved"]), (100, 20))
 
@@ -2842,8 +2848,8 @@ class TransportTests(unittest.TestCase):
                 "totals": {"cache_read_tokens": 250752, "hit_rate": 93.22, "bust_count": 1, "net_savings_usd": 0.0511},
             },
         }).encode("utf-8")
-        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: full_payload))))):
-            live = stack.headroom_live_stats(8782)
+        with patch.object(stack_stats, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: full_payload))))):
+            live = stack_stats.headroom_live_stats(8782)
         assert live is not None
         self.assertEqual(live["mode"], "token")
         self.assertEqual((live["new_input_tokens"], live["cache_read_tokens"], live["cache_busts"]), (80000, 1200000, 0))
@@ -2851,16 +2857,16 @@ class TransportTests(unittest.TestCase):
         self.assertAlmostEqual(live["cache_hit_rate_pct"], 93.75)
         self.assertAlmostEqual(live["cache_savings_usd"], 0.21)
 
-        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: second_payload))))):
-            live2 = stack.headroom_live_stats(8781)
+        with patch.object(stack_stats, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: second_payload))))):
+            live2 = stack_stats.headroom_live_stats(8781)
         assert live2 is not None
-        report = stack._headroom_report([("anthropic", 8781, live2), ("openai", 8782, live), ("google", 8783, None)])
+        report = stack_stats.headroom_report([("anthropic", 8781, live2), ("openai", 8782, live), ("google", 8783, None)])
         totals = report["totals"]
         self.assertEqual((totals["cache_read_tokens"], totals["new_input_tokens"], totals["cache_busts"]), (1450752, 98239, 1))
         self.assertAlmostEqual(totals["cache_hit_rate_pct"], 1450752 * 100.0 / (1450752 + 98239), places=4)
         self.assertAlmostEqual(totals["new_input_savings_pct"], 14500 * 100.0 / (98239 + 14500), places=4)
         self.assertAlmostEqual(totals["cache_savings_usd"], 0.2611, places=4)
-        rendered = "\n".join(stack._render_headroom(report))
+        rendered = "\n".join(stack_stats_render.render_headroom(report))
         self.assertIn("Prefix cache: 93.7% hit (1,450,752 cached / 98,239 new) | 1 busts | New-input compression: 12.9% | Cache saved: $0.2611", rendered)
 
         # Partial/invalid types and zero denominators stay None and render cleanly.
@@ -2869,21 +2875,21 @@ class TransportTests(unittest.TestCase):
             "tokens": {"new_input_tokens": 0, "new_input_savings_percent": -1.0},
             "prefix_cache": {"totals": {"cache_read_tokens": 0, "hit_rate": float("nan") if False else "bad", "bust_count": True, "net_savings_usd": "nope"}},
         }).encode("utf-8")
-        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: bad_payload))))):
-            zero_live = stack.headroom_live_stats(8782)
+        with patch.object(stack_stats, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: bad_payload))))):
+            zero_live = stack_stats.headroom_live_stats(8782)
         assert zero_live is not None
         self.assertIsNone(zero_live["mode"])
         self.assertIsNone(zero_live["cache_busts"])
-        zero_report = stack._headroom_report([("openai", 8782, zero_live)])
+        zero_report = stack_stats.headroom_report([("openai", 8782, zero_live)])
         self.assertIsNone(zero_report["totals"]["cache_hit_rate_pct"])
         self.assertIsNone(zero_report["totals"]["new_input_savings_pct"])
-        zero_rendered = "\n".join(stack._render_headroom(zero_report))
+        zero_rendered = "\n".join(stack_stats_render.render_headroom(zero_report))
         self.assertIn("Prefix cache: 0 cached", zero_rendered)
 
         offline_rendered = "\n".join(format_headroom_stats([("openai", 8782, None)]))
         self.assertNotIn("Prefix cache:", offline_rendered)
-        with patch.object(stack, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: b"[]"))))):
-            self.assertIsNone(stack.headroom_live_stats(8782))
+        with patch.object(stack_stats, "build_opener", return_value=Mock(open=Mock(return_value=nullcontext(SimpleNamespace(read=lambda: b"[]"))))):
+            self.assertIsNone(stack_stats.headroom_live_stats(8782))
 
     def test_stats_export_and_pre_stop_capture(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -2903,7 +2909,7 @@ class TransportTests(unittest.TestCase):
             self.assertEqual([p.name for p in export_path.parent.iterdir()], ["run-01.json"])
 
             with redirect_stdout(json_out := StringIO()):
-                stack.stats(recent=0, config=cfg, json_output=True, export_path=export_path)
+                stack_stats.stats(recent=0, config=cfg, json_output=True, export_path=export_path)
             self.assertEqual(json.loads(json_out.getvalue())["dlp"]["requests"], 1)
 
             # Invalid CLI combinations on stack/manager.py entry point.
@@ -2930,7 +2936,7 @@ class TransportTests(unittest.TestCase):
 
             with (
                 patch.object(stack, "STATE", state_path),
-                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
+                patch.object(stack_health, "owned_processes", return_value={42: Mock()}),
                 patch.object(stack, "_terminate", side_effect=fake_terminate),
             ):
                 stack.stop(cfg)
@@ -2941,7 +2947,7 @@ class TransportTests(unittest.TestCase):
 
             # Repeated stop when already stopped does not overwrite last-run-stats.json.
             (root / "last-run-stats.json").write_text('{"marker": "keep"}', encoding="utf-8")
-            with patch.object(stack, "STATE", state_path), patch.object(stack, "_owned_processes", return_value={}):
+            with patch.object(stack, "STATE", state_path), patch.object(stack_health, "owned_processes", return_value={}):
                 stack.stop(cfg)
             self.assertEqual(json.loads((root / "last-run-stats.json").read_text(encoding="utf-8")), {"marker": "keep"})
 
@@ -2953,7 +2959,7 @@ class TransportTests(unittest.TestCase):
             ))
             with (
                 patch.object(stack, "STATE", state_path),
-                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
+                patch.object(stack_health, "owned_processes", return_value={42: Mock()}),
                 patch.object(stack, "_terminate") as term_mock,
             ):
                 stack.stop(cfg, save_stats=custom_save)
@@ -2962,8 +2968,8 @@ class TransportTests(unittest.TestCase):
 
             with (
                 patch.object(stack, "STATE", state_path),
-                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
-                patch.object(stack, "_collect_stats", side_effect=OSError("probe failed")),
+                patch.object(stack_health, "owned_processes", return_value={42: Mock()}),
+                patch.object(stack_stats, "collect_stats", side_effect=OSError("probe failed")),
                 patch.object(stack, "_terminate") as term_fail_open,
             ):
                 stack.stop(cfg, save_stats=root / "missing.json")
@@ -2981,8 +2987,8 @@ class TransportTests(unittest.TestCase):
                 raise PermissionError("sharing violation")
             return body
 
-        with patch.object(Path, "read_text", autospec=True, side_effect=flaky_read), patch.object(stack.time, "sleep") as sleep_mock:
-            report = stack._read_dlp_report(Path("dlp-stats.json"), 8)
+        with patch.object(Path, "read_text", autospec=True, side_effect=flaky_read), patch.object(stack_fs.time, "sleep") as sleep_mock:
+            report = stack_dlp_stats.read_dlp_report(Path("dlp-stats.json"), 8)
         self.assertTrue(report["available"])
         self.assertEqual(report["requests"], 3)
         self.assertEqual(calls, 3)
@@ -2990,11 +2996,41 @@ class TransportTests(unittest.TestCase):
 
         with (
             patch.object(Path, "read_text", side_effect=PermissionError("locked")),
-            patch.object(stack.time, "sleep") as sleep_fail,
+            patch.object(stack_fs.time, "sleep") as sleep_fail,
             self.assertRaisesRegex(RuntimeError, "unreadable or corrupt"),
         ):
-            stack._read_dlp_report(Path("dlp-stats.json"), 8)
+            stack_dlp_stats.read_dlp_report(Path("dlp-stats.json"), 8)
         self.assertEqual(sleep_fail.call_count, 4)
+
+    def test_stack_registry_stays_checkout_scoped_and_atomic_io_retries(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = root / "checkout-logs" / "processes.json"
+            cfg = replace(DEFAULT_CONFIG, state_dir=root / "custom-state")
+            with patch.object(stack, "STATE", registry):
+                with stack.stack_lock():
+                    self.assertTrue((registry.parent / "stack.lock").is_file())
+                    self.assertFalse((cfg.state_dir / "stack.lock").exists())
+                self.assertEqual(stack.status(cfg)["state"], Phase.STOPPED)
+
+                original = StackState(config=cfg.fingerprint(), phase=Phase.STARTING, processes=[])
+                fake_proc = Mock(pid=4242, poll=Mock(return_value=None))
+                with patch.object(stack_health, "process_identity", return_value={"pid": 4242, "created": 100.0}):
+                    updated = stack._record_service(original, "mitmdump", cfg.proxy_port, fake_proc, cfg)
+                self.assertEqual(original.processes, [])
+                self.assertEqual(len(updated.processes), 1)
+                self.assertEqual(read_state(registry).processes, updated.processes)
+                self.assertFalse((cfg.state_dir / "processes.json").exists())
+
+            target = root / "export.json"
+            with (
+                patch.object(Path, "replace", autospec=True, side_effect=[PermissionError("busy"), target]) as replace_mock,
+                patch.object(stack_fs.time, "sleep") as sleep_mock,
+            ):
+                written = stack_fs.write_json_atomic(target, {"ok": True}, allow_nan=False)
+            self.assertEqual(written, target)
+            self.assertEqual(replace_mock.call_count, 2)
+            self.assertEqual(sleep_mock.call_count, 1)
 
     def test_disable_script_reload_cancels_active_watchers(self) -> None:
         active_task = Mock(done=Mock(return_value=False))
@@ -3019,17 +3055,17 @@ class TransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             cfg = runtime_config.RuntimeConfig(state_dir=Path(folder))
             log = cfg.state_dir / "mitmdump.log"
-            with patch.object(stack, "listening", return_value=True):
-                self.assertFalse(stack.ready(cfg.proxy_port, cfg, scanner_started=False))
-                self.assertTrue(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+            with patch.object(stack_health, "listening", return_value=True):
+                self.assertFalse(stack_health.ready(cfg.proxy_port, cfg, scanner_started=False))
+                self.assertTrue(stack_health.ready(cfg.proxy_port, cfg, scanner_started=True))
                 log.write_text("DLP scanners ready\n", encoding="utf-8")
-                self.assertTrue(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                self.assertTrue(stack_health.ready(cfg.proxy_port, cfg, scanner_started=True))
                 log.write_text("DLP scanners ready\nerror in script addon.py\n", encoding="utf-8")
-                self.assertFalse(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                self.assertFalse(stack_health.ready(cfg.proxy_port, cfg, scanner_started=True))
                 log.write_text("DLP scanners ready\nAddon error: duplicate\n", encoding="utf-8")
-                self.assertFalse(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                self.assertFalse(stack_health.ready(cfg.proxy_port, cfg, scanner_started=True))
                 log.write_text("error in script addon.py\nDLP scanners ready\n", encoding="utf-8")
-                self.assertTrue(stack.ready(cfg.proxy_port, cfg, scanner_started=True))
+                self.assertTrue(stack_health.ready(cfg.proxy_port, cfg, scanner_started=True))
 
     def test_stack_ensure_starts_only_when_not_ready(self):
         with (patch.object(stack, "status", side_effect=[{"state": Phase.STOPPED}, {"state": Phase.READY}]),
@@ -3088,7 +3124,7 @@ class TransportTests(unittest.TestCase):
             hidden = "\n".join(format_dlp_stats(stats_path, recent_limit=0))
             self.assertNotIn("Recent Redactions", hidden)
             with self.assertRaises(RuntimeError):
-                stack.stats(recent=-1)
+                stack_stats.stats(recent=-1)
 
 
 class DlpHookTests(unittest.TestCase):
@@ -3418,7 +3454,7 @@ class DlpHookTests(unittest.TestCase):
                     "trailers": 1,
                 },
             )
-            rendered = "\n".join(stack.format_dlp_stats(addon.stats.path))
+            rendered = "\n".join(stack_stats.format_dlp_stats(addon.stats.path))
             self.assertIn("415 reasons:", rendered)
             self.assertIn("websocket_upgrade=1", rendered)
             self.assertIn("content_encoding=1", rendered)
@@ -3568,7 +3604,7 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(addon.scanner.vault_metrics().minted_total, 0)
             self.assertEqual(addon.stats.data["blocked_by_status"]["403"], 2)
             self.assertEqual(addon.stats.data["blocked_by_reason"], {"policy_blocked": 1, "media_blocked": 1})
-            rendered = "\n".join(stack.format_dlp_stats(stats_path))
+            rendered = "\n".join(stack_stats.format_dlp_stats(stats_path))
             self.assertIn("2 block", rendered)
             self.assertIn("images=block", rendered)
             self.assertIn("403", rendered)
@@ -4073,7 +4109,7 @@ class DlpHookTests(unittest.TestCase):
                 "disconnect_before_terminal": 1,
                 "disconnect_after_terminal": 0,
             })
-            rendered = stack.format_stats_snapshot(
+            rendered = stack_stats.format_stats_snapshot(
                 config=replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=Path(folder)),
             )
             self.assertIn("Transport: client HTTP/1.1=1, HTTP/2.0=1, other=2", rendered)
@@ -4117,7 +4153,7 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(stats["transport"]["flow_errors"], 1)
             self.assertEqual(stats["transport"]["disconnect_before_terminal"], 0)
             self.assertEqual(stats["transport"]["disconnect_after_terminal"], 1)
-            rendered = stack.format_stats_snapshot(
+            rendered = stack_stats.format_stats_snapshot(
                 config=replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=Path(folder)),
             )
             self.assertIn("errors 1 (0 before terminal, 1 after terminal)", rendered)
@@ -5327,7 +5363,7 @@ class CodeFirstScannerTests(unittest.TestCase):
     def test_clean_code_corpus_zero_false_positives(self):
         corpus_files = [
             *sorted((ROOT / "src" / "agent_dlp" / "proxy").glob("*.py")),
-            ROOT / "src" / "agent_dlp" / "stack" / "manager.py",
+            *sorted((ROOT / "src" / "agent_dlp" / "stack").glob("*.py")),
             ROOT / "scripts" / "quality_gate.py",
             ROOT / "pyproject.toml",
             ROOT / "README.md",
@@ -6705,9 +6741,9 @@ class PolicyLoadingTests(unittest.TestCase):
 
             with (
                 patch.object(stack, "STATE", state_path),
-                patch.object(stack, "_owned_processes", return_value={42: Mock()}),
-                patch.object(stack, "_has_listener", return_value=True),
-                patch.object(stack, "ready", return_value=True),
+                patch.object(stack_health, "owned_processes", return_value={42: Mock()}),
+                patch.object(stack_health, "has_listener", return_value=True),
+                patch.object(stack_health, "ready", return_value=True),
                 patch.dict(os.environ, {"DLP_POLICY_FILE": str(policy_path)}),
             ):
                 initial_fp = load_policy().fingerprint()
@@ -6764,7 +6800,7 @@ class PolicyLoadingTests(unittest.TestCase):
                 write_state(state_path, StackState(
                     processes=comp_records, config=comp_cfg.fingerprint(), policy=None, mode=Mode.COMPRESSION_ONLY, phase=Phase.READY,
                 ))
-                with patch.object(stack, "_owned_processes", return_value={1: Mock(), 2: Mock(), 3: Mock(), 42: Mock()}):
+                with patch.object(stack_health, "owned_processes", return_value={1: Mock(), 2: Mock(), 3: Mock(), 42: Mock()}):
                     self.assertEqual(stack.status(comp_cfg)["state"], Phase.READY)
 
                 # TOCTOU startup guard in DLP.running(): mismatch between expected and loaded policy fails closed.
@@ -6814,11 +6850,11 @@ class PolicyLoadingTests(unittest.TestCase):
             "media_images": "block", "mask_local_usernames": True, "mask_private_ips": True, "prose_ner_enabled": False,
         }
         out: dict[str, Any] = {"policy": dict(raw_policy)}
-        stack._project_policy_and_encoded({"policy": raw_policy}, out)
+        stack_dlp_stats._project_policy_and_encoded({"policy": raw_policy}, out)
         self.assertEqual(out["policy"]["media_images"], "block")
         self.assertEqual(out["policy"]["block_terms_count"], 2)
         with self.assertRaises(ValueError):
-            stack._project_policy_and_encoded({"policy": {**raw_policy, "media_images": "invalid"}}, {"policy": dict(raw_policy)})
+            stack_dlp_stats._project_policy_and_encoded({"policy": {**raw_policy, "media_images": "invalid"}}, {"policy": dict(raw_policy)})
 
     def test_policy_aggregates_multiple_safe_errors_and_bounds_count(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -6858,7 +6894,7 @@ class PolicyLoadingTests(unittest.TestCase):
             self.assertNotIn("private_cat", str(bounded_info.exception))
 
     def test_detector_provenance_identity_execution_and_reports(self) -> None:
-        from agent_dlp.stack.report import _diff_dlp
+        from agent_dlp.stack.telemetry_diff import diff_dlp as _diff_dlp
 
         digest = detector_set_digest()
         self.assertEqual(len(digest), 64)
@@ -6889,13 +6925,13 @@ class PolicyLoadingTests(unittest.TestCase):
         disabled = detector_provenance(disabled=True)
         self.assertEqual((disabled.enabled_layers, disabled.executed_layers, disabled.evaluation_status), ((), (), "disabled"))
 
-        with tempfile.TemporaryDirectory() as folder, patch.object(stack, "headroom_live_stats", return_value=None):
+        with tempfile.TemporaryDirectory() as folder, patch.object(stack_stats, "headroom_live_stats", return_value=None):
             root = Path(folder)
             stats = DLPStats(root / "dlp-stats.json")
             stats.reset(policy=custom_policy, scanner=custom_scanner)
             stats._flush_pending()
             cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=root)
-            live = stack.stats_report(config=cfg)
+            live = stack_stats.stats_report(config=cfg)
             self.assertEqual(live["detector"]["digest_prefix"], digest[:12])
             self.assertEqual(live["detector"]["detector_digest"], serialized["detector"]["detector_digest"])
             self.assertNotIn(custom_policy.fingerprint()[:12], json.dumps(live))
@@ -6906,7 +6942,7 @@ class PolicyLoadingTests(unittest.TestCase):
             self.assertEqual(diff["detector"], live["detector"])
 
             comp_cfg = replace(DEFAULT_CONFIG, mode=Mode.COMPRESSION_ONLY, state_dir=root)
-            comp = stack.stats_report(config=comp_cfg)
+            comp = stack_stats.stats_report(config=comp_cfg)
             self.assertIsNone(comp["dlp"])
             self.assertEqual(comp["detector"]["evaluation_status"], "disabled")
             self.assertEqual(comp["detector"]["enabled_layers"], [])
@@ -6915,7 +6951,7 @@ class PolicyLoadingTests(unittest.TestCase):
             bad_payload["detector"]["enabled_layers"] = ["unknown_layer"]
             (root / "dlp-stats.json").write_text(json.dumps(bad_payload), encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "unreadable or corrupt"):
-                stack._read_dlp_report(root / "dlp-stats.json", 4)
+                stack_dlp_stats.read_dlp_report(root / "dlp-stats.json", 4)
 
     def test_explicit_incomplete_and_failed_evaluation_semantics(self) -> None:
         from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
@@ -7007,10 +7043,10 @@ class PolicyLoadingTests(unittest.TestCase):
             self.assertEqual(trunc_rep.detector.evaluation_status, "complete")
 
         # Stack stats projection validates optional incomplete_layers.
-        projected = stack._project_detector(detector_provenance(incomplete_layers=("pii",)).to_dict())
+        projected = stack_dlp_stats.project_detector(detector_provenance(incomplete_layers=("pii",)).to_dict())
         self.assertEqual(projected["incomplete_layers"], ["pii"])
         with self.assertRaises(ValueError):
-            stack._project_detector({**detector_provenance().to_dict(), "incomplete_layers": ["bogus"]})
+            stack_dlp_stats.project_detector({**detector_provenance().to_dict(), "incomplete_layers": ["bogus"]})
 
     def test_proxy_incomplete_and_failed_evaluation_fail_closed(self) -> None:
         async def scenario(exc: IncompleteEvaluation, expected_reason: str, expected_body: bytes) -> None:
@@ -7506,10 +7542,10 @@ class DetectorIdentityTests(unittest.TestCase):
         self.assertEqual(active.detector_provenance().executed_layers, result.executed_layers)
         active.reset_metrics()
         self.assertEqual(active.detector_provenance().executed_layers, ())
-        self.assertEqual(stack._project_detector(idle), idle)
+        self.assertEqual(stack_dlp_stats.project_detector(idle), idle)
         for key in ("encoded_rules_digest", "encoded_revision"):
             with self.assertRaises(ValueError):
-                stack._project_detector({**idle, key: 0})
+                stack_dlp_stats.project_detector({**idle, key: 0})
 
     def test_rule_and_shared_dependencies(self) -> None:
         from agent_dlp.dlp import identity, pii, secrets
@@ -7565,18 +7601,18 @@ class DetectorIdentityTests(unittest.TestCase):
 
     def test_old_reports_and_changed_identity(self) -> None:
         from agent_dlp.dlp.identity import detector_identity
-        from agent_dlp.stack.report import _detector_changed
+        from agent_dlp.stack.telemetry_diff import detector_changed as _detector_changed
 
         data = detector_provenance(executed=True).to_dict()
         legacy = {key: value for key, value in data.items() if key not in detector_identity().to_dict()}
-        self.assertEqual(stack._project_detector(legacy), legacy)
-        self.assertEqual(stack._project_detector(data), data)
+        self.assertEqual(stack_dlp_stats.project_detector(legacy), legacy)
+        self.assertEqual(stack_dlp_stats.project_detector(data), data)
         self.assertIsNone(_detector_changed(legacy, data))
         self.assertFalse(_detector_changed(legacy, legacy))
         self.assertTrue(_detector_changed(data, {**data, "detector_digest": "0" * 64}))
         for invalid in ({"schema_version": 3}, {"rules_digest": "bad"}, {"models": [{"language": "bad"}]}):
             with self.assertRaises(ValueError):
-                stack._project_detector({**data, **invalid})
+                stack_dlp_stats.project_detector({**data, **invalid})
 
     def test_optional_model_metadata_is_local_and_cached(self) -> None:
         from agent_dlp.dlp import prose
@@ -7596,7 +7632,7 @@ class DetectorIdentityTests(unittest.TestCase):
                 self.assertEqual(evaluation.executed_layers, scanner.detector_provenance().enabled_layers)
             with patch.object(prose, "_artifact_digest", side_effect=AssertionError):
                 data = scanner.detector_provenance().to_dict()
-            self.assertEqual(stack._project_detector(data), data)
+            self.assertEqual(stack_dlp_stats.project_detector(data), data)
             self.assertEqual(data["models"][0]["identity_status"], "hashed")
             self.assertEqual(data["models"][1]["identity_status"], "unverified")
             self.assertNotIn("private/path", json.dumps(data))
@@ -8227,7 +8263,7 @@ class SessionReportTests(unittest.TestCase):
             for block in (upstream, upstream["by_session"][scope]):
                 self.assertEqual(block["by_model"]["_other"]["output_tokens"], 10)
                 block["by_model"] = {model: {"calls": 1, "output_tokens": 5} for model in names}
-            after = {"dlp": stack._dlp_report(legacy, 0)}
+            after = {"dlp": stack_dlp_stats.parse_dlp_report(legacy, 0)}
             for session in (scope, None):
                 report = build_session_report(agent="claude", mode="combined", scope_id=session, exit_code=0,
                                               started_at=now, ended_at=now, before_stats=None, after_stats=after, home=root,
@@ -8396,7 +8432,8 @@ class SessionReportTests(unittest.TestCase):
     def test_build_session_report_deltas_and_local_agent_logs(self) -> None:
         from datetime import UTC, datetime, timedelta
 
-        from agent_dlp.stack.report import build_session_report, collect_agent_log_usage, write_session_report
+        from agent_dlp.stack.agent_logs import collect_agent_log_usage
+        from agent_dlp.stack.report import build_session_report, write_session_report
 
         started = datetime(2026, 12, 4, 16, 0, 0, tzinfo=UTC)
         ended = started + timedelta(seconds=120)
@@ -8575,7 +8612,7 @@ class SessionReportTests(unittest.TestCase):
         from datetime import UTC, datetime
         import sqlite3
 
-        from agent_dlp.stack.report import collect_agent_log_usage
+        from agent_dlp.stack.agent_logs import collect_agent_log_usage
 
         started = datetime(2026, 12, 4, 16, 0, 0, tzinfo=UTC)
         ended = datetime(2026, 12, 4, 16, 2, 0, tzinfo=UTC)
@@ -8676,7 +8713,7 @@ class SessionReportTests(unittest.TestCase):
                 patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
                 patch.object(stack, "stack_lock", return_value=nullcontext()),
                 patch.object(stack, "ensure"),
-                patch.object(stack, "stats_report", return_value=sample_stats),
+                patch.object(stack_stats, "stats_report", return_value=sample_stats),
                 patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=7)),
                 redirect_stderr(err_out := StringIO()),
             ):
@@ -8692,7 +8729,7 @@ class SessionReportTests(unittest.TestCase):
                 patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
                 patch.object(stack, "stack_lock", return_value=nullcontext()),
                 patch.object(stack, "ensure"),
-                patch.object(stack, "stats_report", side_effect=OSError("unavailable")),
+                patch.object(stack_stats, "stats_report", side_effect=OSError("unavailable")),
                 patch("agent_dlp.stack.report.write_session_report", side_effect=OSError("disk full")),
                 patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=3)),
                 redirect_stderr(fail_err := StringIO()),
@@ -8705,7 +8742,8 @@ class SessionReportTests(unittest.TestCase):
         from datetime import UTC, datetime
 
         from agent_dlp.dlp.sse import SSE, StreamProtocol
-        from agent_dlp.stack.report import _diff_headroom_row, build_session_report, collect_provenance, route_profile_for
+        from agent_dlp.stack.report import build_session_report, collect_provenance, route_profile_for
+        from agent_dlp.stack.telemetry_diff import diff_headroom_row as _diff_headroom_row
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -8768,7 +8806,7 @@ class SessionReportTests(unittest.TestCase):
                 routes_files=(root / "custom.toml",),
             )
             with (
-                patch.object(stack, "stats_report", return_value=None),
+                patch.object(stack_stats, "stats_report", return_value=None),
                 redirect_stderr(StringIO()),
             ):
                 agent_dlp._persist_session_report(
@@ -8837,12 +8875,12 @@ class SessionReportTests(unittest.TestCase):
                 "stop_reason": "end_turn",
                 "last-assistant-message": "RAW_SECRET_SHOULD_NOT_PERSIST",
             })
-            with patch.object(stack_report.sys, "stdin", StringIO(claude_payload)):
-                rc = stack_report.main(["--hook", "claude-stop", "--hook-file", str(hook_file)])
+            with patch.object(stack_hook_state.sys, "stdin", StringIO(claude_payload)):
+                rc = stack_hook_state.main(["--hook", "claude-stop", "--hook-file", str(hook_file)])
             self.assertEqual(rc, 0)
             self.assertNotIn("RAW_SECRET_SHOULD_NOT_PERSIST", hook_file.read_text(encoding="utf-8"))
 
-            hook_state = stack_report.load_agent_hook(hook_file)
+            hook_state = stack_hook_state.load_agent_hook(hook_file)
             after_stats = {
                 "headroom": {
                     "services": {},
@@ -8898,9 +8936,9 @@ class SessionReportTests(unittest.TestCase):
             )
             codex_hook = root / "evals" / "scope-2" / "agent_hook.json"
             codex_payload = json.dumps({"type": "agent-turn-complete", "thread-id": "thread-abc", "last-assistant-message": "SECRET"})
-            rc_codex = stack_report.main(["--hook", "codex-notify", "--hook-file", str(codex_hook), codex_payload])
+            rc_codex = stack_hook_state.main(["--hook", "codex-notify", "--hook-file", str(codex_hook), codex_payload])
             self.assertEqual(rc_codex, 0)
-            codex_state = stack_report.load_agent_hook(codex_hook)
+            codex_state = stack_hook_state.load_agent_hook(codex_hook)
             codex_report = stack_report.build_session_report(
                 agent="codex", mode="combined", scope_id=None, exit_code=0,
                 started_at=now, ended_at=now, before_stats=None, after_stats=None,
@@ -8932,11 +8970,11 @@ class SessionReportTests(unittest.TestCase):
 
             report_path = root / "out" / "sr.json"
             with (
-                patch("agent_dlp.stack.report.eval_artifacts_dir", return_value=eval_dir),
+                patch("agent_dlp.stack.hook_state.eval_artifacts_dir", return_value=eval_dir),
                 patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
                 patch.object(stack, "stack_lock", return_value=nullcontext()),
                 patch.object(stack, "ensure"),
-                patch.object(stack, "stats_report", return_value={"uses_headroom": True, "headroom": None, "dlp": None}),
+                patch.object(stack_stats, "stats_report", return_value={"uses_headroom": True, "headroom": None, "dlp": None}),
                 patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run_mock,
                 redirect_stderr(StringIO()),
             ):
@@ -9564,9 +9602,9 @@ class NormalizationTests(unittest.TestCase):
         scanner = Scanner(Policy(scan_encoded_values=True, scan_normalized_values=True))
         self.assertEqual(scanner.evaluate_text("clean").executed_layers[-2:], ("encoded", "normalized"))
         record = scanner.detector_provenance().to_dict()
-        self.assertEqual(stack._project_detector(record), record)
+        self.assertEqual(stack_dlp_stats.project_detector(record), record)
         with self.assertRaises(ValueError):
-            stack._project_detector({**record, "normalization_revision": 0})
+            stack_dlp_stats.project_detector({**record, "normalization_revision": 0})
 
     def test_proxy_and_hook_limits(self) -> None:
         from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
@@ -9896,7 +9934,7 @@ class EncodedScanningTests(unittest.TestCase):
             self.assertEqual(rep.errors[0].code, "incomplete_evaluation")
             assert rep.detector is not None
             self.assertEqual(rep.detector.incomplete_layers, ("encoded",))
-            projected = stack._project_detector(rep.detector.to_dict())
+            projected = stack_dlp_stats.project_detector(rep.detector.to_dict())
             self.assertEqual(projected["incomplete_layers"], ["encoded"])
             self.assertNotIn("encoded", projected["executed_layers"])
             self.assertIsNone(sanitize_text_input(scanner, exhaust_text).output)
@@ -9930,7 +9968,7 @@ class EncodedScanningTests(unittest.TestCase):
                     await addon.request(cast(HTTPFlow, bad_flow))
                 addon.stats._flush_pending()
                 cfg = replace(DEFAULT_CONFIG, state_dir=root)
-                return dict(addon.stats.data), stack.stats_report(config=cfg)
+                return dict(addon.stats.data), stack_stats.stats_report(config=cfg)
 
             raw_stats, report = asyncio.run(run_proxy_turns())
             self.assertEqual(raw_stats["encoded_detections"], 2)
@@ -9939,7 +9977,7 @@ class EncodedScanningTests(unittest.TestCase):
             self.assertEqual(report["dlp"]["encoded_detections"], 2)
             self.assertTrue(report["dlp"]["policy"]["scan_encoded_values"])
 
-            from agent_dlp.stack.report import _diff_dlp
+            from agent_dlp.stack.telemetry_diff import diff_dlp as _diff_dlp
 
             diff = _diff_dlp(None, report["dlp"])
             assert diff is not None
@@ -10074,14 +10112,14 @@ class ProxyModuleTests(unittest.TestCase):
             self.assertIn("mapping_budget:", rendered)
             self.assertIn("method:", rendered)
             cfg = replace(DEFAULT_CONFIG, mode=Mode.DLP_ONLY, state_dir=root)
-            report = stack.stats_report(config=cfg)
+            report = stack_stats.stats_report(config=cfg)
             self.assertEqual(report["dlp"]["blocked_by_reason"], {"mapping_budget": 1})
             self.assertEqual(set(report["dlp"]["reason_explanations"]), {"mapping_budget", "method"})
             # Legacy stats files without blocked_by_reason remain valid.
             legacy = dict(stats.data)
             legacy.pop("blocked_by_reason", None)
             stats_path.write_text(json.dumps(legacy), encoding="utf-8")
-            legacy_report = stack.stats_report(config=cfg)
+            legacy_report = stack_stats.stats_report(config=cfg)
             self.assertEqual(legacy_report["dlp"]["blocked_by_reason"], {})
             self.assertEqual(set(legacy_report["dlp"]["reason_explanations"]), {"method"})
 

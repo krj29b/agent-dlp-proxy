@@ -29,7 +29,19 @@
 | src/agent_dlp/proxy/routes.py | Provider and gateway routing |
 | src/agent_dlp/proxy/session.py | Run-scoped proxy authorization and session cleanup |
 | src/agent_dlp/config.py | Runtime configuration |
-| src/agent_dlp/stack/manager.py, state.py, runner.py | Stack lifecycle, persistent state and bounded service logging |
+| src/agent_dlp/stack/manager.py | Service lifecycle orchestration (`start`, `stop`, `restart`, `ensure`), locking, and legacy CLI |
+| src/agent_dlp/stack/health.py | Port readiness probes, process ownership checks, and status state machine |
+| src/agent_dlp/stack/state.py | Persisted `processes.json` schema, phase enum, and state validation |
+| src/agent_dlp/stack/fs.py | Shared atomic file writes, replacements, and reads with Windows retry |
+| src/agent_dlp/stack/stats.py | Headroom live/log probing, combined stats collection, export, and watch CLI |
+| src/agent_dlp/stack/dlp_stats.py | Schema validation and projection for `dlp-stats.json` (v1/v2) |
+| src/agent_dlp/stack/stats_render.py | Pure plain-text formatting for Headroom and DLP statistics |
+| src/agent_dlp/stack/report.py | Session evaluation report assembly, provenance capture, and atomic publishing |
+| src/agent_dlp/stack/telemetry_diff.py | Pure before/after delta math for Headroom, DLP, and upstream usage snapshots |
+| src/agent_dlp/stack/agent_logs.py | Local usage log readers for Claude Code, Codex CLI, and OpenCode |
+| src/agent_dlp/stack/hook_state.py | Eval lifecycle hook metadata persistence and CLI callback entrypoint |
+| src/agent_dlp/stack/ca.py | Windows interception CA directory and private-key ACL hardening |
+| src/agent_dlp/stack/runner.py | Bounded in-process rolling service log wrapper |
 | src/agent_dlp/diagnostics.py | Runtime diagnostics |
 | src/agent_dlp/cli.py | CLI interface |
 | tests/test_dlp.py, tests/test_integration.py, tests/test_install.sh | Unit, protocol integration, and installer tests |

@@ -8,10 +8,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 import json
 from pathlib import Path
-import time
 from typing import Any
 
 from agent_dlp.config import Mode
+from agent_dlp.stack.fs import replace_atomic
 
 SERVICE_NAMES = {"mitmdump", "anthropic", "openai", "google"}
 
@@ -111,22 +111,27 @@ def _decode_failure(value: dict[str, Any]) -> str | None:
     return failure if failure in ("START_FAILED", "STOP_FAILED", "PORT_IN_USE") else None
 
 
+def _decode_operator(value: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract and validate the optional operation owner identity record."""
+    operator = value.get("operator")
+    if operator is not None and not _valid_identity(operator):
+        raise StateError("Invalid stack operation owner.")
+    return operator
+
+
 def _decode(value: object) -> StackState:
     """Decode legacy list or current dict JSON payloads into a validated StackState."""
     if isinstance(value, list):
         return StackState(processes=_process_records(value))
     if not isinstance(value, dict) or "config" not in value:
         raise StateError("Invalid stack process state.")
-    operator = value.get("operator")
-    if operator is not None and not _valid_identity(operator):
-        raise StateError("Invalid stack operation owner.")
     return StackState(
         processes=_process_records(value.get("processes")),
         config=value.get("config") if isinstance(value.get("config"), str) else None,
         policy=_decode_policy(value),
         phase=None if value.get("phase") is None else Phase(value["phase"]),
         mode=None if value.get("mode") is None else Mode(value["mode"]),
-        operator=operator,
+        operator=_decode_operator(value),
         failure=_decode_failure(value),
     )
 
@@ -140,18 +145,6 @@ def write_state(path: Path, state: StackState) -> None:
             "processes": state.processes, "config": state.config, "policy": state.policy,
             "phase": state.phase, "mode": state.mode, "operator": state.operator, "failure": state.failure,
         }), encoding="utf-8")
-        _replace_state(temporary, path)
+        replace_atomic(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
-def _replace_state(temporary: Path, path: Path) -> None:
-    """Replace ``path`` with ``temporary``, retrying brief Windows PermissionErrors."""
-    for attempt in range(5):
-        try:
-            temporary.replace(path)
-            return
-        except PermissionError:
-            if attempt == 4:
-                raise
-            time.sleep(0.02)

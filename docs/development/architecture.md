@@ -57,7 +57,7 @@ flowchart LR
 
 | Environment | Python | Purpose |
 | --- | --- | --- |
-| `.venvs/runtime` | 3.12+ | `agent-dlp` CLI, `src/agent_dlp/stack/manager.py`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
+| `.venvs/runtime` | 3.12+ | `agent-dlp` CLI, `src/agent_dlp/stack/`, `mitmdump`, and stdlib-only `dlp/` scanner (`constraints/dlp.txt`). |
 | `.venvs/headroom` | 3.12 | Isolated Headroom compression proxy services on `:8781`–`:8783` (`constraints/headroom.txt`). |
 | `.venvs/quality` | 3.12+ | Development and pre-commit checks (`scripts/quality_gate.py`, Ruff, Pyright, Radon, unref, coverage, import/link checks; see [ADR-004](adr/ADR-004-quality-gate-tier1.md)). |
 
@@ -206,7 +206,7 @@ Protected restoration limits each buffered JSON response, SSE event, and cumulat
 
 Operational settings (`agent-dlp.toml`, `DLP_*` env vars, CLI flags) are resolved once by [config.py](../../src/agent_dlp/config.py) into a frozen `RuntimeConfig`. The parent process serializes an immutable JSON snapshot (`_AGENT_DLP_RUNTIME_SNAPSHOT`) into child `mitmdump` processes and records both its SHA-256 fingerprint and the normalized DLP policy SHA-256 fingerprint (`_AGENT_DLP_POLICY_FINGERPRINT`) in the stack state file (`processes.json`) so operational or policy drift is detected before agent launches and verified at scanner startup.
 
-### Lifecycle state machine (`stack/manager.py` & `stack/state.py`)
+### Lifecycle state machine (`stack/manager.py`, `stack/health.py` & `stack/state.py`)
 
 Managed services (`mitmdump`, plus `anthropic`, `openai`, `google` Headroom instances when `mode.uses_headroom` is true) are tracked in `<state_dir>/processes.json` with `(pid, created)` process identities so reused PIDs or unrelated listeners are never signaled.
 
