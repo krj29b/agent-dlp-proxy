@@ -389,6 +389,12 @@ class RouteSpec:
             return None
         return origin
 
+    def headroom_origin(self, path: str) -> str | None:
+        """Bind Gemini v1 passthrough to its route instead of Headroom's auth-header heuristic."""
+        if self.backend == "google" and path.startswith("/v1/models/"):
+            return self.upstream_override or BACKEND_DEFAULT_ORIGINS["google"]
+        return self.upstream_override
+
     def compiled(self) -> re.Pattern[str]:
         """Return the cached compiled regex for ``path_pattern``."""
         return _compile_pattern(self.path_pattern)
@@ -485,8 +491,12 @@ class RouteRegistry:
         return tuple(agent.name for agent in self.agents)
 
     def allowed_base_urls(self) -> tuple[str, ...]:
-        """Return sorted unique custom upstream origins required by registered routes."""
-        return tuple(sorted({origin for spec in self.routes if (origin := spec.upstream_override) is not None}))
+        """Include Gemini passthrough when custom origins enable Headroom's allowlist."""
+        origins = {origin for spec in self.routes if (origin := spec.upstream_override) is not None}
+        # Leave the default DNS validation and address pinning active without a custom allowlist.
+        if origins and any(spec.backend == "google" and spec.upstream_override is None for spec in self.routes):
+            origins.add(BACKEND_DEFAULT_ORIGINS["google"])
+        return tuple(sorted(origins))
 
     def format_label(self, host: str, path: str, spec: RouteSpec | None = None) -> str:
         """Format a safe, low-cardinality telemetry label for a matched request path."""

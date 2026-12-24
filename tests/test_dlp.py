@@ -1684,6 +1684,7 @@ class RouteRegistryTests(unittest.TestCase):
             self.assertIn("api\\.z\\.ai", stack.service_commands(config)[-1][2][8])
             allowed = stack.service_environment(config)["HEADROOM_ALLOWED_BASE_URLS"]
             self.assertIn("https://api.z.ai", allowed)
+            self.assertIn("https://generativelanguage.googleapis.com", allowed.split(","))
             with patch.dict(os.environ, {SNAPSHOT_ENV: config.snapshot()}, clear=True):
                 self.assertEqual(child_runtime_config(), config)
             old_fp = config.fingerprint()
@@ -3852,6 +3853,30 @@ class DlpHookTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(cancel_request(self._make_addon(folder)))
+
+    def test_gemini_v1_forwarding_uses_route_origin_and_preserves_input(self) -> None:
+        host = "generativelanguage.googleapis.com"
+        path = "/v1/models/gemini-2.5-flash:generateContent?alt=json"
+        spec = DEFAULT_ROUTES.match(host, path)
+        assert spec is not None
+        gateway = replace(spec, forward_base_url="https://gateway.example")
+        self.assertEqual(gateway.headroom_origin(path), "https://gateway.example")
+        self.assertIsNone(spec.headroom_origin(path.replace("/v1/", "/v1beta/")))
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            for text in ("print('hello')", "sk-test1234567890abcdefghij"):
+                request = FakeRequest(
+                    host=host, path=path, content=json.dumps({"contents": [{"parts": [{"text": text}]}]}).encode(),
+                    headers={"content-type": "application/json", "x-headroom-base-url": "https://wrong.invalid",
+                             "x-headroom-original-path": "/other"},
+                )
+                flow = FakeFlow(request=request)
+                asyncio.run(addon.request(cast(HTTPFlow, flow)))
+                self.assertIsNone(flow.response)
+                self.assertEqual(request.headers["x-headroom-base-url"], f"https://{host}")
+                self.assertNotIn("x-headroom-original-path", request.headers)
+                self.assertEqual(request.path, path)
+                self.assertEqual(text.encode() in (request.content or b""), text.startswith("print"))
 
     def test_stats_omit_gemini_model_identifier(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

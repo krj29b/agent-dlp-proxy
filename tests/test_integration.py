@@ -458,6 +458,8 @@ def child_environment(
     )
     if host_map:
         env["DLP_TEST_HOST_MAP"] = json.dumps(host_map)
+        # Explicit fixture origins resolve through send_to_fixture, never public DNS.
+        env.setdefault("HEADROOM_ALLOWED_BASE_URLS", ",".join(f"https://{host}" for host in host_map))
     if upstream_timeout_seconds is not None:
         env["HEADROOM_REQUEST_TIMEOUT"] = str(upstream_timeout_seconds)
     return env
@@ -494,7 +496,7 @@ class RunningStack:
     @contextmanager
     def response(
         self, case: ProviderCase, body: bytes | None = None, *, proxy_auth: str | None = None,
-        method: str = "POST",
+        method: str = "POST", provider_headers: dict[str, str] | None = None,
     ) -> Iterator[http.client.HTTPResponse]:
         context = ssl.create_default_context(cafile=str(self.folder / "ca" / "mitmproxy-ca-cert.pem"))
         connection = http.client.HTTPSConnection("127.0.0.1", self.port, context=context, timeout=20)
@@ -502,10 +504,12 @@ class RunningStack:
         tunnel_headers = {"Proxy-Authorization": auth} if auth else None
         connection.set_tunnel(case.host, 443, headers=tunnel_headers)
         try:
-            connection.request(method, case.path, body if body is not None else json.dumps(case.body), {
-                "Content-Type": "application/json", "Authorization": "Bearer integration-fixture",
+            headers = provider_headers if provider_headers is not None else {
+                "Authorization": "Bearer integration-fixture",
                 "x-api-key": "integration-fixture", "anthropic-version": "2023-06-01",
-            })
+            }
+            connection.request(method, case.path, body if body is not None else json.dumps(case.body),
+                               {"Content-Type": "application/json", **headers})
             with connection.getresponse() as response:
                 yield response
         finally:
@@ -1504,6 +1508,58 @@ class FullStackTests(unittest.TestCase):
             running_stack(invalid_policy=True),
         ):
             self.fail("Invalid policy let the stack become ready")
+
+    def test_gemini_v1_preserves_google_destination_across_auth_profiles(self) -> None:
+        case = provider_cases(CANARY)[3]
+
+        def reply(path: str, body: dict[str, Any]) -> tuple[str, bytes]:
+            if path.endswith(":streamGenerateContent"):
+                return provider_protocol_stream(path.replace("/v1/", "/v1beta/"), body)
+            if path.endswith(":countTokens"):
+                return "application/json", b'{"totalTokens":15}'
+            token = PLACEHOLDER.search(json.dumps(body))
+            return "application/json", json.dumps(fixture_response(path, token.group() if token else CANARY)).encode()
+
+        for mode in Mode:
+            with self.subTest(mode=mode), MockProvider(quiet=True, responder=reply) as google:
+                worker = Thread(target=google.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    with running_stack(mode=mode, extra_provider=(google, (case.host,)), responder=reply) as services:
+                        self._check_gemini_v1(services, google, case, mode)
+                        self.assertFalse(services.provider.requests())
+                finally:
+                    google.shutdown()
+                    worker.join()
+
+    def _check_gemini_v1(
+        self, services: RunningStack, google: MockProvider, case: ProviderCase, mode: Mode,
+    ) -> None:
+        prefix = case.path.replace("/v1beta/", "/v1/").partition(":")[0]
+        for headers in ({"Authorization": "Bearer integration-fixture"}, {"x-goog-api-key": "integration-fixture"}, None):
+            for operation in ("generateContent", "streamGenerateContent?alt=sse", "countTokens"):
+                path = f"{prefix}:{operation}"
+                with self.subTest(operation=operation, headers=sorted(headers or {})):
+                    before = len(google.requests())
+                    with services.response(replace(case, path=path), provider_headers=headers) as response:
+                        self.assertEqual(response.status, 200)
+                        wire = response.read()
+                    self.assertEqual(len(google.requests()), before + 1)
+                    actual_path, body = google.requests()[-1]
+                    self.assertEqual(actual_path, path.partition("?")[0])
+                    payload = json.dumps(body)
+                    self.assertEqual(CANARY in payload, not mode.dlp_enabled)
+                    self.assertEqual(bool(PLACEHOLDER.search(payload)), mode.dlp_enabled)
+                    self._assert_gemini_v1_response(actual_path, wire)
+
+    def _assert_gemini_v1_response(self, path: str, wire: bytes) -> None:
+        if path.endswith(":streamGenerateContent"):
+            expected = encode_stream(TRANSCRIPTS[path.replace("/v1/", "/v1beta/")](CANARY))
+            self.assertTrue(stream_contract(wire) == stream_contract(expected))
+        elif path.endswith(":countTokens"):
+            self.assertEqual(json.loads(wire), {"totalTokens": 15})
+        else:
+            self.assertTrue(json.loads(wire) == fixture_response(path, CANARY))
 
     def test_opencode_prefixed_chat_stream_keeps_original_gateway_path(self) -> None:
         host = "opencode.ai"
