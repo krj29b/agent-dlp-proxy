@@ -23,11 +23,11 @@ from agent_dlp.dlp.types import TOKEN
 
 
 SCHEMA_VERSION = 1
-CORPUS_REVISIONS = {"evaluation": 2, "regression": 4}
+CORPUS_REVISIONS = {"evaluation": 3, "regression": 5}
 ANNOTATION = re.compile(r"⟦([A-Z][A-Z0-9_]*):([^⟦⟧]+)⟧")
 DEFAULT_CATEGORIES = frozenset({
     "SECRET", "IP_ADDRESS", "EMAIL_ADDRESS", "IBAN_CODE", "CREDIT_CARD", "PESEL",
-    "NIP", "US_SSN", "US_ITIN", "US_EIN", "US_ABA_ROUTING", "PL_ID_CARD",
+    "NIP", "US_SSN", "US_ITIN", "US_EIN", "US_ABA_ROUTING", "US_NPI", "PL_ID_CARD",
     "PHONE_NUMBER", "ORGANIZATION", "USERNAME", "LITERAL",
 })
 POLICIES = {
@@ -130,6 +130,7 @@ def _evaluation_pii() -> tuple[Fixture, ...]:
         fixture("us-itin", "text", "Fixture ITIN: ⟦US_ITIN:900-70-0001⟧"),
         fixture("us-ein", "text", "Employer ID (EIN): ⟦US_EIN:12-3456789⟧"),
         fixture("us-aba", "text", "Bank routing ABA: ⟦US_ABA_ROUTING:021000021⟧"),
+        fixture("us-npi", "text", "NPI: ⟦US_NPI:1234567893⟧"),
         fixture("pl-id-card", "text", "Dowód osobisty: ⟦PL_ID_CARD:ABA300000⟧"),
         fixture("international-phone", "prose", "Fixture phone: ⟦PHONE_NUMBER:+1 202 555 0135⟧."),
         fixture("local-phone", "text", "Phone: ⟦PHONE_NUMBER:202-555-0174⟧"),
@@ -153,6 +154,8 @@ def _evaluation_controls() -> tuple[Fixture, ...]:
         fixture("clean-prose", "prose", "Send the docs to docs@example.org and run on 127.0.0.1."),
         fixture("clean-checksums", "text", "Invalid PESEL 99510100008, NIP 012-345-67-80, card 4242424242424243."),
         fixture("clean-version", "toml", 'version = "v1.2.3.4"'),
+        fixture("clean-npi-log", "log", "NPI lookup failed at epoch=1234567893"),
+        fixture("clean-npi-code", "python", "npi_enabled = True\nrevision = 2345678900"),
         fixture("custom-label", "prose", "Work on ⟦PROJECT:Northwind Fixture⟧.", profile="custom"),
         fixture("custom-domain", "toml", 'host = "⟦INTERNAL_DOMAIN:db.fixture.internal⟧"', profile="custom"),
         fixture("custom-overlap", "prose", "Mail ⟦POLICY_CONTACT:ops@fixture.invalid⟧.", profile="custom"),
@@ -199,6 +202,8 @@ def _regression_cases() -> tuple[Fixture, ...]:
     return (
         *_polish_pii_regressions(),
         *_international_pii_regressions(),
+        fixture("npi-quoted", "json", '{"npi_number":"⟦US_NPI:2345678900⟧"}', field="arguments"),
+        fixture("npi-invalid", "text", "NPI: 1234567894"),
         fixture("policy-deny-over-allow", "prose", "Use ⟦PROJECT:Azure OpenAI⟧ carefully.", profile="custom"),
         fixture("policy-toggle", "text", r"IP 10.57.6.9; path C:\Users\policy_tester\repo", profile="custom"),
         fixture("policy-secret-priority", "python", 'password = "⟦SECRET:sandbox-pass-88⟧"', profile="custom"),
