@@ -8,6 +8,7 @@ import re
 import sys
 from typing import Any
 
+from agent_dlp.config import ConfigError, local_policy_path
 from agent_dlp.dlp.identity import SCHEMA_VERSION, detector_identity, layer_identity_fields, inventory
 from agent_dlp.dlp.policy import PolicyError, load_policy
 from agent_dlp.dlp.provenance import DETECTOR_SET_VERSION, detector_set_digest
@@ -106,14 +107,14 @@ def _result(args: argparse.Namespace) -> dict[str, Any]:
         return _compare(_read_export(args.before), _read_export(args.after))
     result = _export()
     if args.action == "provenance" and args.include_policy:
-        result["policy_fingerprint"] = load_policy().fingerprint()
+        result["policy_fingerprint"] = load_policy(local_policy_path(args.config_file, args.dlp_policy_file)).fingerprint()
     return result
 
 
 def run_detectors(args: argparse.Namespace) -> int:
     try:
         result = _result(args)
-    except (OSError, ValueError, RecursionError, PolicyError):
+    except (OSError, ValueError, RecursionError, PolicyError, ConfigError):
         print("Cannot read detector inventory or policy.", file=sys.stderr)
         return 2
     if args.json:

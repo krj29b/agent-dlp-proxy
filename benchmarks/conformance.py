@@ -13,9 +13,10 @@ import json
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 
-from agent_dlp.dlp.engine import Scanner, SECRET_KEYS
+from agent_dlp.dlp.engine import Scanner
 from agent_dlp.dlp.local import sanitize_text_input, scan_text_input
 from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.secrets import is_secret_key
 from agent_dlp.dlp.sse import restore_json
 from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
 from agent_dlp.hooks.engine import evaluate_event
@@ -397,7 +398,7 @@ def _check_proxy(scanner: Scanner, case: ConformanceCase) -> CaseFailure | None:
     sanitized, mapping = scanner.sanitize(payload, commit=False)
     restored = restore_json(sanitized, mapping)
     actual_categories = _mapped_categories(mapping)
-    expected_categories = ("SECRET",) if case.field.lower() in SECRET_KEYS and case.text else case.categories
+    expected_categories = ("SECRET",) if is_secret_key(case.field) and case.text else case.categories
     changed = sanitized != payload
     expected_changed = bool(expected_categories)
     if restored != payload or actual_categories != expected_categories or changed != expected_changed:

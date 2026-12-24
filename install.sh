@@ -159,7 +159,10 @@ fi
 
 printf '[3/6] Installing dependencies...\n'
 uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" "$stack_dir/constraints/dlp.txt"
-uv pip install --offline --no-deps --python "$dlp_python" -e "$stack_dir"
+# Only the uv release that matches the pinned build backend contains it. Others download it with a checked hash.
+if ! uv pip install --offline --no-deps --python "$dlp_python" -e "$stack_dir" 2>/dev/null; then
+    uv pip install --no-deps --build-constraints "$stack_dir/constraints/build.txt" --python "$dlp_python" -e "$stack_dir"
+fi
 if [[ "$mode" != dlp-only ]]; then
     headroom_python="$(venv_python "$stack_dir/.venvs/headroom")"
     uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" "$stack_dir/constraints/headroom.txt"

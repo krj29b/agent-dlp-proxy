@@ -1,7 +1,7 @@
 """Pluggable runtime hook adapters, wire translators, and HookRegistry."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import shlex
 import subprocess
 from typing import Any
 
+from agent_dlp.dlp.secrets import child_secret_key, is_credential_value
 from agent_dlp.hooks.types import (
     DEFAULT_HOOK_TIMEOUT_SECONDS,
     DENY_REASON_TEXT,
@@ -26,7 +27,12 @@ from agent_dlp.hooks.types import (
 )
 
 
-_PATH_KEYS = frozenset({"file_path", "path", "notebook_path", "target_file", "cwd", "directory", "workdir"})
+# Compared without separators or case, so file_path and filePath are the same key.
+_PATH_KEYS = frozenset({
+    "filepath", "path", "paths", "notebookpath", "targetfile", "absolutepath", "dirpath", "filename",
+    "cwd", "directory", "workdir",
+})
+_SELECTION_OPTIONS = frozenset({"--config-file", "--dlp-policy-file"})
 _PROMPT_KEYS = ("prompt", "user_message", "message", "input", "text")
 _TOOL_INPUT_KEYS = ("tool_input", "arguments", "args", "input")
 _TOOL_OUTPUT_KEYS = ("tool_response", "tool_output", "toolResult", "output", "result")
@@ -84,32 +90,51 @@ def _is_http_url(value: str) -> bool:
     return lowered.startswith(("http://", "https://"))
 
 
-def _push_container_children(stack: list[tuple[Any, bool]], value: Any, in_path_key: bool) -> None:
-    """Push mapping or sequence children onto the traversal stack, flagging path keys."""
+@dataclass
+class _ToolStrings:
+    """Strings extracted from a tool payload, grouped by how the engine checks them."""
+
+    texts: list[str] = field(default_factory=list)
+    paths: list[str] = field(default_factory=list)
+    has_secret_field: bool = False
+
+    def add(self, value: str, *, in_path_key: bool, secret_key: str) -> None:
+        """Record one string found under a path key, a credential key, or any other key."""
+        if in_path_key:
+            self.paths.append(value)
+        if not in_path_key or _is_http_url(value):
+            self.texts.append(value)
+        if secret_key and is_credential_value(value):
+            self.has_secret_field = True
+
+
+def _is_path_key(name: str) -> bool:
+    """Return True if a tool argument name denotes a filesystem path in any naming style."""
+    return name.lower().replace("_", "").replace("-", "") in _PATH_KEYS
+
+
+def _push_container_children(
+    stack: list[tuple[Any, bool, str]], value: Any, in_path_key: bool, secret_key: str,
+) -> None:
+    """Push mapping or sequence children onto the traversal stack, flagging path and credential keys."""
     if isinstance(value, Mapping):
         for key, child in value.items():
-            key_name = str(key).lower()
-            child_is_path = in_path_key or key_name in _PATH_KEYS or key_name == "paths"
-            stack.append((child, child_is_path))
+            name = str(key)
+            stack.append((child, in_path_key or _is_path_key(name), child_secret_key(secret_key, name)))
     elif isinstance(value, list | tuple):
         for child in value:
-            stack.append((child, in_path_key))
+            stack.append((child, in_path_key, secret_key))
 
 
-def _collect_container_strings(root: Any, *, texts: list[str], paths: list[str]) -> None:
+def _collect_container_strings(root: Any, found: _ToolStrings) -> None:
     """Iteratively extract text strings and path arguments from nested tool payloads."""
-    stack: list[tuple[Any, bool]] = [(root, False)]
+    stack: list[tuple[Any, bool, str]] = [(root, False, "")]
     while stack:
-        value, in_path_key = stack.pop()
+        value, in_path_key, secret_key = stack.pop()
         if isinstance(value, str) and value:
-            if in_path_key:
-                paths.append(value)
-                if _is_http_url(value):
-                    texts.append(value)
-            else:
-                texts.append(value)
+            found.add(value, in_path_key=in_path_key, secret_key=secret_key)
         elif isinstance(value, Mapping | list | tuple):
-            _push_container_children(stack, value, in_path_key)
+            _push_container_children(stack, value, in_path_key, secret_key)
 
 
 def _extract_prompt_texts(payload: Mapping[str, Any]) -> tuple[str, ...]:
@@ -125,22 +150,21 @@ def _extract_prompt_texts(payload: Mapping[str, Any]) -> tuple[str, ...]:
 
 def _extract_tool_fields(
     payload: Mapping[str, Any], *, keys: tuple[str, ...], include_top_level: bool,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> _ToolStrings:
     """Extract text and path strings from tool input/output fields and optional top-level keys."""
-    texts: list[str] = []
-    paths: list[str] = []
+    found = _ToolStrings()
     for key in keys:
         if key in payload:
-            _collect_container_strings(payload[key], texts=texts, paths=paths)
+            _collect_container_strings(payload[key], found)
     if include_top_level:
         for key in ("command", "content", "url", "patch", "query"):
             value = payload.get(key)
             if isinstance(value, str) and value:
-                texts.append(value)
+                found.texts.append(value)
         for key in ("file_path", "path", "paths"):
             if key in payload:
-                _collect_container_strings({key: payload[key]}, texts=texts, paths=paths)
-    return tuple(texts), tuple(paths)
+                _collect_container_strings({key: payload[key]}, found)
+    return found
 
 
 def _parse_standard_event(
@@ -153,12 +177,14 @@ def _parse_standard_event(
     if kind == EventKind.USER_PROMPT_SUBMIT:
         return NormalizedEvent(runtime, kind, raw_name, tool_name, _extract_prompt_texts(payload), ())
     if kind == EventKind.PRE_TOOL_USE:
-        texts, paths = _extract_tool_fields(payload, keys=_TOOL_INPUT_KEYS, include_top_level=True)
-        return NormalizedEvent(runtime, kind, raw_name, tool_name, texts, paths)
-    if kind == EventKind.POST_TOOL_USE:
-        texts, paths = _extract_tool_fields(payload, keys=_TOOL_OUTPUT_KEYS, include_top_level=False)
-        return NormalizedEvent(runtime, kind, raw_name, tool_name, texts, paths)
-    return NormalizedEvent(runtime, kind, raw_name, tool_name, (), ())
+        found = _extract_tool_fields(payload, keys=_TOOL_INPUT_KEYS, include_top_level=True)
+    elif kind == EventKind.POST_TOOL_USE:
+        found = _extract_tool_fields(payload, keys=_TOOL_OUTPUT_KEYS, include_top_level=False)
+    else:
+        found = _ToolStrings()
+    return NormalizedEvent(
+        runtime, kind, raw_name, tool_name, tuple(found.texts), tuple(found.paths), found.has_secret_field,
+    )
 
 
 def _reason_message(decision: NormalizedDecision) -> str:
@@ -178,6 +204,8 @@ def build_hook_command(command_argv: Sequence[str], runtime: str, mode: HookMode
 
 def _is_agent_dlp_prefix(prefix: Sequence[str]) -> bool:
     """Return True if argv tokens before ``hook`` invoke the ``agent-dlp`` CLI."""
+    while len(prefix) > 2 and prefix[-2] in _SELECTION_OPTIONS:
+        prefix = prefix[:-2]
     if not prefix:
         return False
     tail = Path(prefix[-1]).name.lower()
@@ -186,17 +214,22 @@ def _is_agent_dlp_prefix(prefix: Sequence[str]) -> bool:
     return len(prefix) >= 3 and prefix[-2] == "-m" and prefix[-1] == "agent_dlp"
 
 
-def parse_hook_command(command: str, runtime: str) -> tuple[str, HookMode] | None:
-    """Identify an Agent DLP hook command string for ``runtime`` and extract its executable/mode."""
+def split_hook_command(command: str) -> list[str]:
+    """Split an installed hook command into argv, or return an empty list if it is malformed."""
     try:
         raw_tokens = shlex.split(command, posix=(os.name != "nt"))
     except ValueError:
-        return None
-    tokens = [tok.strip('"') for tok in raw_tokens if tok.strip('"')]
+        return []
+    return [tok.strip('"') for tok in raw_tokens if tok.strip('"')]
+
+
+def parse_hook_command(command: str, runtime: str) -> tuple[str, HookMode] | None:
+    """Return ``(command, mode)`` if ``command`` is an Agent DLP hook command for ``runtime``."""
+    tokens = split_hook_command(command)
     for idx in range(len(tokens) - 1):
         if tokens[idx] == "hook" and tokens[idx + 1] == runtime and _is_agent_dlp_prefix(tokens[:idx]):
             mode = _extract_mode_flag(tokens[idx + 2 :])
-            return tokens[0], mode
+            return command, mode
     return None
 
 
@@ -215,7 +248,7 @@ def _extract_mode_flag(args: Sequence[str]) -> HookMode:
 
 
 def _is_owned_entry(entry: object, runtime: str) -> tuple[str, HookMode] | None:
-    """Return ``(executable, mode)`` if ``entry`` is an Agent DLP hook for ``runtime``."""
+    """Return ``(command, mode)`` if ``entry`` is an Agent DLP hook for ``runtime``."""
     if not isinstance(entry, Mapping):
         return None
     command = entry.get("command")
@@ -384,11 +417,8 @@ def _format_claude_codex_response(event: NormalizedEvent | None, decision: Norma
     if decision.enforced_action == "allow":
         return WireResponse(0, "")
     reason = _reason_message(decision)
-    kind = event.event if event is not None else EventKind.PRE_TOOL_USE
-    if kind == EventKind.USER_PROMPT_SUBMIT:
+    if event is not None and event.event in (EventKind.USER_PROMPT_SUBMIT, EventKind.POST_TOOL_USE):
         payload: dict[str, Any] = {"decision": "block", "reason": reason}
-    elif kind == EventKind.POST_TOOL_USE:
-        payload = {"decision": "block", "reason": reason}
     else:
         payload = {
             "hookSpecificOutput": {
@@ -397,7 +427,11 @@ def _format_claude_codex_response(event: NormalizedEvent | None, decision: Norma
                 "permissionDecisionReason": reason,
             },
         }
-    return WireResponse(0, json.dumps(payload, separators=(",", ":")) + "\n")
+    stdout = json.dumps(payload, separators=(",", ":")) + "\n"
+    if event is None:
+        # The event is unknown, and exit code 2 blocks both a prompt and a tool call.
+        return WireResponse(2, stdout, f"{reason}\n")
+    return WireResponse(0, stdout)
 
 
 class ClaudeCodeAdapter:

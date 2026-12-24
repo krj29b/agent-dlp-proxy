@@ -35,6 +35,7 @@ from agent_dlp.dlp.policy import PolicyError, load_policy
 from agent_dlp.config import (
     BOOL_KEYS, ENV_KEYS, LOOPBACK, ROOT, ConfigError, RoutePolicy, RuntimeConfig, VaultScope, load_runtime_config,
     local_policy_path,
+    local_selection_options,
 )
 from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session
 
@@ -887,6 +888,7 @@ def _execute_hooks_lifecycle(args: argparse.Namespace) -> int:
                 mode=HookMode(args.mode),
                 home=args.home,
                 policy_path=policy_path,
+                command_options=local_selection_options(args.config_file, args.dlp_policy_file),
                 dry_run=args.dry_run,
             )
             _emit_hooks_payload(result, format_lifecycle_action(result), as_json=as_json)

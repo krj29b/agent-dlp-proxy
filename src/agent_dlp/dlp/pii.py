@@ -10,7 +10,7 @@ from agent_dlp.dlp.registry import Detector, Prefilter, candidates, pattern_spec
 from agent_dlp.dlp.types import PRIO_PII, Span
 
 
-IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9_.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_.])")
+IPV4_PATTERN = re.compile(r"(?<![A-Za-z0-9_.])(?:\d{1,3}\.){3}\d{1,3}(?![A-Za-z0-9_]|\.[A-Za-z0-9])")
 IPV6_PATTERN = re.compile(r"(?<![A-Za-z0-9_:])[0-9A-Fa-f:]{4,45}(?![A-Za-z0-9_:])")
 IPV4_IGNORED_NETS = (
     ipaddress.IPv4Network("0.0.0.0/8"),
@@ -30,7 +30,7 @@ IGNORED_EMAIL_DOMAINS = frozenset({
 })
 IMAGE_TLDS = frozenset({"png", "jpg", "jpeg", "gif", "svg", "webp", "ico"})
 
-IBAN_PATTERN = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30})(?![A-Za-z0-9])")
+IBAN_PATTERN = re.compile(r"(?<![A-Za-z0-9])(?=([A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]){11,30}))")
 IBAN_LENGTHS = {
     "AL": 28, "AD": 24, "AT": 20, "AZ": 28, "BH": 22, "BE": 16, "BA": 20, "BR": 29, "BG": 22,
     "CR": 22, "HR": 21, "CY": 28, "CZ": 24, "DK": 18, "DO": 28, "EE": 20, "FO": 18, "FI": 18,
@@ -42,7 +42,11 @@ IBAN_LENGTHS = {
     "AE": 23, "GB": 22, "UA": 29, "VG": 24,
 }
 
-CC_PATTERN = re.compile(r"(?<![A-Za-z0-9-])((?:\d[ -]?){12,18}\d)(?![A-Za-z0-9-])")
+CC_PATTERN = re.compile(r"(?<![A-Za-z0-9-])(?=((?:\d[ -]?){12,18}\d))")
+# Digit groups printed on cards. A shorter number inside a longer digit run must use one of them.
+CARD_GROUPS = re.compile(
+    r"(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{5})(?![A-Za-z0-9-])"
+)
 PESEL_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(\d{11})(?![A-Za-z0-9_])")
 NIP_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(\d{10}|\d{3}-\d{2}-\d{2}-\d{3}|\d{3}-\d{3}-\d{2}-\d{2})(?![A-Za-z0-9_])"
@@ -82,9 +86,13 @@ PHONE_CONTEXT = re.compile(r"(?i)\b(?:phone|tel|telephone|telefon|mobile|cell|ko
 POLISH_ORG_PATTERN = re.compile(
     r"\b[A-ZĄĆĘŁŃÓŚŹŻ][\w.-]{1,40}(?:[ \t]+[A-ZĄĆĘŁŃÓŚŹŻ][\w.-]{0,40}){0,3}[ \t]+(?i:sp\.[ \t]*z[ \t]*o\.[ \t]*o\.|sp\.[ \t]*k\.|sp\.[ \t]*j\.)"
 )
+_USER_WORD = r"[^\W_][\w.-]{0,63}"
 PATH_USER_PATTERNS = (
-    re.compile(r"(?i)(?:[A-Za-z]:)?[\\/]+Users[\\/]+([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=[\\/\s\"'`<>|:,;)\]}]|$)"),
-    re.compile(r"(?<![A-Za-z0-9_])/home/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?=[/\s\"'`<>|:,;)\]}]|$)"),
+    # Accept later words only when the path continues. After a forward slash they must not start in lower case.
+    re.compile(rf"(?i)(?:[A-Za-z]:)?\\+Users\\+({_USER_WORD}(?:[ ]{_USER_WORD}){{1,3}})(?=\\)"),
+    re.compile(rf"(?i)[\\/]+Users[\\/]+({_USER_WORD}(?:\\?[ ](?-i:(?![a-z])){_USER_WORD}){{1,3}})(?=[\\/])"),
+    re.compile(rf"(?i)(?:[A-Za-z]:)?[\\/]+Users[\\/]+({_USER_WORD})(?=[\\/\s\"'`<>|:,;)\]}}]|$)"),
+    re.compile(rf"(?<![A-Za-z0-9_])/home/({_USER_WORD})(?=[/\s\"'`<>|:,;)\]}}]|$)"),
 )
 IGNORED_USERNAMES = frozenset({
     "public", "default", "default user", "all users", "shared", "root", "nobody",
@@ -265,20 +273,59 @@ def _valid_pl_id_card(raw: str) -> bool:
     return sum(val * weight for val, weight in zip(values, weights, strict=True)) % 10 == 0
 
 
+def _iban_length(raw: str) -> int | None:
+    """Return the length of the prefix of ``raw`` that holds one country-sized IBAN."""
+    remaining = IBAN_LENGTHS.get(raw[:2], 0)
+    for index, char in enumerate(raw):
+        remaining -= char.isalnum()
+        if remaining == 0:
+            return index + 1
+    return None
+
+
 def _scan_ibans(text: str) -> list[Span]:
-    return [
-        Span(match.start(1), match.end(1), "IBAN_CODE", PRIO_PII, 1.0)
-        for match in IBAN_PATTERN.finditer(text)
-        if _valid_iban(match.group(1))
-    ]
+    spans: list[Span] = []
+    for match in IBAN_PATTERN.finditer(text):
+        length = _iban_length(match.group(1))
+        if length is None:
+            continue
+        end = match.start(1) + length
+        if not _is_ascii_alnum(text[end:end + 1]) and _valid_iban(text[match.start(1):end]):
+            spans.append(Span(match.start(1), end, "IBAN_CODE", PRIO_PII, 1.0))
+    return spans
+
+
+def _is_ascii_alnum(char: str) -> bool:
+    return char.isascii() and char.isalnum()
+
+
+def _is_card(candidate: str) -> bool:
+    digits = re.sub(r"[ -]", "", candidate)
+    return len(digits) >= 13 and _valid_card_prefix(digits) and _valid_luhn(digits)
+
+
+def _card_end(text: str, start: int, end: int) -> int | None:
+    """Return the end of the card number in ``text[start:end]``, trying the whole digit run first."""
+    while not text[end - 1].isdigit() or text[end:end + 1] == "-" or _is_ascii_alnum(text[end:end + 1]):
+        end -= 1
+        if end - start < 13:
+            return None
+    if _is_card(text[start:end]):
+        return end
+    grouped = CARD_GROUPS.match(text, start)
+    return grouped.end() if grouped is not None and _is_card(grouped.group()) else None
 
 
 def _scan_cards(text: str) -> list[Span]:
     spans: list[Span] = []
+    covered = 0
     for match in CC_PATTERN.finditer(text):
-        digits = re.sub(r"[ -]", "", match.group(1))
-        if _valid_card_prefix(digits) and _valid_luhn(digits):
-            spans.append(Span(match.start(1), match.end(1), "CREDIT_CARD", PRIO_PII, 1.0))
+        if match.start(1) < covered:
+            continue
+        end = _card_end(text, *match.span(1))
+        if end is not None:
+            spans.append(Span(match.start(1), end, "CREDIT_CARD", PRIO_PII, 1.0))
+            covered = end
     return spans
 
 
@@ -442,13 +489,15 @@ DETECTORS: tuple[Detector[[str, Policy]], ...] = (
         "iban", lambda text, _: _scan_ibans(text),
         (("iban", IBAN_PATTERN),),
         categories=("IBAN_CODE",),
+        validator_revision=2,
         constants=("iban_lengths",),
         prefilter=_DIGITS,
     ),
     Detector(
         "cc", lambda text, _: _scan_cards(text),
-        (("cc", CC_PATTERN),),
+        (("cc", CC_PATTERN), ("card_groups", CARD_GROUPS)),
         categories=("CREDIT_CARD",),
+        validator_revision=2,
         prefilter=_DIGITS,
     ),
     Detector(

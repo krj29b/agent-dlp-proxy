@@ -172,6 +172,16 @@ def evaluate_error(
     )
 
 
+def _reported_categories(event: NormalizedEvent, categories: tuple[str, ...]) -> tuple[str, ...]:
+    """Add credentials found by argument name and drop home-folder names from local tool calls."""
+    found = set(categories)
+    if event.has_secret_field:
+        found.add("SECRET")
+    if event.event == EventKind.PRE_TOOL_USE:
+        found.discard("USERNAME")
+    return tuple(sorted(found))
+
+
 def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[tuple[str, ...], ReasonCode | None]:
     """Scan extracted text fields and return unique categories plus any hard-block reason."""
     categories: set[str] = set()
@@ -256,6 +266,7 @@ def evaluate_event(
         categories, block_reason = _scan_texts(scanner, event.texts)
     except Exception:
         return evaluate_error(adapter, event, mode=mode, reason_code=ReasonCode.SCANNER_ERROR)
+    categories = _reported_categories(event, categories)
     if not categories:
         return NormalizedDecision(
             HOOK_SCHEMA_VERSION, "completed", DecisionKind.ALLOW, "allow", mode, ReasonCode.NONE, (), cap.coverage,
@@ -409,18 +420,20 @@ def execute_hook_stream(
     """Read, validate, evaluate, and format one runtime hook event from ``stream``."""
     started = time.monotonic()
     event: NormalizedEvent | None = None
+    input_error = ReasonCode.INVALID_EVENT
+    try:
+        event = adapter.parse_event(parse_event_bytes(stream))
+    except HookInputError as exc:
+        input_error = exc.reason_code
+    except Exception:
+        event = None
     if policy_error or scanner is None:
-        decision = evaluate_error(adapter, None, mode=mode, reason_code=ReasonCode.POLICY_ERROR)
+        # The denial has to match the event, so report the policy error after reading it.
+        decision = evaluate_error(adapter, event, mode=mode, reason_code=ReasonCode.POLICY_ERROR)
+    elif event is None:
+        decision = evaluate_error(adapter, None, mode=mode, reason_code=input_error)
     else:
-        try:
-            payload = parse_event_bytes(stream)
-            event = adapter.parse_event(payload)
-        except HookInputError as exc:
-            decision = evaluate_error(adapter, None, mode=mode, reason_code=exc.reason_code)
-        except Exception:
-            decision = evaluate_error(adapter, None, mode=mode, reason_code=ReasonCode.INVALID_EVENT)
-        else:
-            decision = evaluate_event(scanner, adapter, event, mode=mode)
+        decision = evaluate_event(scanner, adapter, event, mode=mode)
     if metrics_file is not None:
         elapsed_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         try:

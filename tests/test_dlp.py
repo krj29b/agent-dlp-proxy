@@ -21,7 +21,7 @@ import stat
 from subprocess import Popen, run
 import sys
 import tempfile
-from threading import Event
+from threading import BoundedSemaphore, Event
 import time
 from types import SimpleNamespace
 from typing import Any, cast
@@ -178,7 +178,7 @@ class AgentCliTests(unittest.TestCase):
               patch.object(stack, "stack_lock") as lock,
               redirect_stdout(output := StringIO())):
             self.assertEqual(agent_dlp.main(["doctor", "--json"]), 0)
-        policy.assert_called_once_with()
+        policy.assert_called_once_with(None)
         probe.assert_not_called()
         lock.assert_not_called()
         report = json.loads(output.getvalue())
@@ -1317,6 +1317,30 @@ class RuntimeConfigTests(unittest.TestCase):
                     config_file.write_text(invalid, encoding="utf-8")
                     load_runtime_config(environ={}, config_file=str(config_file))
 
+    def test_configured_policy_file_reaches_the_proxy(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ):
+            for name in ("DLP_POLICY_FILE", "DLP_CONFIG_FILE", POLICY_FINGERPRINT_ENV):
+                os.environ.pop(name, None)
+            root = Path(folder)
+            policy, config_file = root / "team.toml", root / "runtime.toml"
+            policy.write_text('[deny_terms]\nPROJECT = ["bluebird"]\n', encoding="utf-8")
+            config_file.write_text(f"[paths]\ndlp_policy_file = {json.dumps(str(policy))}\n", encoding="utf-8")
+            config = load_runtime_config(config_file=str(config_file))
+            self.assertEqual(config.policy_path, policy)
+            self.assertNotEqual(config.fingerprint(), DEFAULT_CONFIG.fingerprint())
+            addon = DLP(root / "stats.json")
+            with patch.dict(os.environ, {SNAPSHOT_ENV: config.snapshot()}), redirect_stdout(StringIO()):
+                self.assertEqual(child_runtime_config(), config)
+                with patch("agent_dlp.proxy.addon._disable_script_reload"):
+                    addon.running()
+            assert addon.scanner is not None
+            self.assertNotIn("bluebird", addon.scanner.sanitize({"input": "ask bluebird"})[0]["input"])
+            with patch.dict(os.environ, {"DLP_POLICY_FILE": "other.toml"}):
+                self.assertIsNone(config.policy_path)
+            config_file.write_text("[paths]\ndlp_policy_file = 5\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_runtime_config(config_file=str(config_file))
+
     def test_child_uses_snapshot_for_addon_routes(self) -> None:
         config = replace(DEFAULT_CONFIG, proxy_port=18000, openai_port=18982, route_policy=RoutePolicy.STRICT)
         env = {SNAPSHOT_ENV: config.snapshot(), "DLP_PROXY_PORT": "invalid"}
@@ -1992,6 +2016,13 @@ class LifecycleTests(unittest.TestCase):
             report = stack.status(self.config)
             self.assertEqual(report["state"], Phase.DEGRADED)
             self.assertEqual(report["components"][0]["state"], "port_conflict")
+        # A reboot leaves the READY record behind, and the next launch has to start the stack again.
+        with (patch.object(stack_health, "owned_process", return_value=None),
+              patch.object(stack_health, "listening", return_value=False), patch.object(stack, "start") as start):
+            report = stack.status(self.config)
+            self.assertEqual((report["state"], report["reason"]), (Phase.STOPPED, "STALE_STATE"))
+            stack.ensure(self.config)
+            start.assert_called_once()
 
     def test_reused_pid_and_stale_registry_are_never_signaled(self) -> None:
         write_state(self.path, StackState(processes=[self.record]))
@@ -2500,13 +2531,40 @@ class TransportTests(unittest.TestCase):
     def test_restoration_capacity_recovers_after_overload(self) -> None:
         from contextlib import ExitStack
 
-        with ExitStack() as active:
-            for _ in range(4):
-                active.enter_context(sse_module.restoration_slot())
-            with self.assertRaises(sse_module.OutputLimit), sse_module.restoration_slot():
-                self.fail("over-capacity restoration was admitted")
-        with sse_module.restoration_slot():
-            self.assertEqual(sse_module.dump({"ok": True}), b'{"ok":true}')
+        token = "[REDACTED_SECRET_123]"
+        wire = b'data: {"choices":[{"index":0,"delta":{"content":"[REDACTED_SECRET_123]"}}]}\n\ndata: [DONE]\n\n'
+
+        async def exercise() -> None:
+            with ExitStack() as active:
+                for _ in range(sse_module.MAX_ACTIVE_RESTORATIONS):
+                    active.callback(await sse_module.acquire_restoration_slot())
+                # A live stream keeps working while every buffered slot is busy.
+                live = sse_module.SSE({token: "synthetic"})
+                self.assertIn(b"synthetic", live.transform(wire, final=True))
+                self.assertFalse(live.failed)
+                with (patch.object(sse_module, "RESTORATION_WAIT_SECONDS", 0.02),
+                      self.assertRaises(sse_module.OutputLimit)):
+                    await sse_module.acquire_restoration_slot()
+                waiting = asyncio.create_task(sse_module.acquire_restoration_slot())
+                await asyncio.sleep(0.02)
+                self.assertFalse(waiting.done())
+            (await asyncio.wait_for(waiting, 5))()
+            with ExitStack() as active:
+                for _ in range(sse_module.MAX_ACTIVE_RESTORATIONS):
+                    active.callback(await sse_module.acquire_restoration_slot())
+                cancelled = asyncio.create_task(sse_module.acquire_restoration_slot())
+                await asyncio.sleep(0.02)
+                cancelled.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cancelled
+            with (patch.object(sse_module, "_RESTORE_SLOTS", BoundedSemaphore(1)) as slots,
+                  patch.object(sse_module, "_RESTORE_QUEUE", BoundedSemaphore(1)) as queue):
+                slots.acquire()
+                queue.acquire()
+                with self.assertRaisesRegex(sse_module.OutputLimit, "queue is full"):
+                    await sse_module.acquire_restoration_slot()
+
+        asyncio.run(exercise())
 
     def test_over_budget_substitution_bounds_peak_allocation(self) -> None:
         import tracemalloc
@@ -5321,7 +5379,11 @@ class DlpHookTests(unittest.TestCase):
             f_sse.response = FakeMessage(content=b"", headers={"content-type": "text/event-stream"})
             tight.responseheaders(cast(HTTPFlow, f_sse))
             self.assertEqual(f_sse.response.status_code, 502)
+            # mitmproxy replaces the error body with the upstream one before the response hook.
+            f_sse.response.content = b'data: {"type":"ping"}\n\n'
             asyncio.run(tight.response(cast(HTTPFlow, f_sse)))
+            self.assertEqual(json.loads(f_sse.response.content), {"error": {"code": "restoration_limit"}})
+            self.assertEqual(f_sse.response.headers["content-type"], "application/json")
             self.assertEqual(tight.resource_metrics()["restoration_snapshot_bytes"], 0)
 
             # Exported stats & CLI report include resources and contain zero secret values.
@@ -6523,7 +6585,11 @@ class CrossEventSseTests(unittest.TestCase):
         stream = SSE(mapping.copy())
         events = self._parse_sse_events(stream(self._encode_sse(payloads)) + stream(b""))
         thought = "".join(ev["delta"]["thinking"] for ev in events if ev.get("delta", {}).get("type") == "thinking_delta")
-        self.assertEqual(thought, "Check secret-thought tail [RED")
+        # Thinking text is signed, so the client must receive exactly what it has to send back.
+        self.assertEqual(thought, f"Check {tok} tail [RED")
+        block = {"type": "thinking", "thinking": f"Check {tok}", "signature": "c2ln"}
+        self.assertEqual(restore_json({"content": [block, {"type": "text", "text": tok}]}, mapping),
+                         {"content": [block, {"type": "text", "text": "secret-thought"}]})
 
         # [DONE] flushes unflushed OpenAI delta buffer; empty mapping & invalid JSON pass through.
         done_wire = self._encode_sse([
@@ -6983,6 +7049,223 @@ class CrossEventSseTests(unittest.TestCase):
         self.assertEqual(self._parse_sse_events(SSE(mapping.copy())(esc_wire))[0]["choices"][0]["delta"]["content"], "top-secret")
         bad_redacted = b"data: {not-json-[REDACTED_SECRET_44800001]\n\n"
         self.assertIn(b"event: error", SSE(mapping.copy())(bad_redacted))
+
+
+class CredentialCoverageTests(unittest.TestCase):
+    """Credentials and identifiers that must be masked in every common spelling."""
+
+    VALUE = "Tr0ub4dorZeta9"
+
+    def setUp(self) -> None:
+        self.scanner = Scanner(Policy())
+
+    def _masked(self, payload: Any, *leaked: str) -> dict[str, str]:
+        clean, mapping = self.scanner.sanitize(payload, commit=False)
+        for value in leaked:
+            self.assertNotIn(value, json.dumps(clean, ensure_ascii=False))
+        self.assertEqual(restore_json(clean, mapping), payload)
+        return mapping
+
+    def test_assignment_names_and_operators(self) -> None:
+        value = self.VALUE
+        for text in (
+            f"DB_PASSWORD={value}", f"export PGPASSWORD={value}", f"MYSQL_ROOT_PASSWORD: {value}",
+            f"spring.datasource.password={value}", f'"db_password": "{value}"', f"self.db_password = '{value}'",
+            f"$password = '{value}'", f":password => '{value}'", f'password := "{value}"',
+            f'password: str = "{value}"', f'password?: string = "{value}"', f"password: str | None = '{value}'",
+            f"password: Optional[str] = '{value}'", f"AWS_SECRET_ACCESS_KEY={value}", f"DJANGO_SECRET_KEY='{value}'",
+        ):
+            with self.subTest(text=text):
+                self._masked({"input": text}, value)
+
+    def test_values_that_resemble_references(self) -> None:
+        for value in ("$ecretPa55w0rd!", "$2b$12$abcdefghijklmnopqrstuuabcdefghij", "<Xk29fjQ81", "{Xk29fjQ81"):
+            with self.subTest(value=value):
+                self._masked({"input": f"password={value}"}, value)
+        for text in (
+            "password=$DB_PASS", "password=${DB_PASS}", "DB_PASSWORD=${DB_PASSWORD:-}", "password=$(cat /run/x)",
+            "password: {{ vault_password }}", "password: ${{ secrets.DB_PASSWORD }}", "password=<your-password>",
+            "password: { type: 'string' }", "password = get_password()", "password = getpass.getpass('Password: ')",
+            "self.api_key = args.api_key", "self.password = password", 'password = config["password"]',
+            "password = $_POST['password'];", "this.password = this.form.password", "db_password: !vault |",
+            "max_token = 4096", "secret_name: prod-db-creds", "forgot_password: 'Forgot your password?'",
+            "password: str", "if password == None:",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self._masked({"input": text}), {})
+        self.assertEqual(self._masked({"metadata": {"forgot_password": "Forgot your password?"}}), {})
+
+    def test_secret_json_keys_and_nested_values(self) -> None:
+        value = self.VALUE
+        for name in ("access_token", "accessToken", "client-secret", "private_key", "secretAccessKey", "dbPassword", "aPi_KeY"):
+            for arguments in ({name: value}, {name: [value]}, {name: {"value": value}}, {name: [{"current": [value]}]}):
+                with self.subTest(arguments=arguments):
+                    self._masked({"messages": [{"content": [{"type": "tool_use", "name": "x", "input": arguments}]}]}, value)
+                    self._masked({"content": json.dumps(arguments)}, value)
+        for name in ("token_count", "tokenizer", "secret_name", "max_tokens", "password_hint"):
+            with self.subTest(name=name):
+                self.assertEqual(self._masked({"metadata": {name: "plain words"}}), {})
+        schema = {"password": {"type": "string", "description": "Login phrase", "minLength": 8}}
+        payload = {"messages": [{"content": [{"type": "tool_use", "name": "x", "input": schema}]}]}
+        self.assertEqual(self.scanner.sanitize(payload, commit=False, strict=True), (payload, {}))
+
+    def test_truncated_private_keys(self) -> None:
+        begin = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        lines = ("MIIEowIBAAKCAQEAnFakeKeyBody01", "Zm9vYmFy" + "YmF6cXV4c3ludGhldGlj", "c2hvcnQ=")
+        for text in (
+            "\n".join((begin, *lines)), "\\n".join((begin, *lines)), f"  1\t{begin}\n  2\t{lines[0]}\n  3\t{lines[1]}",
+            f"+{begin}\n+Proc-Type: 4,ENCRYPTED\n+DEK-Info: AES-128-CBC,00\n+\n+{lines[0]}\n+{lines[1]}",
+        ):
+            with self.subTest(text=text):
+                self._masked({"input": text}, *(line for line in lines[:2]))
+        self.assertEqual(self._masked({"input": f"The header is {begin} in every file."}), {})
+
+    def test_urls_next_to_email_addresses(self) -> None:
+        for text in (
+            '{"url":"http://localhost","email":"jane.doe@corp.com"}',
+            '[{"site":"https://acme.io","owner":"jane.doe@corp.com"},{"site":"https://b.io","owner":"bob.smith@corp.com"}]',
+        ):
+            with self.subTest(text=text):
+                clean, mapping = self.scanner.sanitize({"input": text}, commit=False)
+                self.assertNotIn("jane.doe", clean["input"])
+                json.loads(clean["input"])
+                self.assertEqual({key.split("_")[1] for key in mapping}, {"EMAIL"})
+        self._masked({"input": f"postgres://app:{self.VALUE}@db.corp/x"}, self.VALUE)
+
+    def test_numbers_next_to_other_data(self) -> None:
+        for text, value in (
+            ("card 4111 1111 1111 1111 12/26 123", "4111 1111 1111 1111"), ("1 4111 1111 1111 1111", "4111 1111 1111 1111"),
+            ("4111-1111-1111-1111 123", "4111-1111-1111-1111"), ("4111111111111111 5555555555554444", "5555555555554444"),
+            ("DE89 3704 0044 0532 0130 00 BIC COBADEFF", "DE89 3704 0044 0532 0130 00"),
+            ("AB12 PL61109010140000071219812874 EUR", "PL61109010140000071219812874"),
+            ("Connect to 10.20.30.40.", "10.20.30.40"), ("Connect to 10.20.30.40. Then restart", "10.20.30.40"),
+        ):
+            with self.subTest(text=text):
+                self.assertIn(value, self._masked({"input": text}, value).values())
+        for text in ("build 10.20.30.40.5", "id 4111-1111-1111-1111-2"):
+            self.assertEqual(self._masked({"input": text}), {})
+        internal = Scanner(Policy(internal_domains=("corp.internal",)))
+        clean, _ = internal.sanitize({"input": "Open wiki.corp.internal."})
+        self.assertRegex(clean["input"], r"^Open \[REDACTED_INTERNAL_DOMAIN_\d+\]\.$")
+
+    def test_path_user_names_with_spaces_and_accents(self) -> None:
+        for path, name in (
+            (r"C:\Users\Jan Kowalski\Documents", "Jan Kowalski"), ("/Users/Jan Kowalski/x", "Jan Kowalski"),
+            ("/Users/Jan\\ Kowalski/x", "Jan\\ Kowalski"), ("/Users/Żaneta/x", "Żaneta"), ("/home/łukasz/x", "łukasz"),
+            ("/Users/jan and /tmp/x", "jan"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(list(self._masked({"input": path}).values()), [name])
+
+    def test_new_patterns_stay_linear(self) -> None:
+        size = 40_000
+        for text in (
+            "a_" * size, "4 " * size, "PL61 " * (size // 5), "/Users/" + "A " * size, r"\Users\a " * (size // 5),
+            "-----BEGIN PRIVATE KEY-----" + "\n" * size, "-----BEGIN PRIVATE KEY-----\n" * (size // 10),
+            "password: a" + "|a" * size, "password=${a" * (size // 6), "password=a( " * (size // 6), "a://b" * (size // 4),
+        ):
+            with self.subTest(prefix=text[:30]):
+                started = time.perf_counter()
+                self.scanner.sanitize({"input": text}, commit=False)
+                self.assertLess(time.perf_counter() - started, 3.0)
+
+    def test_restored_secrets_stay_masked_on_the_next_turn(self) -> None:
+        for value in (self.VALUE, 'Tr0ub"4dor\\Zeta9', "correct horse battery staple"):
+            with self.subTest(value=value):
+                scanner = Scanner(Policy())
+                first, mapping = scanner.sanitize({"input": [{"metadata": {"password": value}}]})
+                placeholder = first["input"][0]["metadata"]["password"]
+                reply = restore_json({"output": f"Connect as admin with {placeholder}."}, mapping)["output"]
+                self.assertIn(value, reply)
+                for turn in (reply, f"PGCONN='{value}' psql", json.dumps({"command": f"login {value}"})):
+                    clean, _ = scanner.sanitize({"input": turn})
+                    self.assertNotIn(value, json.dumps(clean))
+                    self.assertNotIn(json.dumps(value)[1:-1], clean["input"])
+                    self.assertIn("[REDACTED_SECRET_", clean["input"])
+        same_request, _ = self.scanner.sanitize({"input": [f"password: {self.VALUE}", f"I will use {self.VALUE} now"]})
+        self.assertNotIn(self.VALUE, json.dumps(same_request))
+        # Ordinary words that once served as a password are not masked everywhere.
+        common = Scanner(Policy())
+        common.sanitize({"input": [{"metadata": {"password": "production"}}]})
+        self.assertEqual(common.sanitize({"input": "Deploy to production"})[0]["input"], "Deploy to production")
+
+    def test_many_known_secrets_and_overlaps(self) -> None:
+        from agent_dlp.dlp.known import MAX_DIRECT_SEARCHES, KnownSecrets, merge_known
+
+        values = [f"synthetic-{index:04d}-value" for index in range(MAX_DIRECT_SEARCHES + 5)]
+        known = KnownSecrets(values)
+        text = f"a {values[3]} b {values[-1]} c"
+        self.assertEqual([text[span.start:span.end] for span in known.find(text)], [values[3], values[-1]])
+        self.assertEqual(known.find("short"), [])
+        self.assertEqual(KnownSecrets(["12345678", "password", "short1"]).find("12345678 password short1"), [])
+        whole = Span(5, 20, "SECRET", 0)
+        for existing, expected in (
+            ([], [(5, 20)]), ([(8, 12)], [(5, 20)]), ([(5, 20)], [(5, 20)]), ([(0, 30)], [(0, 30)]),
+            ([(0, 8)], [(0, 8), (8, 20)]), ([(15, 25)], [(5, 15), (15, 25)]),
+        ):
+            with self.subTest(existing=existing):
+                merged = merge_known([Span(start, end, "EMAIL_ADDRESS", 0) for start, end in existing], [whole])
+                self.assertEqual([(span.start, span.end) for span in merged], expected)
+
+    def test_json_text_keeps_its_escaping(self) -> None:
+        for value in ('Tr0ub"4dorZ', "Tr0ub\\4dorZ", "line1Zeta\nline2"):
+            document = json.dumps({"password": value}, separators=(",", ":"))
+            for text in (document, f"```json\n{document}\n```", json.dumps({"file": document}), f"cfg: {document}"):
+                with self.subTest(text=text):
+                    self._masked({"content": text})
+            arguments = {"type": "function_call", "name": "x", "arguments": document}
+            self._masked({"input": [arguments]})
+
+    def test_signed_thinking_changes_only_for_credentials(self) -> None:
+        def block(text: str) -> dict[str, Any]:
+            return {"messages": [{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": text, "signature": "c2ln"}]}]}
+
+        payload = block("Mail jane.doe@corp.com at 10.0.0.5")
+        self.assertEqual(self.scanner.sanitize(payload, commit=False), (payload, {}))
+        clean, _ = self.scanner.sanitize(block(f"password={self.VALUE}"), commit=False)
+        self.assertNotIn(self.VALUE, json.dumps(clean))
+        unsigned = {"messages": [{"content": [{"type": "thinking", "thinking": "Mail jane.doe@corp.com"}]}]}
+        self.assertNotIn("jane.doe@corp.com", json.dumps(self.scanner.sanitize(unsigned, commit=False)[0]))
+        with self.assertRaises(PolicyBlocked):
+            Scanner(Policy(block_terms=(("PROJECT", "Falcon"),))).sanitize(block("About Falcon"))
+
+
+class StreamCoverageTests(unittest.TestCase):
+    """Placeholders split between events of every supported streaming format."""
+
+    TOKEN = "[REDACTED_SECRET_123456]"
+
+    def test_responses_delta_types(self) -> None:
+        secret = 'say "hi"'
+        for name, escaped in (
+            ("custom_tool_call_input", False), ("reasoning_text", False), ("code_interpreter_call_code", False),
+            ("mcp_call_arguments", True), ("function_call_arguments", True),
+        ):
+            with self.subTest(name=name):
+                stream = SSE({self.TOKEN: secret}, protocol=sse_module.StreamProtocol.RESPONSES)
+                wire = b"".join(
+                    b"data: " + json.dumps({
+                        "type": f"response.{name}.delta", "item_id": "i", "output_index": 0, "delta": part,
+                    }).encode() + b"\n\n" for part in (self.TOKEN[:9], self.TOKEN[9:])
+                )
+                wire += b'data: {"type":"response.completed","response":{}}\n\n'
+                events = [json.loads(line[6:]) for line in stream.transform(wire, final=True).splitlines() if line.startswith(b"data: ")]
+                text = "".join(event.get("delta", "") for event in events)
+                self.assertEqual(text, json.dumps(secret)[1:-1] if escaped else secret)
+
+    def test_gemini_json_array(self) -> None:
+        def chunk(text: str) -> dict[str, Any]:
+            return {"candidates": [{"index": 0, "content": {"parts": [{"text": text}]}}]}
+
+        body = json.dumps([chunk("use " + self.TOKEN[:9]), chunk(self.TOKEN[9:] + " ok")]).encode()
+        restored, result = proxy_response_handler.restore_response_body(
+            body, "identity", "application/json", {self.TOKEN: "synthetic"},
+        )
+        texts = [item["candidates"][0]["content"]["parts"][0]["text"] for item in json.loads(restored)]
+        self.assertEqual(("".join(texts), result.placeholders), ("use synthetic ok", 1))
+        with (patch("agent_dlp.dlp.sse.MAX_RESTORED_BYTES", 40), self.assertRaises(sse_module.OutputLimit)):
+            proxy_response_handler.restore_response_body(body, "identity", "application/json", {self.TOKEN: "x" * 80})
 
 
 class PolicyLoadingTests(unittest.TestCase):
@@ -7890,10 +8173,10 @@ class DetectorIdentityTests(unittest.TestCase):
         from agent_dlp.dlp.identity import aggregate, detector_identity, inventory
 
         identity = detector_identity()
-        self.assertEqual(detector_set_digest(), "e5923de16915507cfecdb099301bdbe9142c70e220e11933d74affbd6ac1d311")
+        self.assertEqual(detector_set_digest(), "a08cfd9510c0a184484ef1d3164b2a26e44c67677ecb215d2fadf9e9d449194e")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "04ff1ec97451dd7cd4305d45023b75cffedeb59cd455571a0c42d8d907d7f376")
+        self.assertEqual(golden.detector_digest, "8c11d20b8c4db2ab471e0ec56e8bedd0610d6631d4cd9db6a6b325ca9ce45d07")
         self.assertEqual(identity.detector_count, 24)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)
@@ -7959,7 +8242,7 @@ class DetectorIdentityTests(unittest.TestCase):
         changed = [g.id for g in secrets.DETECTORS if identity.group_identity("secrets", g, spec) != original[g.id]]
         self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign", "cli_flags", "pgpass", "netrc"])
         group = secrets.DETECTORS[0]
-        updated = identity.group_identity("secrets", replace(group, validator_revision=2), spec)
+        updated = identity.group_identity("secrets", replace(group, validator_revision=group.validator_revision + 1), spec)
         self.assertEqual(updated.rules_digest, original[group.id].rules_digest)
         self.assertNotEqual(updated.implementation_digest, original[group.id].implementation_digest)
 
@@ -9644,6 +9927,94 @@ class RuntimeHooksTests(unittest.TestCase):
             removed = uninstall_hooks(custom, home=home)
             self.assertTrue(removed["changed"])
 
+    def test_hook_arguments_errors_and_paths(self) -> None:
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+        from agent_dlp.hooks.engine import evaluate_event, execute_hook_stream
+        from agent_dlp.hooks.types import HookMode, ReasonCode
+
+        scanner = Scanner(Policy())
+
+        def action(runtime: str, payload: dict[str, Any]) -> tuple[str, ReasonCode]:
+            adapter = DEFAULT_HOOK_REGISTRY.get(runtime)
+            decision = evaluate_event(scanner, adapter, adapter.parse_event(payload), mode=HookMode.ENFORCE)
+            return decision.enforced_action, decision.reason_code
+
+        def claude_tool(tool_input: dict[str, Any]) -> tuple[str, ReasonCode]:
+            return action("claude-code", {"hook_event_name": "PreToolUse", "tool_name": "x", "tool_input": tool_input})
+
+        denied, allowed = ("deny", ReasonCode.SENSITIVE_CONTENT), ("allow", ReasonCode.NONE)
+        restricted = ("deny", ReasonCode.RESTRICTED_PATH)
+        secret_val = "Tr0ub4dor" + "Zeta9"
+        for secret_input in ({"password": secret_val}, {"dbPassword": [secret_val]}, {"api_key": {"value": secret_val}}):
+            self.assertEqual(claude_tool(secret_input), denied)
+        for clean_input in ({"password": "$DB_PASSWORD"}, {"password": {"type": "string"}}, {"command": "cd /home/alice/p && make"}):
+            self.assertEqual(claude_tool(clean_input), allowed)
+        self.assertEqual(claude_tool({"command": "mail jane.doe@corp.com /home/alice"}), denied)
+        for key in ("filePath", "absolute_path", "paths", "FileName"):
+            self.assertEqual(claude_tool({key: "/srv/app/.env"}), restricted)
+        opencode = {"event": "tool.execute.before", "tool": "read"}
+        self.assertEqual(action("opencode", {**opencode, "args": {"filePath": "/srv/app/.env"}}), restricted)
+        self.assertEqual(action("opencode", {**opencode, "args": {"filePath": "/home/alice/project/main.py"}}), allowed)
+
+        for runtime in ("claude-code", "codex"):
+            for event, field in (("UserPromptSubmit", "decision"), ("PreToolUse", "hookSpecificOutput")):
+                _, wire = execute_hook_stream(
+                    DEFAULT_HOOK_REGISTRY.get(runtime), BytesIO(json.dumps({"hook_event_name": event, "prompt": "x"}).encode()),
+                    scanner=None, mode=HookMode.ENFORCE, policy_error=True,
+                )
+                self.assertEqual((wire.exit_code, next(iter(json.loads(wire.stdout)))), (0, field))
+            _, wire = execute_hook_stream(
+                DEFAULT_HOOK_REGISTRY.get(runtime), BytesIO(b"{bad"), scanner=None, mode=HookMode.ENFORCE, policy_error=True,
+            )
+            self.assertEqual(wire.exit_code, 2)
+
+    def test_installed_command_keeps_policy_and_is_executed(self) -> None:
+        from agent_dlp.hooks import lifecycle
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY, build_hook_command, parse_hook_command, split_hook_command
+        from agent_dlp.hooks.types import HookMode
+
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            policy = home / "team policy.toml"
+            policy.write_text('[deny_terms]\nPROJECT = ["bluebird"]\n', encoding="utf-8")
+            with chdir(home):
+                code, out, err = self._invoke_cli(
+                    "--dlp-policy-file", policy.name, "hooks", "install", "--runtime", "claude-code", "--mode", "enforce",
+                    "--json", "--home", str(home),
+                )
+            self.assertEqual((code, err), (0, ""))
+            argv = split_hook_command(json.loads(out)["command"])
+            self.assertEqual(Path(argv[argv.index("--dlp-policy-file") + 1]).resolve(), policy.resolve())
+            status = self._invoke_cli("hooks", "doctor", "--runtime", "claude-code", "--json", "--home", str(home))
+            self.assertEqual((status[0], json.loads(status[1])["runtimes"][0]["state"]), (0, "verified"))
+            prompt = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": "ask bluebird"}).encode()
+            code, out, _ = self._invoke_cli(*argv[argv.index("--dlp-policy-file"):], data=prompt)
+            self.assertEqual((code, json.loads(out)["decision"]), (0, "block"))
+
+            # An interpreter that cannot run the hook makes the installation degraded.
+            broken = [sys.executable, "-c", "raise SystemExit(1)"]
+            with patch.object(lifecycle, "resolve_hook_command_prefix", return_value=broken):
+                code, out, _ = self._invoke_cli("hooks", "install", "--runtime", "codex", "--json", "--home", str(home))
+            self.assertEqual((code, json.loads(out)["state"], json.loads(out)["issues"]), (1, "degraded", ["command_failed"]))
+            missing = lifecycle.run_command_probe(
+                DEFAULT_HOOK_REGISTRY.get("codex"), Scanner(Policy()), [str(home / "absent")], mode=HookMode.ENFORCE, cwd=home,
+            )
+            self.assertEqual(missing, "command_failed")
+
+            code, _, _ = self._invoke_cli("hooks", "uninstall", "--runtime", "claude-code", "--home", str(home))
+            self.assertEqual(code, 0)
+            self.assertNotIn("bluebird", (home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertNotIn("agent_dlp", (home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+
+            if os.name != "nt":
+                linked = home / "venv" / "python"
+                linked.parent.mkdir()
+                linked.symlink_to(sys.executable)
+                with patch.object(sys, "executable", str(linked)):
+                    self.assertEqual(lifecycle.resolve_hook_command_prefix()[0], str(linked))
+            command = build_hook_command(["other-tool", "--dlp-policy-file", "x"], "codex", HookMode.ENFORCE)
+            self.assertIsNone(parse_hook_command(command, "codex"))
+
     def test_restricted_paths_and_input_fault_injection(self) -> None:
         from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
         from agent_dlp.hooks.engine import execute_hook_stream, is_restricted_path
@@ -9679,6 +10050,7 @@ class RuntimeHooksTests(unittest.TestCase):
             dec, wire = execute_hook_stream(claude, BytesIO(raw), scanner=scanner, mode=HookMode.ENFORCE)
             self.assertEqual((dec.status, dec.reason_code, dec.enforced_action), ("error", expected_code, "deny"))
             self.assertIn("permissionDecision", wire.stdout)
+            self.assertEqual((wire.exit_code, wire.stderr), (2, "Agent DLP: check failed; blocked by enforce policy.\n"))
 
         oversized = b'{"hook_event_name":"UserPromptSubmit","prompt":"' + (b"x" * (8 * 1024 * 1024 + 32)) + b'"}'
         over_dec, _ = execute_hook_stream(claude, BytesIO(oversized), scanner=scanner, mode=HookMode.ENFORCE)
@@ -10631,11 +11003,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Run Class or Class.test_method (repeatable)",
     )
     args = parser.parse_args(argv)
-    classes: list[type[unittest.TestCase]] = [ProxyModuleTests, TransportTests, CrossEventSseTests, DlpHookTests]
+    classes: list[type[unittest.TestCase]] = [
+        ProxyModuleTests, TransportTests, CrossEventSseTests, StreamCoverageTests, DlpHookTests,
+    ]
     if not args.transport_only:
         classes.extend((
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
-            CodeFirstScannerTests, NormalizationTests, EncodedScanningTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
+            CodeFirstScannerTests, CredentialCoverageTests, NormalizationTests, EncodedScanningTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
             TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, DetectorIdentityTests, DetectorConformanceTests,
             QualityGateTests, RepositoryToolTests,
             SessionReportTests, SkillPackageTests, EvalReportTests, SessionAnalysisTests, CodexCompletionTests,

@@ -8,6 +8,7 @@
 | src/agent_dlp/dlp/types.py | Detection spans, conflict resolution |
 | src/agent_dlp/dlp/registry.py | Ordered detector descriptors, shared prefilters and pattern provenance |
 | src/agent_dlp/dlp/secrets.py | Credential detection |
+| src/agent_dlp/dlp/known.py | Matching of credentials already masked in the session |
 | src/agent_dlp/dlp/embedded.py | Bounded span-preserving embedded and fenced JSON inspection |
 | src/agent_dlp/dlp/pii.py | Structured PII detection |
 | src/agent_dlp/dlp/normalization.py | [Bounded Unicode inspection and source offsets](adr/ADR-008-unicode-normalization.md) |

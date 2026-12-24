@@ -239,7 +239,7 @@ def _current_policy_fingerprint(config: RuntimeConfig) -> tuple[str | None, bool
     if not config.mode.dlp_enabled:
         return None, False
     try:
-        return load_policy().fingerprint(), False
+        return load_policy(config.policy_path).fingerprint(), False
     except PolicyError:
         return None, True
 
@@ -282,8 +282,10 @@ def evaluate_health(
     if owners and (mismatch := _owner_mismatch_reason(config, state, policy_fingerprint, policy_invalid)):
         return Phase.DEGRADED, mismatch, components(config, state, owners, probe=False)
     items = components(config, state, owners, probe=True)
-    if not owners and state.phase is None:
-        return Phase.STOPPED, _stopped_reason(state, items), items
+    reason = _stopped_reason(state, items)
+    # A saved READY phase outlives a reboot or crash. Without processes or listeners the stack is stopped.
+    if not owners and (state.phase is None or reason != "PORT_IN_USE"):
+        return Phase.STOPPED, reason, items
     phase, reason = _ready_phase(config, items, len(owners))
     return phase, reason, items
 

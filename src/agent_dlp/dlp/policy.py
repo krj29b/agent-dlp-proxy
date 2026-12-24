@@ -376,7 +376,7 @@ def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern[
         ordered_domains = sorted(set(policy.internal_domains), key=len, reverse=True)
         suffixes = "|".join(map(re.escape, ordered_domains))
         domain_pattern = re.compile(
-            rf"(?i)(?<![A-Za-z0-9_-])(?:[A-Za-z0-9-]+\.)*(?:{suffixes})(?![A-Za-z0-9_.-])"
+            rf"(?i)(?<![A-Za-z0-9_-])(?:[A-Za-z0-9-]+\.)*(?:{suffixes})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
         )
     return deny_patterns, domain_pattern
 

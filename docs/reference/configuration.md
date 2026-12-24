@@ -4,7 +4,7 @@
 
 ## Customizing local policy
 
-Copy `dlp-policy.example.toml` to `dlp-policy.toml` (gitignored) or set `DLP_POLICY_FILE` to a custom path. Relative environment paths resolve from the repository root. The Python API can select a file explicitly with `load_policy(path)`, which takes precedence over the environment.
+Copy `dlp-policy.example.toml` to `dlp-policy.toml` (gitignored) or set `DLP_POLICY_FILE` to a custom path. Relative environment paths resolve from the repository root. The Python API can select a file explicitly with `load_policy(path)`, which takes precedence over the environment. Without `DLP_POLICY_FILE`, the proxy and the local commands use the optional `dlp_policy_file` key under `[paths]` in the runtime TOML.
 
 When `DLP_POLICY_FILE` is unset or blank, the proxy reads the repository's optional `dlp-policy.toml` and uses built-in defaults if that file is absent. A missing explicit file, unreadable file, or invalid policy prevents startup. Policies must be UTF-8 TOML of at most 256 KiB and use the keys in the example. Policy and runtime configuration validation aggregates up to 16 field-level errors per load without echoing raw values or unknown key names. Deny terms are literal strings, internal domains are literal ASCII DNS suffixes, and the prose NER threshold must be between 0 and 1.
 

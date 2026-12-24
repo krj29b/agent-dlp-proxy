@@ -316,7 +316,7 @@ def _ensure_ports_free(config: RuntimeConfig, target_state: Path, policy_fp: str
 
 def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     """Validate policy and ports, launch stack services, and build the CA bundle."""
-    policy_fp = load_policy().fingerprint() if config.mode.dlp_enabled else None
+    policy_fp = load_policy(config.policy_path).fingerprint() if config.mode.dlp_enabled else None
     import certifi
 
     state = read_state(STATE)
@@ -349,7 +349,7 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
 def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     """Verify ports are not held externally, then stop and restart the stack."""
     if config.mode.dlp_enabled:
-        load_policy()
+        load_policy(config.policy_path)
     owners = health.owned_processes(read_state(STATE))
     owner_ports: set[int] | None = None
     for port in config.ports:
@@ -376,7 +376,7 @@ def is_ready(config: RuntimeConfig) -> bool:
 def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     """Start the stack if stopped, verify it is ready, or raise if degraded/failed."""
     if config.mode.dlp_enabled:
-        load_policy()
+        load_policy(config.policy_path)
     report = status(config)
     if report["state"] == Phase.STOPPED:
         start(config)
@@ -397,7 +397,7 @@ def _print_agent_env(config: RuntimeConfig, output_format: str) -> None:
 def _legacy_agent_env(action: str, config: RuntimeConfig) -> None:
     """Ensure or verify stack readiness before emitting legacy launcher environment data."""
     if action == "agent-env":
-        load_policy()
+        load_policy(config.policy_path)
         if not is_ready(config):
             raise RuntimeError("The protected stack is unready. Check agent-dlp status.")
     else:

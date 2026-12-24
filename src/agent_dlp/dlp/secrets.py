@@ -13,6 +13,16 @@ from agent_dlp.dlp.types import PRIO_SECRET, Span
 PEM_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 PEM_END = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 MAX_PEM_LEN = 16384
+# Tool output can prefix each line with a number, a quote marker, or a diff sign.
+_PEM_BREAK = (
+    r"(?:(?:(?:\\r|\\n|[\r\n])[ \t]*(?:\d{1,6}[ \t]*[:|\u2192\t])?[ \t>|+\"'#-]{0,8})+"
+    r"|[ \t]+(?=[A-Za-z0-9+/=]{40}))"
+)
+PEM_PARTIAL = re.compile(
+    rf"(?:{_PEM_BREAK}(?:Proc-Type|DEK-Info):[^\r\n\\]{{0,128}}){{0,4}}"
+    rf"(?:{_PEM_BREAK}[A-Za-z0-9+/=]{{16,}})+"
+    rf"(?:{_PEM_BREAK}[A-Za-z0-9+/=]{{1,15}}(?=[\s\\\"']|$))?"
+)
 
 _WORD_BOUNDARY_SECRETS = (
     r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])",
@@ -105,10 +115,47 @@ AUTH_HEADER = re.compile(
     r"(?i)\b(?:Authorization|Proxy-Authorization)(?:\\?[\"'])?[ \t]*[:=][ \t]*(?:\\?[\"'])?(?:Bearer|Basic|Token)[ \t]+([A-Za-z0-9._~+/=-]{12,})"
 )
 URI_PASSWORD = re.compile(
-    r"\b[a-z][a-z0-9+.-]{1,15}://[^/\s:@]{0,128}:([^/\s@]{3,256})@[^\s/]{1,256}"
+    r"\b[a-z][a-z0-9+.-]{1,15}://[^/\s:@\"'`,{}\\]{0,128}:([^/\s@\"'`\\]{3,256})@[^\s/]{1,256}"
 )
-_ASSIGN_PREFIX = r"(?i)(?:^|[\s,({\[;]|(?<=[\"'])(?=\\[\"']))(?P<kq>\\?[\"'])?"
-_ASSIGN_SEP = r"(?P<kc>\\?[\"'])?[ \t]*[:=][ \t]*"
+# JSON keys and text assignments share these credential names.
+_STRONG_NAMES = (
+    r"(?:pg)?password|passwd|hasło|haslo|api[-_]?key|client[-_]?secret|private[-_]?key|secret[-_]?(?:access[-_]?)?key"
+)
+_MODERATE_NAMES = r"secret|(?:access|auth|refresh|api)[-_]?token"
+# Interface messages such as ``forgot_password`` hold text about a password.
+_MESSAGE_SCOPE = r"(?:.*[-_.])?(?:forgot|forgotten|invalid|incorrect|missing|wrong)[-_.]"
+_SECRET_KEY = re.compile(rf"(?!{_MESSAGE_SCOPE})(?:.*[-_.\s])?(?:{_STRONG_NAMES}|{_MODERATE_NAMES}|authorization)", re.DOTALL)
+_MESSAGE_NAME = re.compile(_MESSAGE_SCOPE, re.IGNORECASE)
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+# Fields that describe a credential object instead of holding its value.
+_DESCRIPTOR_KEYS = frozenset({
+    "type", "format", "$ref", "description", "title", "pattern", "name", "id", "kind", "label", "scheme", "url",
+})
+
+
+def is_secret_key(name: str) -> bool:
+    """Return True if a JSON key names a credential, with or without an identifier prefix."""
+    spellings = (name.lower(), _CAMEL_BOUNDARY.sub("_", name).lower())
+    return any(_SECRET_KEY.fullmatch(spelling) is not None for spelling in spellings)
+
+
+def child_secret_key(parent: str, name: str) -> str:
+    """Return the credential key that governs ``name`` inside a value held under ``parent``."""
+    if is_secret_key(name):
+        return name
+    return "" if name.lower() in _DESCRIPTOR_KEYS else parent
+
+
+_ASSIGN_PREFIX = (
+    r"(?i)(?:^|[\s,({\[;]|(?<=[\"'])(?=\\[\"']))(?P<kq>\\?[\"'])?[$:@]{0,2}"
+    r"(?P<scope>_{0,2}(?:[A-Za-z0-9]{1,32}[-_.]{1,2}){0,8})"
+)
+_TYPE_HINT = r"&?[A-Za-z_][\w.]{0,40}(?:[\[<][^\]>=\"'\r\n]{0,40}[\]>])?(?:[ \t]*\|[ \t]*\w{1,20}){0,3}"
+_ASSIGN_SEP = (
+    r"(?P<kc>\\?[\"'])?[ \t]*(?:"
+    rf"(?:=>|:=|\??:[ \t]*{_TYPE_HINT}[ \t]*=)[ \t]*(?=\\?[\"'])"
+    r"|[:=][ \t]*)"
+)
 _ASSIGN_VALUE = (
     r'(?:\\"(?:[^"\\\r\n]|\\[^"\r\n]){1,512}\\"'
     r'|"(?:[^"\\\r\n]|\\[^\r\n]){1,512}"'
@@ -117,13 +164,13 @@ _ASSIGN_VALUE = (
 )
 STRONG_ASSIGN = re.compile(
     _ASSIGN_PREFIX
-    + r"(?:password|passwd|hasło|haslo|x-api-key|api[-_]?key|client_secret|aws_secret_access_key|private_key)"
+    + rf"(?P<name>{_STRONG_NAMES})"
     + _ASSIGN_SEP
     + f"(?P<val>{_ASSIGN_VALUE})"
 )
 MODERATE_ASSIGN = re.compile(
     _ASSIGN_PREFIX
-    + r"(?:secret|access_token|auth_token|refresh_token|api_token|klucz)"
+    + rf"(?P<name>{_MODERATE_NAMES}|klucz)"
     + _ASSIGN_SEP
     + f"(?P<val>{_ASSIGN_VALUE})"
 )
@@ -195,8 +242,25 @@ NETRC_PASSWORD = re.compile(
     r"|[^\s\"']{4,256})(?=[ \t]|$)",
     re.ASCII,
 )
-ENV_OR_CALL_PREFIX = ("$", "os.getenv", "os.environ", "process.env", "env.", "self.", "config.", "settings.")
-NON_SECRET_PREFIXES = (*ENV_OR_CALL_PREFIX, "<", "{", "[REDACTED_")
+NON_SECRET_PREFIXES = (
+    "os.getenv", "os.environ", "process.env", "env.", "self.", "config.", "settings.", "[REDACTED_",
+)
+# A complete variable, template, or placeholder reference. Anything else that starts with $, { or < is a value.
+REFERENCE_VALUE = re.compile(
+    r"\$(?:[A-Za-z_]\w*|\d)(?:(?:->|::|[.:])\w+|\[[^\]\r\n]{0,64}\])*"
+    r"|\$\{[^\r\n]+\}|\$\([^\r\n]+\)"
+    r"|\{\{[^{}\r\n]*\}\}|\{(?:\d{1,2}|[A-Za-z_][^{}\r\n]*)\}"
+    r"|<[A-Za-z_/%?$][^<>\r\n]*>"
+)
+# Unquoted values stop at whitespace and closing brackets, so their references can be cut short.
+UNQUOTED_REFERENCE = re.compile(
+    r"\$[{(].*|\{\{?(?:[\"']?[A-Za-z_]+[\"']?(?:[:.,|(].*)?)?|<(?:[/%?$].*|[A-Za-z_-]+(?:[.,:|=/].*)?)"
+    r"|\$?[A-Za-z_][\w.]*\[[\"'].*|.*\$\{[A-Za-z_]\w*|!vault",
+    re.DOTALL,
+)
+TEMPLATE_PART = re.compile(r"\$\{[^{}\r\n]+\}")
+CALL_VALUE = re.compile(r"[$@&]?[A-Za-z_][\w.:>$-]*\(")
+_IDENTIFIER = re.compile(r"[A-Za-z_][\w.]*")
 
 
 def _shannon_entropy(value: str) -> float:
@@ -239,14 +303,25 @@ def _unwrap_value(
     return cleaned, start, start + len(cleaned), False
 
 
-def _is_template_or_call(raw: str, stripped: str, *, quoted: bool) -> bool:
-    """Return True if an assignment value looks like a template string or function call."""
-    if raw.startswith(('r"', "r'", 'f"', "f'")) or "${" in stripped:
+def _line_tail(text: str, end: int) -> str:
+    """Return the bounded remainder of the line after ``end``."""
+    return text[end:end + 256].partition("\n")[0]
+
+
+def _is_template_or_call(raw: str, stripped: str, *, quoted: bool, tail: str) -> bool:
+    """Return True if an assignment value is a variable reference, template string, or function call."""
+    if raw.startswith(('r"', "r'", 'f"', "f'")) or TEMPLATE_PART.search(stripped) is not None:
         return True
-    return not quoted and "(" in stripped
+    if REFERENCE_VALUE.fullmatch(stripped) is not None:
+        return True
+    if quoted:
+        return False
+    if UNQUOTED_REFERENCE.fullmatch(stripped) is not None:
+        return True
+    return CALL_VALUE.match(stripped) is not None and (stripped.endswith("(") or ")" in tail)
 
 
-def _is_non_secret_value(raw: str, value: str, *, quoted: bool = False) -> bool:
+def _is_non_secret_value(raw: str, value: str, *, quoted: bool = False, tail: str = "") -> bool:
     """Filter out placeholders, literals, env references, and code expressions."""
     stripped = value.strip()
     if len(stripped) < 4:
@@ -256,20 +331,25 @@ def _is_non_secret_value(raw: str, value: str, *, quoted: bool = False) -> bool:
         return True
     if stripped.startswith(NON_SECRET_PREFIXES) or WINDOWS_ENV_VAR.fullmatch(stripped) is not None:
         return True
-    if _is_template_or_call(raw, stripped, quoted=quoted):
+    if _is_template_or_call(raw, stripped, quoted=quoted, tail=tail):
         return True
     return lower.startswith(("your_", "your-", "<your"))
 
 
+def is_credential_value(value: str) -> bool:
+    """Return True if a string stored under a secret key can be a real credential."""
+    return not _is_non_secret_value(value, value, quoted=True)
+
+
 def _scan_pem_keys(text: str) -> list[Span]:
-    """Detect bounded PEM-encoded private key blocks."""
-    if "-----BEGIN " not in text or "-----END " not in text:
+    """Detect bounded PEM-encoded private key blocks, including blocks cut before their END line."""
+    if "-----BEGIN " not in text:
         return []
     spans: list[Span] = []
     pos = 0
     while (begin := PEM_BEGIN.search(text, pos)) is not None:
         window_end = min(len(text), begin.end() + MAX_PEM_LEN)
-        end = PEM_END.search(text, begin.end(), window_end)
+        end = PEM_END.search(text, begin.end(), window_end) or PEM_PARTIAL.match(text, begin.end(), window_end)
         if end is None:
             pos = begin.end()
             continue
@@ -343,6 +423,13 @@ def _scan_auth_and_uri(text: str) -> list[Span]:
     return spans
 
 
+def _is_named_reference(match: re.Match[str], value: str) -> bool:
+    """Return True for code such as ``self.api_key = args.api_key``, which only repeats the name."""
+    if not match.group("scope") or _IDENTIFIER.fullmatch(value) is None:
+        return False
+    return value.lower().endswith(match.group("name").lower())
+
+
 def _scan_assignments(text: str, pattern: re.Pattern[str], *, require_entropy: bool) -> list[Span]:
     """Detect secret-like key/value assignments, optionally enforcing Shannon entropy."""
     spans: list[Span] = []
@@ -356,7 +443,11 @@ def _scan_assignments(text: str, pattern: re.Pattern[str], *, require_entropy: b
             key_open_quote=match.group("kq"),
             key_close_quote=match.group("kc"),
         )
-        if _is_non_secret_value(raw, value, quoted=quoted):
+        if _is_non_secret_value(raw, value, quoted=quoted, tail=_line_tail(text, match.end("val"))):
+            continue
+        if _MESSAGE_NAME.fullmatch(match.group("scope")) is not None:
+            continue
+        if not quoted and _is_named_reference(match, value):
             continue
         if require_entropy and (len(value) < 12 or _shannon_entropy(value) < 3.0 or HEX_SHA.fullmatch(value)):
             continue
@@ -384,7 +475,7 @@ def _collect_cli_matches(text: str, pattern: re.Pattern[str], *, check_long_flag
         raw = match.group("val")
         start, end = match.span("val")
         value, start, end, quoted = _unwrap_value(raw, start, end)
-        if _is_non_secret_value(raw, value, quoted=quoted):
+        if _is_non_secret_value(raw, value, quoted=quoted, tail=_line_tail(text, match.end("val"))):
             continue
         if check_long_flag and _is_cli_long_flag_non_secret(match.group("flag"), match.group("sep"), value, quoted=quoted):
             continue
@@ -483,9 +574,10 @@ _NETRC = Prefilter("netrc", 1, _may_have_netrc)
 DETECTORS: tuple[Detector[[str]], ...] = (
     Detector(
         "pem", _scan_pem_keys,
-        (("pem_begin", PEM_BEGIN), ("pem_end", PEM_END),),
+        (("pem_begin", PEM_BEGIN), ("pem_end", PEM_END), ("pem_partial", PEM_PARTIAL),),
         categories=("SECRET",),
         constants=("max_pem_len",),
+        validator_revision=2,
     ),
     Detector(
         "structured", _scan_structured,
@@ -502,21 +594,27 @@ DETECTORS: tuple[Detector[[str]], ...] = (
         "auth_uri", _scan_auth_and_uri,
         (("auth_header", AUTH_HEADER), ("uri_password", URI_PASSWORD),),
         categories=("SECRET",),
-        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        constants=("non_secret_literals", "non_secret_prefixes",
+            "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
+        validator_revision=2,
     ),
     Detector(
         "strong_assign", lambda text: _scan_assignments(text, STRONG_ASSIGN, require_entropy=False),
         (("strong_assign", STRONG_ASSIGN),),
         categories=("SECRET",),
-        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        constants=("non_secret_literals", "non_secret_prefixes",
+            "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
         prefilter=_ASSIGNMENT,
+        validator_revision=2,
     ),
     Detector(
         "moderate_assign", lambda text: _scan_assignments(text, MODERATE_ASSIGN, require_entropy=True),
         (("moderate_assign", MODERATE_ASSIGN),),
         categories=("SECRET",),
-        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var", "hex_sha"),
+        constants=("non_secret_literals", "non_secret_prefixes",
+            "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var", "hex_sha"),
         prefilter=_ASSIGNMENT,
+        validator_revision=2,
     ),
     Detector(
         "cli_flags", _scan_cli_flags,
@@ -526,22 +624,28 @@ DETECTORS: tuple[Detector[[str]], ...] = (
             ("cli_long_flag", CLI_LONG_FLAG),
         ),
         categories=("SECRET",),
-        constants=("cli_prose_words", "non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        constants=("cli_prose_words", "non_secret_literals", "non_secret_prefixes",
+            "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
         prefilter=_CLI_FLAG,
+        validator_revision=2,
     ),
     Detector(
         "pgpass", _scan_pgpass,
         (("pgpass_line", PGPASS_LINE),),
         categories=("SECRET",),
-        constants=("iso_hour_prefix", "non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        constants=("iso_hour_prefix", "non_secret_literals", "non_secret_prefixes",
+            "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
         prefilter=_PGPASS,
+        validator_revision=2,
     ),
     Detector(
         "netrc", _scan_netrc,
         (("netrc_password", NETRC_PASSWORD),),
         categories=("SECRET",),
-        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        constants=("non_secret_literals", "non_secret_prefixes",
+            "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
         prefilter=_NETRC,
+        validator_revision=2,
     ),
 )
 
@@ -557,6 +661,10 @@ def detector_spec() -> dict[str, Any]:
         "patterns": {
             **pattern_spec(DETECTORS),
             "iso_hour_prefix": [_ISO_HOUR_PREFIX.pattern, int(_ISO_HOUR_PREFIX.flags)],
+            "reference_value": [REFERENCE_VALUE.pattern, int(REFERENCE_VALUE.flags)],
+            "unquoted_reference": [UNQUOTED_REFERENCE.pattern, int(UNQUOTED_REFERENCE.flags)],
+            "template_part": [TEMPLATE_PART.pattern, int(TEMPLATE_PART.flags)],
+            "call_value": [CALL_VALUE.pattern, int(CALL_VALUE.flags)],
             "windows_env_var": [WINDOWS_ENV_VAR.pattern, int(WINDOWS_ENV_VAR.flags)],
             "hex_sha": [HEX_SHA.pattern, int(HEX_SHA.flags)],
         },
