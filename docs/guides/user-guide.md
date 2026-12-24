@@ -4,10 +4,10 @@
 
 ## Running the stack
 
-After setting up the runtime environments, install `agent-dlp` and the existing wrappers into your `PATH`. The default directory is `~/bin`. Use `./install-wrappers.sh --bin-dir /path` to select another directory.
+Follow [getting started](getting-started.md) once. For the checkout-local installation, run the following from the checkout root in each new Bash session.
 
 ```bash
-./install-wrappers.sh
+export PATH="$PWD/.build/bin:$PATH"
 ```
 
 Run these commands from your project directory:
@@ -143,3 +143,37 @@ Stateless clients that send their full history with every request work in sessio
 ## Review a session
 
 Use `agent-dlp stats --watch` for live stack statistics, or the [session report option](../reference/cli.md#session-reports) for a JSON report after an agent exits. See [configuration](../reference/configuration.md) for mode, port and policy settings.
+
+## Advanced installation
+
+Running `bash ./install.sh` without flags installs launchers into `~/bin` by default and can update shell profiles and Windows User PATH. To refresh existing launchers, use `bash ./install-wrappers.sh --bin-dir /path --no-path-update`. Use a dedicated directory for each checkout. [Legacy launcher reference](../reference/cli.md#command-behavior-and-legacy-wrappers).
+
+Use `--no-start` to install before starting services, or `--no-wrappers` to manage the checkout using its runtime Python. `--with-quality` installs the development tools in `.venvs/quality`.
+
+To migrate an existing checkout, rerun `./install.sh --recreate` with your usual wrapper options. Add `--with-quality` if you use the quality tools. The installer stops the managed stack, provisions fresh environments under `.venvs/` and refreshes the wrappers. Once the new installation works, the legacy `.venv`, `.headroom-venv` and `.quality-venv` directories can be retired.
+
+For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also install the isolated Python 3.12 Headroom environment.
+
+To install the default combined mode manually:
+
+```bash
+uv venv --seed --python 3.12 --python-preference only-managed .venvs/runtime
+uv venv --no-project --python 3.12 --python-preference only-managed .venvs/headroom
+
+dlp_python=.venvs/runtime/bin/python
+headroom_python=.venvs/headroom/bin/python
+if [[ -x .venvs/runtime/Scripts/python.exe ]]; then
+    dlp_python=.venvs/runtime/Scripts/python.exe
+    headroom_python=.venvs/headroom/Scripts/python.exe
+fi
+
+uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" constraints/dlp.txt
+uv pip install --offline --no-deps --python "$dlp_python" -e "$PWD"
+uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" constraints/headroom.txt
+
+"$dlp_python" -m tests.test_dlp
+bash ./install-wrappers.sh
+bash ./agent-dlp.sh start
+```
+
+For direct Windows PowerShell launches after installation, see the [CLI reference](../reference/cli.md#command-behavior-and-legacy-wrappers).

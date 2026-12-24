@@ -6,6 +6,42 @@ Agent DLP Proxy masks detected secrets and personal data in supported coding-age
 
 [Quick start](#quick-start) · [Compatibility](#compatibility) · [Protection boundary](#protection-boundary) · [Documentation](docs/README.md)
 
+## Quick start
+
+Use the [verified source archive](docs/reference/release-verification.md#verify-a-tagged-release) for the managed proxy. The wheel provides the importable Python library and omits the stack installer and test fixtures.
+
+Install [uv](https://docs.astral.sh/uv/) and open **Bash on Linux or macOS** or **Git Bash on Windows**. From the extracted directory, run these two commands in order. Setup downloads Python and packages. The probe needs no agent or API key.
+
+```bash
+bash ./install.sh --bin-dir "$PWD/.build/bin" --no-path-update
+bash ./agent-dlp.sh status --protocol-probe
+```
+
+Check for **`State READY`** and **`Functional DLP health pass`**. The first describes the running stack. The second verifies masking and restoration with a separate synthetic provider on loopback. Protection applies to mapped traffic routed through the proxy. [If either check fails](docs/guides/getting-started.md#first-run-problems), resolve it before launching an agent.
+
+To finish the trial, run `bash ./agent-dlp.sh stop`. To keep using the stack, add the launchers to this shell from the same directory.
+
+```bash
+export PATH="$PWD/.build/bin:$PATH"
+```
+
+## Run a coding agent
+
+With a supported agent already installed and configured for its commercial API-key endpoint, launch it from your project directory:
+
+```bash
+agent-dlp run codex   # or: agent-dlp run claude / agent-dlp run opencode
+agent-dlp stats --watch
+agent-dlp stats --export eval-run.json
+agent-dlp stop --save-stats eval-run-final.json
+```
+
+For workload evaluation, enable per-flow metadata logging with `--event-log` (writing `logs/dlp-events.jsonl`) and summarize runs offline via `python -m benchmarks.eval_report logs/dlp-events.jsonl --stats eval-run-final.json`.
+
+For a single coding session, see [offline session analysis](docs/guides/session-analysis.md) for scoped proxy summaries, repeated failures and duplicate reads from optional tool replay.
+
+See [getting started](docs/guides/getting-started.md) for mode selection, recovery and removal. Finish active agent sessions before stopping or restarting the stack.
+
 ## See it work
 
 After installation, try the standalone scanner with synthetic input. No provider credentials or running proxy are required.
@@ -29,32 +65,6 @@ For supported coding agents, opt-in native runtime hooks (`agent-dlp hooks insta
 We use Agent DLP Proxy to develop this project. In one 4-hour, 28-minute Codex session, Headroom processed **36.14 million cumulative input tokens** across 245 requests and saved **4.74 million tokens** through context compression (**13.12%**). The proxy recorded **7,863 redactions** and **zero streaming restoration fallbacks**.
 
 [Development session results](docs/qualification/development-session-results.md)
-
-## Quick start
-
-Use Bash on Linux or macOS, or Git Bash on Windows. Install [uv](https://docs.astral.sh/uv/) first. For tagged releases, [verify the source archive](docs/reference/release-verification.md) before extracting it. Run the following in the checkout root:
-
-```bash
-./install.sh --bin-dir "$PWD/.build/bin" --no-path-update
-export PATH="$PWD/.build/bin:$PATH"
-agent-dlp doctor --protocol-probe
-agent-dlp status
-```
-
-With a supported agent already installed and configured for its commercial API-key endpoint, launch it from your project directory:
-
-```bash
-agent-dlp run codex   # or: agent-dlp run claude / agent-dlp run opencode
-agent-dlp stats --watch
-agent-dlp stats --export eval-run.json
-agent-dlp stop --save-stats eval-run-final.json
-```
-
-For workload evaluation, enable per-flow metadata logging with `--event-log` (writing `logs/dlp-events.jsonl`) and summarize runs offline via `python -m benchmarks.eval_report logs/dlp-events.jsonl --stats eval-run-final.json`.
-
-For a single coding session, see [offline session analysis](docs/guides/session-analysis.md) for scoped proxy summaries, repeated failures and duplicate reads from optional tool replay.
-
-The installer provisions the selected runtimes, installs wrappers and starts the stack by default. The `doctor` probe uses an isolated synthetic provider, not a live model. See [getting started](docs/guides/getting-started.md) for prerequisites, PowerShell, manual setup, recovery and removal. Finish active agent sessions before stopping or restarting the stack.
 
 ## Compatibility
 

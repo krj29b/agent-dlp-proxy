@@ -4,47 +4,46 @@
 
 ## Installation from scratch
 
-For a tagged release, verify the archive using the [release verification guide](../reference/release-verification.md) before extraction.
+Use the [verified source tarball](../reference/release-verification.md#verify-a-tagged-release) for the managed stack. Skip the extraction step if you already have a trusted source checkout. The wheel lets Python programs import `agent_dlp`. It omits the installer, dependency locks and local probe fixtures.
 
-Use a Bash shell on Linux or macOS, or Git Bash on Windows. Install `uv` and make it available on `PATH`. The installer needs network access to download managed Python and packages. Select available loopback ports before installing if the defaults are occupied. The installer creates the environments for the selected mode, runs `python -m tests.test_dlp`, installs the wrappers and starts the stack. See the [installation and lifecycle qualification record](../qualification/p1-qualification.md) for results by platform and mode.
+| Platform | Where to run both commands |
+| --- | --- |
+| Windows | Git Bash from Git for Windows |
+| macOS | Bash (run `bash` first if your shell is zsh) |
+| Linux | Bash |
 
-```bash
-./install.sh --bin-dir "$PWD/.build/bin" --no-path-update
-export PATH="$PWD/.build/bin:$PATH"
-agent-dlp status
-```
-
-This sets PATH for the current shell. Add the dedicated wrapper directory to PATH in later sessions to keep using the commands. Running `./install.sh` with no flags uses the default wrapper directory and updates shell startup files and Windows User PATH as applicable. Use a dedicated directory per checkout. A conflicting or edited launcher blocks installation before any launcher is written.
-
-Use `--no-start` to install before starting services, or `--no-wrappers` to manage the checkout using its runtime Python. `--with-quality` installs the development tools in `.venvs/quality`.
-
-To migrate an existing checkout, rerun `./install.sh --recreate` with your usual wrapper options. Add `--with-quality` if you use the quality tools. The installer stops the managed stack, provisions fresh environments under `.venvs/` and refreshes the wrappers. Once the new installation works, the legacy `.venv`, `.headroom-venv` and `.quality-venv` directories can be retired.
-
-For a DLP-only installation, set `mode = "dlp-only"` in `agent-dlp.toml` before running the installer. This installs the Python 3.12 DLP environment. Combined and compression-only installations also install the isolated Python 3.12 Headroom environment.
-
-To install the default combined mode manually:
+Open the extracted directory in that shell. Make sure [uv](https://docs.astral.sh/uv/) is on PATH and you can download Python and packages. The default **combined** mode masks detected values before compression. For masking without Headroom, set `mode = "dlp-only"` in `agent-dlp.toml` before installation. [Compression-only disables DLP](user-guide.md#operating-modes).
 
 ```bash
-uv venv --seed --python 3.12 --python-preference only-managed .venvs/runtime
-uv venv --no-project --python 3.12 --python-preference only-managed .venvs/headroom
-
-dlp_python=.venvs/runtime/bin/python
-headroom_python=.venvs/headroom/bin/python
-if [[ -x .venvs/runtime/Scripts/python.exe ]]; then
-    dlp_python=.venvs/runtime/Scripts/python.exe
-    headroom_python=.venvs/headroom/Scripts/python.exe
-fi
-
-uv pip sync --require-hashes --only-binary :all: --strict --python "$dlp_python" constraints/dlp.txt
-uv pip install --offline --no-deps --python "$dlp_python" -e "$PWD"
-uv pip sync --require-hashes --only-binary :all: --strict --python "$headroom_python" constraints/headroom.txt
-
-"$dlp_python" -m tests.test_dlp
-bash ./install-wrappers.sh
-bash ./agent-dlp.sh start
+bash ./install.sh --bin-dir "$PWD/.build/bin" --no-path-update
+bash ./agent-dlp.sh status --protocol-probe
 ```
 
-For direct Windows PowerShell launches after installation, see the [CLI reference](../reference/cli.md#command-behavior-and-legacy-wrappers).
+Wait for the installer to finish successfully before running the second command. The installer provisions the locked environments, runs the test suite, creates checkout-local launchers and starts the services. The commands leave shell profiles, Windows User PATH and global trust stores unchanged.
+
+Look for all three lines in the default mode.
+
+| Output | Meaning |
+| --- | --- |
+| `State READY` | This checkout's services passed readiness checks. |
+| `Protection enabled on mapped routes` | Masking applies to supported requests routed through the proxy. |
+| `Functional DLP health pass` | A separate loopback fixture verified synthetic JSON and streaming traffic without a provider account. |
+
+A successful probe can coexist with a stopped stack. Check readiness separately in the same output. The probe cannot establish which traffic a real agent sends through the proxy.
+
+**Finish the trial** with `bash ./agent-dlp.sh stop`. To continue, run `export PATH="$PWD/.build/bin:$PATH"` from the checkout in each new shell, then follow the [user guide](user-guide.md#running-the-stack).
+
+## First-run problems
+
+| Symptom | Next step |
+| --- | --- |
+| Bash or uv is missing | Use the shell listed above and confirm `uv --version` works there. |
+| Download or dependency failure | Check access to the package and Python downloads. Retry the installer with the same arguments and keep hash verification enabled. |
+| Wrapper conflict | Choose an empty checkout-specific directory or [review ownership](#remove-an-installation). |
+| State differs from `READY` | Check the reported component and [port settings](../reference/configuration.md). Combined mode uses loopback ports 8080 and 8781?8783 by default. |
+| Probe fails or is skipped | Run `bash ./agent-dlp.sh doctor --protocol-probe` and check [stage diagnostics](troubleshooting.md#doctor-and-synthetic-protocol-probe). Compression-only reports DLP health as inapplicable. |
+
+See [manual setup and wrapper options](user-guide.md#advanced-installation) for custom installations or migration. The [first-run measurements](../qualification/first-run.md) describe what CI has verified.
 
 ## Check readiness, recover, or remove the installation
 

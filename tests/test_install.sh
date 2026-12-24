@@ -74,7 +74,18 @@ print(json.dumps(report))
 uname -sm
 uv --version
 expect_exit 3 bash ./agent-dlp.sh status
-bash install.sh --bin-dir "$wrapper_dir" --no-path-update
+started=$SECONDS
+bash ./install.sh --bin-dir "$wrapper_dir" --no-path-update
+installed=$SECONDS
+if [[ "$mode" == combined ]]; then
+    # Match the first-run guide before any PATH change can select another checkout.
+    bash ./agent-dlp.sh status --protocol-probe | tee "$fixture/first-probe.txt"
+    grep -Eq '^State READY[[:space:]]*$' "$fixture/first-probe.txt"
+    grep -Eq '^Protection enabled on mapped routes[[:space:]]*$' "$fixture/first-probe.txt"
+    grep -Fq 'Functional DLP health pass (isolated synthetic probe, combined,' "$fixture/first-probe.txt"
+    printf 'First run combined install_seconds=%d through_probe_seconds=%d\n' \
+        "$((installed - started))" "$((SECONDS - started))"
+fi
 export PATH="$wrapper_dir:$PATH"
 "$python" --version
 if [[ "$mode" != dlp-only ]]; then
