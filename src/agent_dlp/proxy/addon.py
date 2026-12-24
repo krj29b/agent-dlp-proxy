@@ -182,7 +182,7 @@ class DLP:
                 event_log=self._resolve_event_log_path(config),
             )
             scanner = Scanner(policy)
-            scanner.sanitize({"text": "Przykładowe zdanie. Sample sentence."}, commit=False)
+            scanner.evaluate_text("Przykładowe zdanie. Sample sentence.")
             scanner.clear_vault()
             scanner.reset_metrics()
             self.stats.reset(policy=policy, scanner=scanner, resources=self.resource_metrics)

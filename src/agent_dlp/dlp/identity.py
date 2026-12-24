@@ -19,9 +19,9 @@ PRIORITIES = {
     "pii": PRIO_PII, "prose": PRIO_PROSE,
 }
 # Increment when shared code changes behavior independently of individual validators.
-ENCODED_REVISION = 1
+ENCODED_REVISION = 2
 NORMALIZATION_REVISION = 1
-ALGORITHMS = {"overlap": 1, "dispatch": 1, "policy_matching": 1}
+ALGORITHMS = {"overlap": 1, "dispatch": 1, "policy_matching": 2}
 
 
 def _layer_fields(data: Mapping[str, Any], layer: str) -> dict[str, int | str]:

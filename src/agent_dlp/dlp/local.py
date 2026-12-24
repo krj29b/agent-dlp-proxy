@@ -15,6 +15,7 @@ from typing import Any, BinaryIO, Literal
 from agent_dlp.dlp.engine import (
     BudgetExceeded,
     IncompleteEvaluation,
+    PolicyBlocked,
     RequestScanTelemetry,
     Scanner,
     SensitiveJsonField,
@@ -179,7 +180,8 @@ def format_scan_report(report: ScanReport) -> str:
 
 def _decision(spans: tuple[Span, ...]) -> Decision:
     """Map resolved detection spans to a scan decision."""
-    # Evaluate all resolved spans here when policy actions are added.
+    if any(span.action == "block" for span in spans):
+        return "deny"
     return "redact" if spans else "allow"
 
 
@@ -195,7 +197,10 @@ def _report(
     end = shown[-1].start if shown else 0
     # Offset of the first character on each subsequent line. CRLF counts once.
     newlines = array("L", (match.end() for match in _NEWLINE.finditer(text, 0, end)))
-    findings = tuple(Finding(input_id, span.kind, "redact", bisect_right(newlines, span.start) + 1) for span in shown)
+    findings = tuple(
+        Finding(input_id, span.kind, span.action, bisect_right(newlines, span.start) + 1)
+        for span in shown
+    )
     return ScanReport(
         SCHEMA_VERSION, "completed", _decision(spans),
         ScanSummary(1, 0, len(spans), len(spans) > len(shown)), findings, (), detector=detector,
@@ -332,6 +337,14 @@ def _inspect_warnings(telemetry: RequestScanTelemetry, *, had_literal: bool) -> 
 
 def _inspect_failure_report(scanner: Scanner, exc: Exception, *, strict: bool, input_id: str) -> InspectReport:
     """Map an offline proxy-walker exception to a fixed-text InspectReport."""
+    if isinstance(exc, PolicyBlocked):
+        return inspect_error_report(
+            exc.reason,
+            f"{exc}.",
+            strict=strict,
+            input_id=input_id,
+            detector=scanner.detector_provenance(executed=True),
+        )
     if isinstance(exc, SensitiveJsonField):
         raw = str(exc)
         prefix = "DLP detected sensitive data in a JSON "

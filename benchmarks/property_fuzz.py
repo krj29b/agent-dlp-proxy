@@ -17,6 +17,7 @@ from agent_dlp.dlp.local import UnsupportedInputError, inspect_json_input
 from agent_dlp.dlp.policy import Policy
 from agent_dlp.dlp.sse import SSE, StreamProtocol, restore_json
 from agent_dlp.dlp.types import (
+    PRIO_BLOCK,
     PRIO_LITERAL,
     PRIO_PII,
     PRIO_POLICY,
@@ -30,8 +31,8 @@ from agent_dlp.proxy.events import REASON_EXPLANATIONS, explain_reason
 from agent_dlp.proxy.request_handler import classify_protection_failure, scan_uncommitted
 
 
-PRIORITIES = (PRIO_LITERAL, PRIO_SECRET, PRIO_POLICY, PRIO_PII, PRIO_PROSE)
-KINDS = ("LITERAL", "SECRET", "POLICY", "PII", "PROSE")
+PRIORITIES = (PRIO_LITERAL, PRIO_BLOCK, PRIO_SECRET, PRIO_POLICY, PRIO_PII, PRIO_PROSE)
+KINDS = ("LITERAL", "BLOCK", "SECRET", "POLICY", "PII", "PROSE")
 ALPHABET = "abcxyz0123 []\"'\\n_"
 SSE_DIALECTS = (
     "chat_content",
@@ -40,7 +41,7 @@ SSE_DIALECTS = (
     "responses_function_args",
     "gemini_text",
 )
-_ALLOWED_ERROR_STATUSES = frozenset({413, 422, 503})
+_ALLOWED_ERROR_STATUSES = frozenset({403, 413, 422, 503})
 
 
 class _SeededRng:
@@ -81,7 +82,8 @@ def _random_spans(rng: _SeededRng, length: int, count: int) -> list[Span]:
             start, end = end, start
         idx = rng.next_int(len(PRIORITIES))
         score = round(0.5 + (rng.next_int(51) / 100.0), 2)
-        spans.append(Span(start, end, KINDS[idx], PRIORITIES[idx], score))
+        priority = PRIORITIES[idx]
+        spans.append(Span(start, end, KINDS[idx], priority, score, action="block" if priority == PRIO_BLOCK else "redact"))
     return spans
 
 
@@ -526,20 +528,39 @@ def _check_inspect_hygiene(
     return f"{label}:marker_leaked" if any(m in serialized for m in markers) else None
 
 
+def _verify_policy_block_hygiene(
+    case_id: int,
+    block_scanner: Scanner,
+    markers: Sequence[str],
+) -> str | None:
+    term, image_b64, image_url = markers
+    payloads = (
+        {"messages": [{"role": "user", "content": f"Discussing {term}"}]},
+        {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_url}}]}]},
+        {"contents": [{"parts": [{"inlineData": {"mimeType": "image/png", "data": image_b64}}]}]},
+    )
+    payload = payloads[case_id % len(payloads)]
+    raw = json.dumps(payload).encode("utf-8")
+    if err := _check_scan_failure(block_scanner, raw, "identity", markers, "policy_or_media_block"):
+        return err
+    return _check_inspect_hygiene(block_scanner, raw.decode("utf-8"), markers, "inspect_block")
+
+
 def _verify_hygiene_case(
     case_id: int,
     default_scanner: Scanner,
     norm_scanner: Scanner,
     tight_scanner: Scanner,
+    block_scanner: Scanner,
 ) -> str | None:
     canary = f"sk-ant-fuzzcanary{case_id:06d}abcdefghijklmnopqrstuvwxyz"
     pii_canary = f"fuzz{case_id}@corp-canary.invalid"
     raw_marker = f"RAWMARKER{case_id:06d}"
     markers = (canary, pii_canary, raw_marker)
-    scenario = case_id % 6
+    scenario = case_id % 7
     if scenario == 0:
         raw = _malformed_json_bytes(case_id, canary, raw_marker)
-        scanner = norm_scanner if case_id % 12 == 0 else default_scanner
+        scanner = norm_scanner if case_id % 14 == 0 else default_scanner
         return _check_scan_failure(scanner, raw, "identity", markers, "malformed_json")
     if scenario == 1:
         raw, encoding = _compressed_hygiene_input(case_id, canary, raw_marker)
@@ -562,6 +583,9 @@ def _verify_hygiene_case(
             RuntimeError(f"{canary} {pii_canary} {raw_marker}"),
         )
         return _check_proxy_error_hygiene(exceptions[case_id % 3], markers, "direct_exception")
+    if scenario == 5:
+        block_markers = ("FuzzBlockedCodename", f"imgb64{case_id:06d}", f"https://img.example.invalid/{case_id}.png")
+        return _verify_policy_block_hygiene(case_id, block_scanner, block_markers)
     inspect_variants = (
         (default_scanner, f'{{"input": "{canary}', False),
         (default_scanner, json.dumps([canary, raw_marker]), False),
@@ -576,14 +600,16 @@ def _fuzz_error_hygiene(cases: int) -> dict[str, Any]:
     default_scanner = Scanner(Policy())
     norm_scanner = Scanner(Policy(scan_normalized_values=True))
     tight_scanner = Scanner(Policy(), max_original_bytes=32, max_request_mapping_bytes=48)
+    block_scanner = Scanner(Policy(block_terms=(("PROJECT", "FuzzBlockedCodename"),), media_images="block"))
     failures: list[dict[str, Any]] = []
     for idx in range(cases):
-        error = _verify_hygiene_case(idx, default_scanner, norm_scanner, tight_scanner)
+        error = _verify_hygiene_case(idx, default_scanner, norm_scanner, tight_scanner, block_scanner)
         if error is not None:
             failures.append({"case": idx, "error": error})
     default_scanner.clear_vault()
     norm_scanner.clear_vault()
     tight_scanner.clear_vault()
+    block_scanner.clear_vault()
     return {"cases": cases, "failures": len(failures), "sample_failures": failures[:5], "passed": not failures}
 
 

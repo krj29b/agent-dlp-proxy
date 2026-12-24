@@ -172,15 +172,27 @@ def evaluate_error(
     )
 
 
-def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[str, ...]:
-    """Scan extracted text fields and return sorted unique finding category names."""
+def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[tuple[str, ...], ReasonCode | None]:
+    """Scan extracted text fields and return unique categories plus any hard-block reason."""
     categories: set[str] = set()
+    saw_policy_block = False
+    saw_media_block = False
     budget = NormalizationBudget()
     for text in texts:
-        if text:
-            for span in scanner.detect_text(text, normalization_budget=budget):
-                categories.add(span.kind)
-    return tuple(sorted(categories))
+        if not text:
+            continue
+        for span in scanner.detect_text(text, normalization_budget=budget):
+            categories.add(span.kind)
+            if span.action == "block":
+                if span.kind == "IMAGE_MEDIA":
+                    saw_media_block = True
+                else:
+                    saw_policy_block = True
+    block_reason = (
+        ReasonCode.POLICY_BLOCKED if saw_policy_block
+        else (ReasonCode.MEDIA_BLOCKED if saw_media_block else None)
+    )
+    return tuple(sorted(categories)), block_reason
 
 
 def _finding_action(event: NormalizedEvent, *, can_block: bool, mode: HookMode) -> Literal["allow", "deny", "withhold"]:
@@ -241,20 +253,22 @@ def evaluate_event(
     if (blocked := _restricted_path_decision(cap, event, mode=mode)) is not None:
         return blocked
     try:
-        categories = _scan_texts(scanner, event.texts)
+        categories, block_reason = _scan_texts(scanner, event.texts)
     except Exception:
         return evaluate_error(adapter, event, mode=mode, reason_code=ReasonCode.SCANNER_ERROR)
     if not categories:
         return NormalizedDecision(
             HOOK_SCHEMA_VERSION, "completed", DecisionKind.ALLOW, "allow", mode, ReasonCode.NONE, (), cap.coverage,
         )
+    decision_kind = DecisionKind.DENY if block_reason is not None else DecisionKind.REDACT
+    reason_code = block_reason if block_reason is not None else ReasonCode.SENSITIVE_CONTENT
     return NormalizedDecision(
         HOOK_SCHEMA_VERSION,
         "completed",
-        DecisionKind.REDACT,
+        decision_kind,
         _finding_action(event, can_block=cap.can_block, mode=mode),
         mode,
-        ReasonCode.SENSITIVE_CONTENT,
+        reason_code,
         categories,
         cap.coverage,
     )

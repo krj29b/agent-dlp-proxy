@@ -78,5 +78,7 @@ Plant decoy credentials (canary tokens such as decoy cloud IAM keys, API tokens,
 Enable [agent-native runtime hooks](../reference/cli.md#agent-native-runtime-hooks) (`agent-dlp hooks install --runtime <runtime> --mode enforce`) to inspect prompts, tool inputs, restricted credential paths, and supported tool outputs before they leave the tool boundary:
 
 - Built-in `PreToolUse` path rules block direct reads of `.env`, private keys, `~/.ssh`, `~/.gnupg`, `~/.aws/credentials`, `~/.mitmproxy`, and `dlp-policy.toml`.
-- Enable `scan_encoded_values = true` (or `DLP_SCAN_ENCODED_VALUES=1`) in local policy when you want `agent-dlp scan`, `agent-dlp sanitize`, runtime hooks, and the proxy to inspect bounded base64/base64url/hex blobs and encoded `deny_terms`.
+- Enable `scan_encoded_values = true` (or `DLP_SCAN_ENCODED_VALUES=1`) in local policy when you want `agent-dlp scan`, `agent-dlp sanitize`, runtime hooks, and the proxy to inspect bounded base64/base64url/hex blobs and encoded `block_terms`/`deny_terms`.
+- Configure `[block_terms]` in `dlp-policy.toml` to hard-block requests containing strictly restricted terms (HTTP `403` / `policy_blocked`) rather than forwarding redacted surrounding context.
+- Set `media_images = "block"` (or `DLP_MEDIA_IMAGES=block`) in `dlp-policy.toml` to reject uninspected screenshots and inline/referenced image blocks across Anthropic, OpenAI, Gemini, and `data:image/` URIs (HTTP `403` / `media_blocked`). Non-image binary formats (such as PDFs or audio) remain outside this toggle.
 - Review or block shell tool invocations that pipe sensitive files through encoding or archival utilities (`base64`, `xxd`, `od`, `gzip`, `tar`, `curl`, or `nslookup`) using agent command allowlists and permission prompts.
