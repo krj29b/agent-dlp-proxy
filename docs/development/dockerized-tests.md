@@ -42,7 +42,7 @@ bash tests/docker/run.sh opencode /path/to/linux/opencode
 
 The integration image build may download dependencies. The test mounts the executable read-only and verifies isolation before starting the client. Each session gets a new temporary home and one synthetic file. The scripted provider uses loopback only. No account or provider key is needed.
 
-The [probe](../../tests/docker/opencode_probe.py) compares direct, DLP-only and combined runs. It checks the read result at the provider, restoration in both answers, session continuity, request count and stream completion. Two additional DLP-only runs vary when the last HTTP chunk arrives. The probe reports closes after the terminal event separately. See the [timing experiment](../qualification/evidence/2026-12-20/opencode-loopback.md#combined-mode-finding).
+The [probe](../../tests/docker/opencode_probe.py) compares direct, DLP-only and combined runs. It checks the read result at the provider, restoration in both answers, session continuity, request count and stream completion. For each protected mode, two more sessions send the last HTTP chunk immediately or after one second. The probe checks the post-terminal error count against independent error-hook observations and requires cleanup for every affected flow. See the [timing experiment](../qualification/evidence/2026-12-20/opencode-loopback.md#combined-mode-finding).
 
 ## Native command execution
 
