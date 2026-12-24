@@ -1,8 +1,12 @@
 # Release qualification evidence
 
-## Preparation for v0.12.0
+## v0.12.0 release verification
 
-See the [modular proxy results](evidence/2026-12-24/proxy-qualification.md) and [upgrade notes](upgrade-rollback.md#upgrading-from-v0110). Review CI on the frozen version bump and verify the tagged assets separately using the [release checklist](../development/release-checklist.md).
+GitHub published [v0.12.0](https://github.com/krj29b/agent-dlp-proxy/releases/tag/v0.12.0) on 2026-12-24 at `c3cf8f6772335700859ce1d99647b77a2da4c985`. The [main workflow](https://github.com/krj29b/agent-dlp-proxy/actions/runs/51493124019) and [tag workflow](https://github.com/krj29b/agent-dlp-proxy/actions/runs/51495286520) passed. See the [modular proxy results](evidence/2026-12-24/proxy-qualification.md) and [upgrade notes](upgrade-rollback.md#upgrading-from-v0110).
+
+GitHub CLI verified the public manifest against the repository, workflow, tag, commit and hosted runner requirement. Its SHA-256 digest was `b04e4d3b37dff7eb8027f205d1722d053a276268ac0917bd6a9a8ba62916c7b2`. All eight listed assets matched.
+
+On Windows, the verified source archive installed in a disposable directory with `--no-wrappers --no-start --skip-tests`. The CLI reported `0.12.0`. After sandbox timeouts and a CA directory ownership error, the DLP-only stack started with fresh account-owned state and CA directories on a separate loopback port. All three synthetic doctor protocol probes passed, status reported `READY` and stop exited successfully. This smoke check excluded live providers and combined mode.
 
 ## v0.11.0 release verification
 

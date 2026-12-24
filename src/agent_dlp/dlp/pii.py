@@ -62,6 +62,12 @@ US_EIN_PREFIXES = frozenset({
 US_ABA_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(\d{9})(?![A-Za-z0-9_])")
 US_ABA_CONTEXT = re.compile(r"(?i)\b(?:aba|routing|rtn|transit|ach|wire|bank|konto)\b")
 US_ABA_PREFIXES = frozenset({*range(13), *range(21, 33), *range(61, 73), 80})
+US_NPI_ISSUER = "80840"
+US_NPI_PATTERN = re.compile(
+    r"(?i)\b(?:npi|national[ \t]+provider[ \t]+identifier)"
+    r"(?:[ _-](?:number|no\.?))?(?!\w)['\"]?[ \t]*(?:[:=#][ \t]*)?['\"]?"
+    r"([12][0-9]{9})(?!\w|[.-][0-9])"
+)
 PL_ID_CARD_PATTERN = re.compile(r"(?<![A-Za-z0-9_])([A-Z]{3}[ -]?\d{6})(?![A-Za-z0-9_])")
 PL_ID_CARD_CONTEXT = re.compile(
     r"(?i)\b(?:dow[oó]d\w*|osobist\w*|dokument\w*|seria|id[ \t]+card|identity[ \t]+(?:card|document)|licen[cs]e)\b"
@@ -327,6 +333,15 @@ def _scan_us_eins(text: str) -> list[Span]:
     return spans
 
 
+def _scan_us_npis(text: str) -> list[Span]:
+    """CMS computes the check digit as if the issuer prefix were present."""
+    return [
+        Span(match.start(1), match.end(1), "US_NPI", PRIO_PII, 1.0)
+        for match in US_NPI_PATTERN.finditer(text)
+        if _valid_luhn(US_NPI_ISSUER + match[1])
+    ]
+
+
 def _scan_us_abas(text: str) -> list[Span]:
     if not US_ABA_CONTEXT.search(text):
         return []
@@ -470,6 +485,13 @@ DETECTORS: tuple[Detector[[str, Policy]], ...] = (
         prefilter=_DIGITS,
     ),
     Detector(
+        "us_npi", lambda text, _: _scan_us_npis(text),
+        (("us_npi", US_NPI_PATTERN),),
+        categories=("US_NPI",),
+        constants=("us_npi_issuer",),
+        prefilter=_DIGITS,
+    ),
+    Detector(
         "pl_id_card", lambda text, _: _scan_pl_id_cards(text),
         (("pl_id_card", PL_ID_CARD_PATTERN), ("pl_id_card_context", PL_ID_CARD_CONTEXT)),
         categories=("PL_ID_CARD",),
@@ -507,6 +529,7 @@ def detector_spec() -> dict[str, Any]:
         "us_itin_groups": sorted(US_ITIN_GROUPS),
         "us_ein_prefixes": sorted(US_EIN_PREFIXES),
         "us_aba_prefixes": sorted(US_ABA_PREFIXES),
+        "us_npi_issuer": US_NPI_ISSUER,
         "ignored_usernames": sorted(IGNORED_USERNAMES),
         "path_user_patterns": [[pat.pattern, int(pat.flags)] for pat in PATH_USER_PATTERNS],
         "patterns": pattern_spec(DETECTORS),
