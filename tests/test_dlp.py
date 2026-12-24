@@ -1040,6 +1040,26 @@ class LocalScannerTests(unittest.TestCase):
         self.assertFalse(clean.transformed)
         self.assertIn("unchanged, 0 match(es).", local_dlp.format_inspect_report(clean))
 
+    def test_inspect_file_keeps_paths_and_detected_values_out_of_both_channels(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "private-request-canary.json"
+            payload = json.dumps({"input": self.SECRET})
+            for content, expected in ((payload, 0), (payload[:-1], 3)):
+                source.write_text(content, encoding="utf-8")
+                for flags in ((), ("--json",)):
+                    with self.subTest(status=expected, flags=flags):
+                        status, out, err = self._invoke("inspect", str(source), *flags)
+                        self.assertEqual(status, expected)
+                        self.assertNotIn(source.name, out + err)
+                        self.assertNotIn(self.SECRET, out + err)
+                        if expected == 0:
+                            self.assertIn("[REDACTED_SECRET_", out)
+                        elif flags:
+                            self.assertEqual(json.loads(out)["errors"][0]["code"], "invalid_json")
+                        else:
+                            self.assertTrue(err)
+                            self.assertEqual(out, "")
+
     def test_inspect_rejects_oversize_symlink_invalid_json_and_budget_errors(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

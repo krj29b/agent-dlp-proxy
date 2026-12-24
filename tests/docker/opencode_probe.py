@@ -160,8 +160,9 @@ def main() -> None:
     exercise(None)
     exercise(Mode.DLP_ONLY)
     exercise(Mode.COMBINED)
-    exercise(Mode.DLP_ONLY, 0)
-    exercise(Mode.DLP_ONLY, 1)
+    for mode in (Mode.DLP_ONLY, Mode.COMBINED):
+        exercise(mode, 0)
+        exercise(mode, 1)
     print("OpenCode loopback checks passed")
 
 
