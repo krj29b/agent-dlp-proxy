@@ -8,10 +8,10 @@ From a fresh, disposable checkout of the candidate, run one smoke command per ch
 
 ```bash
 git rev-parse HEAD
-bash test_install.sh dlp-only
+bash tests/test_install.sh dlp-only
 # In separate fresh checkouts:
-bash test_install.sh combined
-bash test_install.sh compression-only
+bash tests/test_install.sh combined
+bash tests/test_install.sh compression-only
 ```
 
 The test uses an empty managed Python directory, disables uv's package cache and config discovery, and installs wrappers into a checkout-local directory with a space in its name. It uses test CA and state directories, ports `28080` and `28781–28783` on loopback, and synthetic JSON and SSE traffic. Leave these ports free. The script prints OS and runtime versions, integer exit codes for unexpected failures, readiness and protection status, and the diagnostic reports. CI retains the live command output under the `Clean install` jobs.

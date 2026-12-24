@@ -20,7 +20,7 @@ For the CLI, 0 indicates command success, 1 an operational failure, 2 invalid us
 
 Use this procedure for releases built with the provenance workflow. The historical `v0.2.0` qualification record predates it. The source tarball contains the CLI, installer, dependency locks and tests. The wheel contains the importable `agent_dlp` package (including `agent_dlp.dlp`). Each release also includes inventories, license reports and CycloneDX SBOMs for the two Linux runtime profiles.
 
-In Bash, set `TAG` to the desired release tag and `EXPECTED_COMMIT` to the full commit SHA from the reviewed release revision. Use an empty directory and a recent authenticated GitHub CLI. Fetching the tag and peeling it to a commit works with both annotated and lightweight tags. For a maintainer-signed annotated tag, also run `git --git-dir=source.git verify-tag "$TAG"` with the maintainer's trusted public key.
+In Bash, set `TAG` to the desired release tag and `EXPECTED_COMMIT` to the full commit SHA from the reviewed release revision. Use an empty directory with Git, tar and a recent authenticated GitHub CLI. The checksum step uses `sha256sum` on Linux and Git Bash, or `shasum` on macOS. Fetching the tag and peeling it to a commit works with both annotated and lightweight tags. For a maintainer-signed annotated tag, also run `git --git-dir=source.git verify-tag "$TAG"` with the maintainer's trusted public key.
 
 ```bash
 set -euo pipefail
@@ -36,17 +36,17 @@ policy=(--repo "$repo" --signer-workflow "$repo/.github/workflows/ci.yml"
         --source-ref "refs/tags/$TAG" --source-digest "$EXPECTED_COMMIT"
         --deny-self-hosted-runners)
 gh attestation verify SHA256SUMS "${policy[@]}"
-sha256sum --check SHA256SUMS
+if [[ "$OSTYPE" == darwin* ]]; then shasum -a 256 -c SHA256SUMS; else sha256sum --check SHA256SUMS; fi
 ```
 
-The first check authenticates the manifest against the repository, workflow, tag and reviewed commit. The checksum check then covers every listed file. On macOS, use `shasum -a 256 -c SHA256SUMS`. You can also pass an individual asset to the same `gh attestation verify` command.
+The first check authenticates the manifest against the repository, workflow, tag and reviewed commit. The checksum check then covers every listed file. You can also pass an individual asset to the same `gh attestation verify` command.
 
 For offline verification, obtain the trusted roots on a trusted connected machine with `gh attestation trusted-root > trusted_root.jsonl`. Transfer those roots, the release assets, and the independently checked tag and commit to the offline machine. With the same `policy` array, verify the bundled signature before using the manifest. [GitHub CLI verification options](https://cli.github.com/manual/gh_attestation_verify)
 
 ```bash
 gh attestation verify SHA256SUMS "${policy[@]}" \
   --bundle provenance.sigstore.json --custom-trusted-root /trusted/path/trusted_root.jsonl
-sha256sum --check SHA256SUMS
+if [[ "$OSTYPE" == darwin* ]]; then shasum -a 256 -c SHA256SUMS; else sha256sum --check SHA256SUMS; fi
 ```
 
 After both checks pass, extract the source archive into a writable directory and run the installer. Dependency installation uses the hashes in the archive's lockfiles.
@@ -54,8 +54,9 @@ After both checks pass, extract the source archive into a writable directory and
 ```bash
 tar -xzf "agent-dlp-proxy-${TAG#v}.tar.gz"
 cd "agent-dlp-proxy-${TAG#v}"
-bash install.sh
 ```
+
+Follow the [two-command first run](../guides/getting-started.md#installation-from-scratch) in that directory. The wheel alone cannot provision the managed proxy or run its local protocol probe.
 
 ## Reproduce the build
 
