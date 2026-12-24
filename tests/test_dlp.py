@@ -14,6 +14,7 @@ from itertools import groupby
 import json
 import os
 from pathlib import Path
+import re
 from runpy import run_path
 from shutil import copyfile, which
 import stat
@@ -5437,8 +5438,9 @@ class CodeFirstScannerTests(unittest.TestCase):
         self.scanner.sanitize({"text": payload})
         self.assertLess(time.perf_counter() - started, 1.0)
 
-    def test_clean_code_corpus_zero_false_positives(self):
-        corpus_files = [
+    @staticmethod
+    def _clean_code_files() -> list[Path]:
+        return [
             *sorted((ROOT / "src" / "agent_dlp" / "proxy").glob("*.py")),
             *sorted((ROOT / "src" / "agent_dlp" / "stack").glob("*.py")),
             ROOT / "scripts" / "quality_gate.py",
@@ -5446,13 +5448,73 @@ class CodeFirstScannerTests(unittest.TestCase):
             ROOT / "README.md",
             *sorted((ROOT / "src" / "agent_dlp" / "dlp").glob("*.py")),
         ]
-        for path in corpus_files:
+
+    def test_clean_code_corpus_zero_false_positives(self) -> None:
+        for path in self._clean_code_files():
             with self.subTest(file=path.name):
                 text = path.read_text(encoding="utf-8")
                 masked, mapping = self.scanner.sanitize({"text": text})
                 self.assertFalse(mapping, f"False positives in {path.name}")
                 self.assertFalse(Scanner(Policy(scan_normalized_values=True)).detect_text(text), path.name)
                 self.assertEqual(masked["text"], text)
+
+    def test_identifier_profile_tradeoffs(self) -> None:
+        """F08 study only. Keep experimental rules out of the detector registry."""
+        candidates = {
+            "PASSPORT": re.compile(r"(?i:\bpassport(?: number)?)[ \t]*[:=][ \t]*([A-Z][0-9]{8})\b"),
+            "MRN": re.compile(r"(?i:\b(?:mrn|medical record number))[ \t]*[:=][ \t]*(H-[0-9]{6})\b"),
+            "CUI": re.compile(r"(?m)^[ \t]*(CUI)[ \t]*\r?$"),
+        }
+        cases = [
+            ("code", "NPI=⟦US_NPI:1234567893⟧"),
+            ("prose", "Provider NPI: ⟦US_NPI:2345678900⟧."),
+            ("code", "passport=⟦PASSPORT:A12345678⟧"),
+            ("prose", "US passport number: ⟦PASSPORT:B23456789⟧."),
+            ("prose", "Passport no. ⟦PASSPORT:C34567890⟧"),
+            ("code", "mrn=⟦MRN:H-123456⟧"),
+            ("prose", "Medical record number: ⟦MRN:H-234567⟧."),
+            ("prose", "Hospital chart ID: ⟦MRN:H-345678⟧"),
+            ("code", 'document = """\n⟦CUI:CUI⟧\nSynthetic report\n"""'),
+            ("prose", "⟦CUI:CUI⟧\r\nSynthetic memo"),
+            ("prose", "⟦CUI:CUI⟧//EXAMPLE\nSynthetic marked memo"),
+            ("clean", "NPI=1234567894  # invalid checksum"),
+            ("clean", "passport=A12345678  # build target alias"),
+            ("clean", "mrn=H-123456  # maintenance request number"),
+            ("clean", "enum UiMode {\n    GUI,\n    CUI\n}"),
+            ("clean", "passport_count = mrn_count = CUI_COUNT = 0"),
+            ("prose", "The passport, MRN and CUI examples are placeholders."),
+        ]
+        self.assertEqual(sum(format_ == "clean" for format_, _ in cases), 5)
+        totals = self._profile_counts(candidates, cases)
+        self.assertEqual(totals["US_NPI"], Counter(tp=2))
+        for kind, pattern in candidates.items():
+            with self.subTest(candidate=kind):
+                self.assertEqual(totals[kind], Counter(tp=2, fp=1, fn=1, clean_hits=1))
+                for path in self._clean_code_files():
+                    self.assertFalse(pattern.search(path.read_text(encoding="utf-8")), path.name)
+                start = time.perf_counter()
+                for label in ("passport", "MRN", "CUI"):
+                    self.assertFalse(pattern.search(label + " " * 100_000 + ":invalid"))
+                self.assertLess(time.perf_counter() - start, 1.0)
+
+    def _profile_counts(
+        self, candidates: dict[str, re.Pattern[str]], cases: list[tuple[str, str]],
+    ) -> dict[str, Counter[str]]:
+        totals: dict[str, Counter[str]] = {}
+        for index, (format_, marked) in enumerate(cases):
+            case = accuracy.fixture(str(index), format_, marked)
+            predicted = [
+                accuracy.Annotation(span.start, span.end, span.kind)
+                for span in self.scanner.detect_text(case.text) if span.kind == "US_NPI"
+            ]
+            for kind, pattern in candidates.items():
+                predicted.extend(accuracy.Annotation(*m.span(1), kind) for m in pattern.finditer(case.text))
+            for kind, counts in accuracy.score_spans(case.expected, predicted, overlap=False).items():
+                total = totals.setdefault(kind, Counter())
+                total.update(tp=counts.tp, fp=counts.fp, fn=counts.fn)
+                if format_ == "clean" and counts.fp:
+                    total["clean_hits"] += 1
+        return totals
 
     def test_custom_toml_policy_deny_domains_and_allow_terms(self):
         toml_text = (
