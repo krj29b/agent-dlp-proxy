@@ -111,6 +111,7 @@ def check_transport(services: fixture.RunningStack) -> None:
     errors = [event for event in services.events() if event["phase"] == "error"]
     require(len(errors) == transport["flow_errors"], "Unaccounted transport error")
     require(all(e["terminal"] and not e["active"] for e in errors), "Incomplete flow cleanup")
+    require(transport["disconnect_after_terminal"] == len(errors), "Post-terminal count mismatch")
     print(f"post-terminal errors={len(errors)}", flush=True)
 
 

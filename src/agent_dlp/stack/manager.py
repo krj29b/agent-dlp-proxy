@@ -1121,6 +1121,7 @@ def _project_transport(transport: Mapping[str, Any]) -> dict[str, Any]:
         "response_framing": _counter_map(transport.get("response_framing", {})),
         "flow_errors": _project_stat(transport.get("flow_errors", 0), int),
         "disconnect_before_terminal": _project_stat(transport.get("disconnect_before_terminal", 0), int),
+        "disconnect_after_terminal": _project_stat(transport.get("disconnect_after_terminal", 0), int),
     }
 
 
@@ -1266,8 +1267,9 @@ def _format_transport(transport: Mapping[str, Any]) -> str | None:
         parts.append(f"framing {framing}")
     errors = transport.get("flow_errors", 0)
     incomplete = transport.get("disconnect_before_terminal", 0)
-    if errors or incomplete:
-        parts.append(f"errors {errors} ({incomplete} before terminal)")
+    after = transport.get("disconnect_after_terminal", 0)
+    if errors or incomplete or after:
+        parts.append(f"errors {errors} ({incomplete} before terminal, {after} after terminal)")
     return f"Transport: {' | '.join(parts)}" if parts else None
 
 
