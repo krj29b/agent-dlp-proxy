@@ -123,7 +123,7 @@ from agent_dlp.stack import stats as stack_stats
 from agent_dlp.stack import stats_render as stack_stats_render
 from agent_dlp.stack.state import Phase, StackState, StateError, read_state, write_state
 from agent_dlp.stack.stats import format_dlp_stats, format_headroom_stats
-from benchmarks import accuracy, conformance, eval_report
+from benchmarks import accuracy, conformance, eval_report, leak_corpus
 from tests.test_codex_completions import CodexCompletionTests
 from tests.test_session_analysis import SessionAnalysisTests
 from benchmarks.corpus import build_corpus, corpus_manifest
@@ -8322,6 +8322,66 @@ class DetectorIdentityTests(unittest.TestCase):
             self.assertNotIn("models", detector_provenance().to_dict())
 
 
+class LeakCorpusTests(unittest.TestCase):
+    def test_nothing_leaks_except_known_gaps(self) -> None:
+        report = leak_corpus.run_leak_corpus()
+        self.assertEqual(report.leaks, ())
+        self.assertEqual(report.outdated_gaps, ())
+        self.assertEqual(report.broken_round_trips, ())
+        self.assertEqual(report.false_positives, ())
+        self.assertTrue(report.passed)
+        self.assertGreater(min(report.checks_by_section.values()), 0)
+
+    def test_corpus_is_deterministic_with_unique_names(self) -> None:
+        corpus = leak_corpus.load_corpus()
+        self.assertEqual(corpus, leak_corpus.load_corpus())
+        names = [case.name for case in (*corpus.text_cases, *(case for case, _ in corpus.argument_cases))]
+        self.assertEqual(len(set(names)), len(names))
+        for case in corpus.text_cases:
+            self.assertTrue(any(fragment in case.text for fragment in case.fragments), case.name)
+            self.assertNotIn("{v}", case.text, case.name)
+
+    def test_partly_masked_value_counts_as_a_leak(self) -> None:
+        fragments = leak_corpus.fragments_of("Tr0ub4dorZeta9")
+        for text, expected in (
+            ("password=[REDACTED_SECRET_1]", False),
+            ("password=[REDACTED_SECRET_1]orZeta9", True),
+            ("password=Tr0ub4[REDACTED_SECRET_1]", True),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(leak_corpus.leaks({"messages": [{"content": text}]}, fragments), expected)
+
+    def test_new_leaks_and_outdated_gaps_fail_without_exposing_values(self) -> None:
+        value = "Tr0ub4dorZeta9"
+        fragments = leak_corpus.fragments_of(value)
+        corpus = replace(
+            leak_corpus.load_corpus(),
+            text_cases=(
+                leak_corpus.LeakCase("singles/open/text", f"remember {value} please", fragments),
+                leak_corpus.LeakCase("singles/closed/text", f"host=db password={value} port=1", fragments),
+            ),
+            argument_cases=(), replay_values=(), clean=(("masked", f"password={value}"),),
+            known_gaps=(leak_corpus.KnownGap(("singles/closed/*@message", "singles/absent/*@*"), "fixture"),),
+        )
+        report = leak_corpus.run_leak_corpus(corpus)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.leaks, tuple(f"singles/open/text@{route}" for route in leak_corpus.ROUTES))
+        self.assertEqual(report.outdated_gaps, ("singles/closed/*@message", "singles/absent/*@*"))
+        self.assertIn("clean/masked@message", report.false_positives)
+        output = StringIO()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(leak_corpus, "load_corpus", return_value=corpus),
+            redirect_stdout(output),
+        ):
+            path = Path(directory) / "nested" / "report.json"
+            self.assertEqual(leak_corpus.main(["--output", str(path)]), 1)
+            self.assertEqual(leak_corpus.main(["--list-gaps"]), 0)
+            written = path.read_text(encoding="utf-8")
+        self.assertIn("singles/open/text@message", written)
+        self.assertNotIn(value, written + output.getvalue())
+
+
 class DetectorConformanceTests(unittest.TestCase):
     def test_registry_order_and_conformance_coverage(self) -> None:
         from agent_dlp.dlp import pii, secrets
@@ -11010,7 +11070,7 @@ def main(argv: list[str] | None = None) -> int:
         classes.extend((
             AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
             CodeFirstScannerTests, CredentialCoverageTests, NormalizationTests, EncodedScanningTests, PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests,
-            TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, DetectorIdentityTests, DetectorConformanceTests,
+            TokenMetricTests, CodingFidelityTests, DetectorAccuracyTests, DetectorIdentityTests, DetectorConformanceTests, LeakCorpusTests,
             QualityGateTests, RepositoryToolTests,
             SessionReportTests, SkillPackageTests, EvalReportTests, SessionAnalysisTests, CodexCompletionTests,
             RuntimeHooksTests,
