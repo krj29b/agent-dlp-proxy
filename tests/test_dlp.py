@@ -5523,6 +5523,10 @@ class CodeFirstScannerTests(unittest.TestCase):
             ("Employer ID (EIN): 12-3456789", "12-3456789", "US_EIN"),
             ("ABA: 021000021", "021000021", "US_ABA_ROUTING"),
             ("Bank routing 121000358", "121000358", "US_ABA_ROUTING"),
+            ("NPI: 1234567893", "1234567893", "US_NPI"),
+            ('"npi_number": "2345678900"', "2345678900", "US_NPI"),
+            ("National Provider Identifier #1234567893", "1234567893", "US_NPI"),
+            ("npi No. 2345678900", "2345678900", "US_NPI"),
             ("Dowód osobisty: ABA300000", "ABA300000", "PL_ID_CARD"),
             ("Dokument: ABA 300000", "ABA 300000", "PL_ID_CARD"),
         ]
@@ -5542,6 +5546,11 @@ class CodeFirstScannerTests(unittest.TestCase):
             "ticket 12-3456789 build_12-3456789_ok",
             "ABA: 991000021 ABA: 021000022",
             "nanoseconds=021000021 count=121000358",
+            "NPI: 1234567894 NPI: 3234567899",
+            "NPI: 12345678930 NPI: 1234567893_rev NPI: 1234567893.0",
+            "const npiEnabled = true; const epoch = 1234567893;",
+            "provider_npi_count=1234567893 NPI\n1234567893",
+            "NPI1234567893 NPI: \uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18\uff19\uff13",
             "Dowód osobisty: ABC123456",
             "code ABA300000 jira ABA-300000 id_ABA300000_rev",
         ]
@@ -5550,6 +5559,17 @@ class CodeFirstScannerTests(unittest.TestCase):
                 masked, mapping = self.scanner.sanitize({"text": sample})
                 self.assertEqual(mapping, {}, f"Unexpected redaction for: {sample}")
                 self.assertEqual(masked["text"], sample)
+
+    def test_npi_check_digit_and_label_scope(self) -> None:
+        for stem, check in (("123456789", 3), ("234567890", 0)):
+            for digit in range(10):
+                number = f"{stem}{digit}"
+                with self.subTest(prefix=stem[0], digit=digit):
+                    sample = {"text": f"NPI={number}", "unrelated": f"epoch={number}"}
+                    masked, mapping = self.scanner.sanitize(sample)
+                    self.assertEqual(list(mapping.values()), [number] if digit == check else [])
+                    self.assertEqual(masked["unrelated"], sample["unrelated"])
+                    self.assertEqual(restore_json(masked, mapping), sample)
 
     def test_redos_and_large_payload_latency_budget(self) -> None:
         adversarial = [
@@ -5567,6 +5587,7 @@ class CodeFirstScannerTests(unittest.TestCase):
             ("dp.st." + ("A" * 30) + " ") * 2_000,
             "EIN: " + ("12-" * 20_000),
             "ABA: " + ("02100002" * 15_000),
+            "NPI" + (" " * 100_000) + "1234567894",
             "Dowód osobisty: " + ("ABA " * 20_000),
             json.dumps([{"line": f"item_{i}", "val": i} for i in range(12_000)]),
         ]
@@ -7434,11 +7455,11 @@ class DetectorIdentityTests(unittest.TestCase):
         from agent_dlp.dlp.identity import aggregate, detector_identity, inventory
 
         identity = detector_identity()
-        self.assertEqual(detector_set_digest(), "0d2a2233c7798fd8576e94980dd4a5087871843f4799b35d48b0fe2511bdefa9")
+        self.assertEqual(detector_set_digest(), "7caf943acb5b4f27c99ef49957a62e798974624d9249d3fac04a9945371ca445")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "211edff418f8829667464fdcb3406979158774c839771ce0e0aedda9c67782c6")
-        self.assertEqual(identity.detector_count, 20)
+        self.assertEqual(golden.detector_digest, "ce4eef1cb1ff2603ad056fd1cdb009eb4ceab519fb12e7cbb3b826334b706f51")
+        self.assertEqual(identity.detector_count, 21)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)
         self.assertNotEqual(identity.implementation_digest, swapped.implementation_digest)
@@ -7593,7 +7614,7 @@ class DetectorConformanceTests(unittest.TestCase):
         )
         self.assertEqual(
             [rule.id for rule in pii.DETECTORS],
-            ["ipv4", "ipv6", "email", "iban", "cc", "pesel", "nip", "us_ssn", "us_ein", "us_aba", "pl_id_card", "phone", "polish_org", "path_user"],
+            ["ipv4", "ipv6", "email", "iban", "cc", "pesel", "nip", "us_ssn", "us_ein", "us_aba", "us_npi", "pl_id_card", "phone", "polish_org", "path_user"],
         )
         cases = conformance.load_conformance_cases()
         positives = [case.text for case in cases if case.spans]

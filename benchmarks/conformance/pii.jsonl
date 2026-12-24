@@ -30,3 +30,6 @@
 {"id": "pii.username_linux", "input": "cd \"/home/fixture_dev/src\"", "expect": {"decision": "redact", "categories": ["USERNAME"], "spans": [{"start": 10, "end": 21, "category": "USERNAME"}], "sanitized_template": "cd \"/home/[REDACTED:USERNAME]/src\""}}
 {"id": "pii.username_windows", "input": "Opened D:\\Users\\dev_fixture\\src", "expect": {"decision": "redact", "categories": ["USERNAME"], "spans": [{"start": 16, "end": 27, "category": "USERNAME"}], "sanitized_template": "Opened D:\\Users\\[REDACTED:USERNAME]\\src"}}
 {"id": "pii.username_ignored_system", "input": "cd /home/runner/src", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "pii.us_npi_label", "input": "NPI: 1234567893", "expect": {"decision": "redact", "categories": ["US_NPI"], "spans": [{"start": 5, "end": 15, "category": "US_NPI"}], "sanitized_template": "NPI: [REDACTED:US_NPI]"}}
+{"id": "pii.us_npi_checksum", "input": "NPI: 1234567894", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_npi_log", "input": "npi_enabled=true timestamp=1234567893", "expect": {"decision": "allow", "categories": [], "spans": []}}
