@@ -46,6 +46,7 @@
 | src/agent_dlp/cli.py | CLI interface |
 | tests/test_dlp.py, tests/test_integration.py, tests/test_install.sh | Unit, protocol integration, and installer tests |
 | tests/docker/ | [Dockerized Linux parity, hermetic E2E, and opt-in prose tests](dockerized-tests.md) |
+| install.sh, install-wrappers.sh, scripts/installation.py | Environment receipts, launcher templates and [safe removal](../guides/getting-started.md#remove-an-installation) |
 | scripts/repo_map.py, scripts/select_tests.py | Symbol locations and test planning |
 | scripts/quality_gate.py | Full local quality gate |
 | benchmarks/ | Accuracy, fidelity and performance |

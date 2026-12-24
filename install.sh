@@ -120,10 +120,16 @@ ensure_venv() {
     local env_dir="$1"
     local py_ver="$2"
     shift 2
+    local created=0
+    if [[ ! -e "$env_dir" && ! -L "$env_dir" ]]; then created=1; fi
     if [[ "$recreate" -eq 1 ]]; then
+        created=1
         uv venv "$@" --clear --python "$py_ver" --python-preference only-managed "$env_dir"
     elif ! venv_python "$env_dir" >/dev/null 2>&1; then
         uv venv "$@" --python "$py_ver" --python-preference only-managed "$env_dir"
+    fi
+    if [[ "$created" -eq 1 ]]; then
+        "$(venv_python "$env_dir")" -IS "$stack_dir/scripts/installation.py" record "${env_dir##*/}"
     fi
 }
 

@@ -14,7 +14,7 @@ export PATH="$PWD/.build/bin:$PATH"
 agent-dlp status
 ```
 
-This sets PATH for the current shell. Add the dedicated wrapper directory to PATH in later sessions to keep using the commands. Running `./install.sh` with no flags uses the default wrapper directory and updates shell startup files and Windows User PATH as applicable. Reserve the wrapper directory for this checkout because installation rewrites the wrapper filenames.
+This sets PATH for the current shell. Add the dedicated wrapper directory to PATH in later sessions to keep using the commands. Running `./install.sh` with no flags uses the default wrapper directory and updates shell startup files and Windows User PATH as applicable. Use a dedicated directory per checkout. A conflicting or edited launcher blocks installation before any launcher is written.
 
 Use `--no-start` to install before starting services, or `--no-wrappers` to manage the checkout using its runtime Python. `--with-quality` installs the development tools in `.venvs/quality`.
 
@@ -52,7 +52,25 @@ Run `agent-dlp doctor` to check prerequisites and policy. Run `agent-dlp status 
 
 To rebuild an environment on the same revision, finish active sessions and run `./install.sh --recreate --no-start --no-wrappers`. If the checkout has a process registry, the installer stops the tracked services first and aborts if it cannot verify shutdown. Run `agent-dlp doctor`, then `agent-dlp start` and `agent-dlp status`. When changing revisions, follow the [upgrade and rollback procedure](../qualification/upgrade-rollback.md).
 
-Removal is manual. Stop the stack with `agent-dlp stop` and check for `STOPPED`. Remove only the wrappers installed for this checkout, including the corresponding `.cmd` files on Windows. Remove PATH entries you added exclusively for those wrappers. With the stack stopped, you can remove the checkout's `.venvs/runtime`, `.venvs/headroom` and `.venvs/quality` directories. Keep your configuration, policy, route files and any logs you want to retain. The default CA directory may be shared with other mitmproxy installations. Handle any trust-store entries you added for this project separately.
+### Remove an installation
+
+Finish active sessions and run the following from the original checkout. Substitute the original wrapper directory, or omit `--bin-dir` to use `BIN_DIR` or its default `~/bin`. Run stop and status through the checkout so another installation on PATH cannot select the wrong stack.
+
+```bash
+bash ./agent-dlp.sh stop
+bash ./agent-dlp.sh status
+# Confirm STOPPED before continuing.
+bash ./install-wrappers.sh --bin-dir "$PWD/.build/bin" --preview-removal
+bash ./install-wrappers.sh --bin-dir "$PWD/.build/bin" --remove-wrappers
+```
+
+Preview is read-only. Removal checks again, removes only matching Bash and Windows launchers and succeeds if they are already absent. Both operations refuse while the checkout has a process registry. Only the existing stack manager handles shutdown. For incomplete installations without runtime Python, set `AGENT_DLP_INSTALL_PYTHON` to the absolute path of a trusted Python 3.12+ executable.
+
+The installer compares each fixed launcher name with the complete script it would generate for this checkout. A mismatch, linked file, linked directory component or Windows reparse point blocks the operation. Use the physical directory and the original checkout path. Inspect edited or older scripts before moving them aside manually. For another checkout's launchers, use that checkout or choose a separate directory. Do not edit the directory concurrently.
+
+Newly provisioned environments have a local `.agent-dlp-owner-v1` receipt containing a digest of their path, directory identity and `pyvenv.cfg`. Preview flags missing or changed receipts for manual review. Wrapper removal works independently of these receipts. The receipt cannot establish ownership of files added later, so environment cleanup stays manual.
+
+**Manual recovery and cleanup.** With the stack stopped, verify launcher targets and remove only those belonging to this checkout. Review `.venvs/runtime`, `.venvs/headroom` and `.venvs/quality` before retiring individual installer-created environments. Preserve any user files inside them. Remove only PATH entries you added exclusively for this installation. Configuration, policies, route packs, runtime hooks, logs, redirected state and certificate bundles remain untouched. The CA directory may be shared. Handle any trust-store changes separately using the [CA guidance](../security/incident-response.md).
 
 ## CA certificate
 
