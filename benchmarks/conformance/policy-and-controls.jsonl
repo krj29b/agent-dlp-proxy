@@ -17,3 +17,6 @@
 {"id": "control.clean_doc_ip_and_email", "input": "Send docs to docs@example.org on 127.0.0.1 or 192.0.2.10.", "expect": {"decision": "allow", "categories": [], "spans": []}}
 {"id": "control.clean_version", "input": "version = \"v1.2.3.4\"", "expect": {"decision": "allow", "categories": [], "spans": []}}
 {"id": "control.clean_diff", "input": "diff --git a/app.py b/app.py\n@@ -1 +1 @@\n-parts[::2]\n+parts[1::2]", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_mysql_prompt", "input": "mysql -u root -p appdb", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_cli_prose", "input": "Pass --password when connecting or --token from config.", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_iso_timestamp", "input": "2026-12-24T10:20:30:info:completed", "expect": {"decision": "allow", "categories": [], "spans": []}}

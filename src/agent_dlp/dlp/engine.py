@@ -10,6 +10,12 @@ from threading import Lock
 from time import monotonic
 from typing import Any, Literal
 
+from agent_dlp.dlp.embedded import (
+    EmbeddedJsonBudget,
+    looks_like_json_container,
+    transform_embedded_json,
+    transform_fenced_json,
+)
 from agent_dlp.dlp.encoded import (
     EncodedPolicyMatcher,
     EncodedScanBudget,
@@ -658,6 +664,7 @@ class Scanner:
         self._retired_reused = 0
         self._retired_evictions = 0
         self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str, bool, bool, bool], ...]] = OrderedDict()
+        self._plain_digests: set[bytes] = set()
         self._cache_sizes: dict[bytes, int] = {}
         self._cache_bytes = 0
         self._cache_peak_bytes = 0
@@ -847,7 +854,30 @@ class Scanner:
             incomplete_layers=incomplete_layers,
         )
 
-    def _remember(self, digest: bytes, spans: list[Span]) -> None:
+    def _unpack_cached(
+        self,
+        cached: tuple[tuple[int, int, str, bool, bool, bool], ...],
+    ) -> list[Span]:
+        return [
+            Span(
+                start, end, kind, 0,
+                encoded=encoded, normalized=normalized, action="block" if blocked else "redact",
+            )
+            for start, end, kind, encoded, normalized, blocked in cached
+        ]
+
+    def _lookup_plain_cached(self, digest: bytes) -> list[Span] | None:
+        with self.lock:
+            if digest not in self._plain_digests:
+                return None
+            cached = self.sanitize_cache.get(digest)
+            if cached is None:
+                return None
+            self._cache_hits += 1
+            self.sanitize_cache.move_to_end(digest)
+            return self._unpack_cached(cached)
+
+    def _remember(self, digest: bytes, spans: list[Span], *, plain_only: bool = False) -> None:
         compact = tuple(
             (span.start, span.end, span.kind, span.encoded, span.normalized, span.action == "block")
             for span in spans
@@ -860,10 +890,15 @@ class Scanner:
             self._cache_bytes = max(0, self._cache_bytes - previous)
         self.sanitize_cache[digest] = compact
         self.sanitize_cache.move_to_end(digest)
+        if plain_only:
+            self._plain_digests.add(digest)
+        else:
+            self._plain_digests.discard(digest)
         self._cache_sizes[digest] = size
         self._cache_bytes += size
         while len(self.sanitize_cache) > self.max_cache_entries or self._cache_bytes > self.max_cache_bytes:
             old_digest, _ = self.sanitize_cache.popitem(last=False)
+            self._plain_digests.discard(old_digest)
             self._cache_bytes = max(0, self._cache_bytes - self._cache_sizes.pop(old_digest, 0))
         self._cache_peak_bytes = max(self._cache_peak_bytes, self._cache_bytes)
 
@@ -1055,23 +1090,19 @@ class Scanner:
         normalization_budget: NormalizationBudget | None = None,
         encoded_budget: EncodedScanBudget | None = None,
         skip_encoded: bool = False,
+        precomputed_digest: bytes | None = None,
+        plain_only: bool = False,
     ) -> list[Span]:
         if skip_encoded:
             evaluation = self.evaluate_text(text, include_literals=True, skip_encoded=True)
             return list(self._require_complete(evaluation))
-        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        digest = precomputed_digest if precomputed_digest is not None else hashlib.sha256(text.encode("utf-8")).digest()
         with self.lock:
             cached = self.sanitize_cache.get(digest)
             if cached is not None:
                 self._cache_hits += 1
                 self.sanitize_cache.move_to_end(digest)
-                return [
-                    Span(
-                        start, end, kind, 0,
-                        encoded=encoded, normalized=normalized, action="block" if blocked else "redact",
-                    )
-                    for start, end, kind, encoded, normalized, blocked in cached
-                ]
+                return self._unpack_cached(cached)
             self._cache_misses += 1
         skipped_before = encoded_budget.skipped if encoded_budget is not None else 0
         evaluation = self.evaluate_text(
@@ -1081,7 +1112,7 @@ class Scanner:
         resolved = list(self._require_complete(evaluation))
         if encoded_budget is None or encoded_budget.skipped == skipped_before:
             with self.lock:
-                self._remember(digest, resolved)
+                self._remember(digest, resolved, plain_only=plain_only)
         return resolved
 
     def _check_preserved(self, text: str, key: str, field: PreservedField, limits: NormalizationBudget) -> None:
@@ -1117,6 +1148,93 @@ class Scanner:
             vault.commit(mapping)
             self._enforce_total_vault_budget(vault)
 
+    def _check_strict_string(
+        self,
+        text: str,
+        key: str,
+        depth: int,
+        limits: NormalizationBudget,
+        embedded_budget: EmbeddedJsonBudget,
+    ) -> str:
+        if key.lower() in SECRET_KEYS or not text.strip():
+            return text
+        if depth >= embedded_budget.max_depth:
+            return text
+
+        def check_preserved(value: str, parent_key: str, field: Literal["key", "number"]) -> None:
+            self._check_preserved(value, parent_key, field, limits)
+
+        def check_nested(value: str, parent_key: str, next_depth: int) -> str:
+            return self._check_strict_string(value, parent_key, next_depth, limits, embedded_budget)
+
+        result = transform_embedded_json(
+            text,
+            depth=depth,
+            budget=embedded_budget,
+            transform_value=check_nested,
+            check_preserved=check_preserved,
+        )
+        if result is None:
+            transform_fenced_json(
+                text,
+                depth=depth,
+                budget=embedded_budget,
+                transform_value=check_nested,
+                check_preserved=check_preserved,
+            )
+        return text
+
+    def _run_strict_prepass(self, payload: Any) -> None:
+        limits = NormalizationBudget()
+        embedded_budget = EmbeddedJsonBudget()
+        walk(
+            payload,
+            lambda text, key: self._check_strict_string(text, key, 0, limits, embedded_budget),
+            check_preserved=lambda t, k, f: self._check_preserved(t, k, f, limits),
+        )
+
+    def _sanitize_embedded_text(
+        self,
+        text: str,
+        *,
+        depth: int,
+        embedded_budget: EmbeddedJsonBudget,
+        sanitize_value: Callable[[str, str, int], str],
+        sanitize_plain: Callable[[str], str],
+        scan_raw: Callable[[str], list[Span]],
+        mask_span: Callable[[str, Span], str],
+    ) -> tuple[str | None, bool]:
+        if depth >= embedded_budget.max_depth:
+            return None, False
+        is_json = looks_like_json_container(text)
+        if is_json:
+            embedded = transform_embedded_json(
+                text,
+                depth=depth,
+                budget=embedded_budget,
+                secret_keys=SECRET_KEYS,
+                transform_value=sanitize_value,
+                scan_raw=scan_raw,
+                mask_span=mask_span,
+            )
+            if embedded is not None:
+                return embedded, False
+        has_fence = "```" in text
+        if has_fence:
+            fenced = transform_fenced_json(
+                text,
+                depth=depth,
+                budget=embedded_budget,
+                secret_keys=SECRET_KEYS,
+                transform_value=sanitize_value,
+                scan_raw=scan_raw,
+                mask_span=mask_span,
+                fallback_text=sanitize_plain,
+            )
+            if fenced is not None:
+                return fenced, False
+        return None, depth == 0 and not is_json and not has_fence
+
     def sanitize(
         self,
         payload: Any,
@@ -1128,8 +1246,7 @@ class Scanner:
     ) -> tuple[Any, dict[str, str]]:
         """Sanitize a JSON payload, returning (sanitized_payload, mapping)."""
         if strict:
-            limits = NormalizationBudget()
-            walk(payload, lambda text, _key: text, check_preserved=lambda t, k, f: self._check_preserved(t, k, f, limits))
+            self._run_strict_prepass(payload)
         vault = self._resolve_vault(scope)
         mapping: dict[str, str] = {}
         by_value: dict[tuple[str, str], str] = {}
@@ -1138,6 +1255,7 @@ class Scanner:
         normalization_budget = NormalizationBudget() if self.policy.scan_normalized_values else None
         normalized_placeholders: set[str] = set()
         encoded_placeholders: set[str] = set()
+        embedded_budget = EmbeddedJsonBudget()
         encoded_budget = (
             EncodedScanBudget(max_encoded_bytes=self.max_original_bytes)
             if self.policy.scan_encoded_values
@@ -1191,17 +1309,70 @@ class Scanner:
             )
             self._raise_if_blocked(spans)
 
-        def sanitize_text(text: str, key: str, *, skip_encoded: bool = False) -> str:
+        def sanitize_plain(
+            text: str,
+            *,
+            skip_encoded: bool = False,
+            precomputed_digest: bytes | None = None,
+            plain_only: bool = False,
+        ) -> str:
+            if not text.strip():
+                return text
+            spans = self._resolve_cached(
+                text,
+                encoded_budget=encoded_budget,
+                skip_encoded=skip_encoded,
+                normalization_budget=normalization_budget,
+                precomputed_digest=precomputed_digest,
+                plain_only=plain_only,
+            )
+            self._raise_if_blocked(spans)
+            return apply_with_tracking(text, spans)
+
+        def scan_raw(raw_json: str) -> list[Span]:
+            spans = self._resolve_cached(
+                raw_json,
+                encoded_budget=encoded_budget,
+                normalization_budget=normalization_budget,
+            )
+            self._raise_if_blocked(spans)
+            return spans
+
+        def mask_span(raw_json: str, span: Span) -> str:
+            placeholder = mask(span.kind, raw_json[span.start:span.end])
+            if span.normalized:
+                normalized_placeholders.add(placeholder)
+            if span.encoded:
+                encoded_placeholders.add(placeholder)
+            return placeholder
+
+        def sanitize_text(text: str, key: str, *, skip_encoded: bool = False, depth: int = 0) -> str:
             if key.lower() in SECRET_KEYS and text:
                 check_secret_key_blocks(text, skip_encoded=skip_encoded)
                 return mask("SECRET", text)
             if not text.strip():
                 return text
-            spans = self._resolve_cached(
-                text, encoded_budget=encoded_budget, skip_encoded=skip_encoded, normalization_budget=normalization_budget,
-            )
-            self._raise_if_blocked(spans)
-            return apply_with_tracking(text, spans)
+            digest: bytes | None = None
+            if not skip_encoded and depth == 0:
+                digest = hashlib.sha256(text.encode("utf-8")).digest()
+                cached_spans = self._lookup_plain_cached(digest)
+                if cached_spans is not None:
+                    self._raise_if_blocked(cached_spans)
+                    return apply_with_tracking(text, cached_spans)
+            plain_only = False
+            if not skip_encoded:
+                nested, plain_only = self._sanitize_embedded_text(
+                    text,
+                    depth=depth,
+                    embedded_budget=embedded_budget,
+                    sanitize_value=lambda val, k, d: sanitize_text(val, k, depth=d),
+                    sanitize_plain=sanitize_plain,
+                    scan_raw=scan_raw,
+                    mask_span=mask_span,
+                )
+                if nested is not None:
+                    return nested
+            return sanitize_plain(text, skip_encoded=skip_encoded, precomputed_digest=digest, plain_only=plain_only)
 
         on_dict = self._check_media_dict if self.policy.media_images == "block" else None
         try:

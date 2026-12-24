@@ -5997,6 +5997,241 @@ class CodeFirstScannerTests(unittest.TestCase):
                 self.assertEqual(out.count("'"), line.count("'"))
                 self.assertEqual(restore_json(masked, mapping), {"text": line})
 
+    def test_embedded_json_masks_secret_keys_and_preserves_formatting(self) -> None:
+        raw_compact = '{"output":"{\\"password\\":\\"s3cr3t\\"}"}'
+        payload = json.loads(raw_compact)
+        masked, mapping = self.scanner.sanitize(payload)
+        self.assertEqual(list(mapping.values()), ["s3cr3t"])
+        self.assertNotIn("s3cr3t", masked["output"])
+        self.assertIn("[REDACTED_SECRET_", masked["output"])
+        self.assertEqual(restore_json(masked, mapping), payload)
+
+        pretty_clean = '{\n  "service": "worker",\n  "retries": 3,\n  "enabled": true\n}'
+        clean_masked, clean_mapping = self.scanner.sanitize({"output": pretty_clean})
+        self.assertEqual(clean_mapping, {})
+        self.assertEqual(clean_masked["output"], pretty_clean)
+
+        pretty_secret = '{\n  "host": "db.internal",\n  "password":  "s3cr3t-pw",\n  "port": 5432\n}'
+        pm, pm_map = self.scanner.sanitize({"output": pretty_secret})
+        self.assertEqual(list(pm_map.values()), ["s3cr3t-pw"])
+        self.assertIn('  "password":  "[REDACTED_SECRET_', pm["output"])
+        self.assertIn('  "port": 5432\n', pm["output"])
+        self.assertEqual(restore_json(pm, pm_map), {"output": pretty_secret})
+
+        # Compatible mode masks secret-looking embedded keys.
+        sk_tok = "sk-proj-" + "Ab12Cd34Ef56Gh78Ij90"
+        km, km_map = self.scanner.sanitize({"output": json.dumps({sk_tok: 1})})
+        self.assertEqual(list(km_map.values()), [sk_tok])
+        self.assertNotIn(sk_tok, km["output"])
+        self.assertEqual(restore_json(km, km_map), {"output": json.dumps({sk_tok: 1})})
+
+        # Hybrid walk preserves labeled raw context (US_NPI) alongside SECRET_KEYS, .pgpass, and .netrc.
+        combo = {"output": '{"npi_number":"2345678900","password":"pw"}'}
+        cm, cm_map = self.scanner.sanitize(combo)
+        self.assertEqual(set(cm_map.values()), {"2345678900", "pw"})
+        self.assertIn("[REDACTED_US_NPI_", cm["output"])
+        self.assertIn("[REDACTED_SECRET_", cm["output"])
+        self.assertEqual(restore_json(cm, cm_map), combo)
+
+        pg_payload = {"output": '{"pg":"db.invalid:5432:appdb:pguser:PgPass42"}'}
+        pgm, pgm_map = self.scanner.sanitize(pg_payload)
+        self.assertEqual(list(pgm_map.values()), ["PgPass42"])
+        self.assertEqual(restore_json(pgm, pgm_map), pg_payload)
+
+        netrc_payload = {"output": '{"cfg":"machine api.invalid login deploy password Netrc42"}'}
+        nm, nm_map = self.scanner.sanitize(netrc_payload)
+        self.assertEqual(list(nm_map.values()), ["Netrc42"])
+        self.assertEqual(restore_json(nm, nm_map), netrc_payload)
+
+    def test_fenced_json_and_nested_depth_limits(self) -> None:
+        md_secret = 'Result:\n```json\n{\n  "password": "fence-pw"\n}\n```\nDone.'
+        masked, mapping = self.scanner.sanitize({"output": md_secret})
+        self.assertEqual(list(mapping.values()), ["fence-pw"])
+        self.assertNotIn("fence-pw", masked["output"])
+        self.assertEqual(restore_json(masked, mapping), {"output": md_secret})
+
+        md_clean = 'Doc:\n```json\n{\n  "ok": true\n}\n```\nEnd.'
+        cm, cm_map = self.scanner.sanitize({"output": md_clean})
+        self.assertEqual(cm_map, {})
+        self.assertEqual(cm["output"], md_clean)
+
+        # Malformed and unclosed fences fall back to plain-text scanning.
+        pw = "fallback-pw-99"
+        md_bad = f'```json\n{{not json password="{pw}"\n```'
+        bm, bm_map = self.scanner.sanitize({"output": md_bad})
+        self.assertEqual(list(bm_map.values()), [pw])
+        self.assertEqual(restore_json(bm, bm_map), {"output": md_bad})
+
+        md_open = f'```json\npassword="{pw}"'
+        om, om_map = self.scanner.sanitize({"output": md_open})
+        self.assertEqual(list(om_map.values()), [pw])
+        self.assertEqual(restore_json(om, om_map), {"output": md_open})
+
+        # Depth 8 inspects innermost SECRET_KEYS; depth 9 falls back cleanly.
+        inner_ok = '{"password":"pw"}'
+        nested_ok = inner_ok
+        for _ in range(7):
+            nested_ok = json.dumps({"nested": nested_ok})
+        ok_masked, ok_map = self.scanner.sanitize({"output": nested_ok})
+        self.assertEqual(list(ok_map.values()), ["pw"])
+        self.assertNotIn('"pw"', ok_masked["output"])
+
+        nested_deep = inner_ok
+        for _ in range(8):
+            nested_deep = json.dumps({"nested": nested_deep})
+        deep_masked, deep_map = self.scanner.sanitize({"output": nested_deep})
+        self.assertEqual(deep_map, {})
+        self.assertIn("pw", deep_masked["output"])
+
+    def test_embedded_json_malformed_and_budgets_fail_safe(self) -> None:
+        from agent_dlp.dlp import embedded
+
+        pw = "bad-json-pw-42"
+        for sample in (
+            f'{{bad password="{pw}"',
+            f'{{"a": NaN, "password": "{pw}"}}',
+            f'{{"a": Infinity, "password": "{pw}"}}',
+            "{" + '"a":' * 70 + "1" + "}" * 70,
+            '"bare-string"',
+            "   ",
+        ):
+            with self.subTest(sample=sample[:32]):
+                masked, _ = self.scanner.sanitize({"output": sample})
+                self.assertIsInstance(masked["output"], str)
+
+        self.assertFalse(embedded.looks_like_json_container("   "))
+        self.assertFalse(embedded.looks_like_json_container("plain text"))
+        self.assertFalse(embedded.looks_like_json_container("{mismatched]"))
+        self.assertEqual(embedded.find_json_fences("```json\n{}\n```", 0), [])
+
+        budget_bytes = embedded.EmbeddedJsonBudget(max_bytes=8)
+        self.assertIsNone(embedded.transform_embedded_json('{"password":"long"}', depth=0, budget=budget_bytes))
+        budget_utf8 = embedded.EmbeddedJsonBudget(max_bytes=12)
+        self.assertIsNone(embedded.transform_embedded_json('{"k":"żółć"}', depth=0, budget=budget_utf8))
+        budget_nodes = embedded.EmbeddedJsonBudget(max_nodes=2)
+        self.assertIsNone(embedded.transform_embedded_json('{"password":"a","b":2}', depth=0, budget=budget_nodes))
+        budget_struct = embedded.EmbeddedJsonBudget(max_struct_depth=2)
+        self.assertIsNone(embedded.transform_embedded_json('{"password":{"b":{"c":1}}}', depth=0, budget=budget_struct))
+
+        fence_budget = embedded.EmbeddedJsonBudget(max_blocks=1)
+        two_fences = '```json\n{"a":1}\n```\n```json\n{"b":2}\n```'
+        self.assertEqual(embedded.find_json_fences(two_fences, 1), [(8, 16)])
+        self.assertIsNotNone(embedded.transform_fenced_json(two_fences, depth=0, budget=fence_budget))
+        self.assertIsNone(embedded.transform_fenced_json(two_fences, depth=0, budget=fence_budget))
+
+    def test_embedded_json_strict_and_block_policies(self) -> None:
+        sk_tok = "sk-proj-" + "Ab12Cd34Ef56Gh78Ij90"
+        with self.assertRaises(SensitiveJsonField):
+            self.scanner.sanitize({"output": json.dumps({sk_tok: 1})}, strict=True)
+        with self.assertRaises(SensitiveJsonField):
+            self.scanner.sanitize({"output": '{"password": 123456}'}, strict=True)
+        with self.assertRaises(SensitiveJsonField):
+            self.scanner.sanitize({"output": '```json\n{"password": 123456}\n```'}, strict=True)
+        with self.assertRaises(SensitiveJsonField):
+            self.scanner.sanitize({"output": json.dumps({"nested": '{"password": 123456}'})}, strict=True)
+        # Strict passes when embedded JSON has no sensitive keys or numeric SECRET_KEYS.
+        safe = {"output": '{"password": "secret-string"}'}
+        masked, mapping = self.scanner.sanitize(safe, strict=True)
+        self.assertEqual(list(mapping.values()), ["secret-string"])
+        self.assertEqual(restore_json(masked, mapping), safe)
+
+        block_scanner = Scanner(Policy(block_terms=(("FORBIDDEN", "ProjectObsidian"),)))
+        with self.assertRaises(PolicyBlocked):
+            block_scanner.sanitize({"output": '{"note": "ProjectObsidian"}'})
+        with self.assertRaises(PolicyBlocked):
+            block_scanner.sanitize({"output": '{"ProjectObsidian": "x"}'}, strict=True)
+
+        media_scanner = Scanner(Policy(media_images="block"))
+        with self.assertRaises(MediaBlocked):
+            media_scanner.sanitize({"output": '{"img": "data:image/png;base64,iVBORw0KGgo="}'})
+
+    def test_cli_flags_pgpass_and_netrc_detectors(self) -> None:
+        long_pw = "Fixture" + "Long42"
+        key_val = "Fixture" + "Key42"
+        tok_val = "tok_" + "abc12345"
+        pass_val = "My" + "Secret1"
+        tok_eq = "mysecret" + "value"
+        positives = [
+            ("mysql -u root -pFixturePass42 appdb", "FixturePass42"),
+            ("mariadb -p'Quoted Pass 42' appdb", "Quoted Pass 42"),
+            ('mysqldump -u admin -p"DbDump42!" store', "DbDump42!"),
+            ("sshpass -p FixtureSsh42 ssh deploy@db.invalid", "FixtureSsh42"),
+            ("sshpass -pFixtureSsh42 ssh deploy@db.invalid", "FixtureSsh42"),
+            ("redis-cli -h 10.0.0.5 -a FixtureRedis42", "FixtureRedis42"),
+            ("mongosh -u app -p FixtureMongo42", "FixtureMongo42"),
+            ("sqlcmd -S db.invalid -U sa -P FixtureSql42", "FixtureSql42"),
+            (f"tool --password={long_pw} --verbose", long_pw),
+            (f"tool --password {long_pw}", long_pw),
+            (f"tool --api-key={key_val}", key_val),
+            (f"tool --token {tok_val}", tok_val),
+            (f"tool --pass {pass_val}", pass_val),
+            (f"tool --token={tok_eq}", tok_eq),
+            ("db.invalid:5432:appdb:pguser:FixturePgPass42", "FixturePgPass42"),
+            ("*:5432:*:pguser:escaped\\:pass\\\\word", "escaped\\:pass\\\\word"),
+            ("machine api.invalid login deploy password FixtureNetrc42", "FixtureNetrc42"),
+            ("machine api.invalid\n  login deploy\n  account main\n  password FixtureNetrc42", "FixtureNetrc42"),
+            ("default\nlogin deploy\npassword 'Fixture Def 42'", "Fixture Def 42"),
+        ]
+        for text, secret in positives:
+            with self.subTest(case=text):
+                spans = scan_secrets(text)
+                matched = [text[s.start:s.end] for s in spans if s.kind == "SECRET"]
+                self.assertIn(secret, matched, f"Missed {secret!r} in {text!r}: {matched}")
+
+        negatives = [
+            "mysql -u root -p appdb",
+            "sqlcmd -S db.invalid -U sa -p lowercase",
+            "Pass --password when connecting to the database.",
+            "Provide --token carefully in production.",
+            "tool --password $DB_PASSWORD",
+            "tool --password <your_password>",
+            "tool --password changeme",
+            "tool --password --other-flag",
+            "2026-12-24T10:20:30:info:completed",
+            "12:34:56:foo:bar",
+            "db.invalid:0:appdb:pguser:FixturePgPass42",
+            "db.invalid:65536:appdb:pguser:FixturePgPass42",
+            "db.invalid:05:appdb:pguser:FixturePgPass42",
+            "db.invalid:5432:appdb:pguser:example",
+            "machine api.invalid login deploy password changeme",
+            "machine api.invalid password secret login deploy",
+        ]
+        for text in negatives:
+            with self.subTest(negative=text):
+                self.assertEqual(scan_secrets(text), [], f"False positive in {text!r}")
+
+    def test_cmp001_redos_and_inspect_embedded_json(self) -> None:
+        adversarial = [
+            "mysql " * 10_000,
+            "--password " * 10_000,
+            "a:5432:b:c:" + "x" * 50_000,
+            "machine a login b " * 5_000,
+            "```json\n" * 5_000,
+            "[" * 2_000 + "]" * 2_000,
+        ]
+        start = time.perf_counter()
+        for blob in adversarial:
+            self.scanner.sanitize({"output": blob})
+        self.assertLess(time.perf_counter() - start, 2.0)
+
+        payload = '{"output":"{\\"password\\":\\"inspect-pw-42\\"}"}'
+        exit_code, out, err = self._run_inspect_cli(["--stdin", "--json"], payload)
+        self.assertEqual(exit_code, 0, err)
+        data = json.loads(out)
+        self.assertTrue(data["transformed"])
+        self.assertFalse(data["blocked"])
+        self.assertEqual(data["categories"], {"SECRET": 1})
+        self.assertNotIn("inspect-pw-42", out)
+        self.assertIn("[REDACTED_SECRET_", data["transformed_request"]["output"])
+
+    def _run_inspect_cli(self, args: list[str], stdin_text: str) -> tuple[int, str, str]:
+        stdout = StringIO()
+        stderr = StringIO()
+        fake_stdin = SimpleNamespace(buffer=BytesIO(stdin_text.encode("utf-8")))
+        with patch.object(sys, "stdin", fake_stdin), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = agent_dlp.main(["inspect", *args])
+        return code, stdout.getvalue(), stderr.getvalue()
+
     def test_uri_passwords_escaped_json_and_api_key_headers(self) -> None:
         redis_val = "my_redis_" + "fixture_pass"
         pct_val = "%40utoFixture" + "Pass123"
@@ -7630,11 +7865,11 @@ class DetectorIdentityTests(unittest.TestCase):
         from agent_dlp.dlp.identity import aggregate, detector_identity, inventory
 
         identity = detector_identity()
-        self.assertEqual(detector_set_digest(), "7caf943acb5b4f27c99ef49957a62e798974624d9249d3fac04a9945371ca445")
+        self.assertEqual(detector_set_digest(), "e5923de16915507cfecdb099301bdbe9142c70e220e11933d74affbd6ac1d311")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "ce4eef1cb1ff2603ad056fd1cdb009eb4ceab519fb12e7cbb3b826334b706f51")
-        self.assertEqual(identity.detector_count, 21)
+        self.assertEqual(golden.detector_digest, "04ff1ec97451dd7cd4305d45023b75cffedeb59cd455571a0c42d8d907d7f376")
+        self.assertEqual(identity.detector_count, 24)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)
         self.assertNotEqual(identity.implementation_digest, swapped.implementation_digest)
@@ -7697,7 +7932,7 @@ class DetectorIdentityTests(unittest.TestCase):
         spec = secrets.detector_spec()
         spec["non_secret_literals"].append("synthetic")
         changed = [g.id for g in secrets.DETECTORS if identity.group_identity("secrets", g, spec) != original[g.id]]
-        self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign"])
+        self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign", "cli_flags", "pgpass", "netrc"])
         group = secrets.DETECTORS[0]
         updated = identity.group_identity("secrets", replace(group, validator_revision=2), spec)
         self.assertEqual(updated.rules_digest, original[group.id].rules_digest)
@@ -7785,7 +8020,7 @@ class DetectorConformanceTests(unittest.TestCase):
 
         self.assertEqual(
             [rule.id for rule in secrets.DETECTORS],
-            ["pem", "structured", "jwt", "auth_uri", "strong_assign", "moderate_assign"],
+            ["pem", "structured", "jwt", "auth_uri", "strong_assign", "moderate_assign", "cli_flags", "pgpass", "netrc"],
         )
         self.assertEqual(
             [rule.id for rule in pii.DETECTORS],

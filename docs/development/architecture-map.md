@@ -8,6 +8,7 @@
 | src/agent_dlp/dlp/types.py | Detection spans, conflict resolution |
 | src/agent_dlp/dlp/registry.py | Ordered detector descriptors, shared prefilters and pattern provenance |
 | src/agent_dlp/dlp/secrets.py | Credential detection |
+| src/agent_dlp/dlp/embedded.py | Bounded span-preserving embedded and fenced JSON inspection |
 | src/agent_dlp/dlp/pii.py | Structured PII detection |
 | src/agent_dlp/dlp/normalization.py | [Bounded Unicode inspection and source offsets](adr/ADR-008-unicode-normalization.md) |
 | src/agent_dlp/dlp/encoded.py | [Opt-in bounded encoded inspection and policy matching](adr/ADR-009-encoded-inspection-scope.md) |
@@ -58,7 +59,7 @@
 
 ## Built-in detector registry
 
-The ordered `DETECTORS` tuples in `secrets.py` and `pii.py` list six secret and fourteen PII scanner groups. Each entry binds a stable ID to its scanner, named patterns and optional prefilter. A group can produce several categories. Validators, policy checks and priorities stay in the scanners. The version-one digest includes the named patterns, shared validation constants and path patterns. Execution optimizations leave this identity unchanged.
+The ordered `DETECTORS` tuples in `secrets.py` and `pii.py` list nine secret and fifteen PII scanner groups. Each entry binds a stable ID to its scanner, named patterns and optional prefilter. A group can produce several categories. Validators, policy checks and priorities stay in the scanners. The version-one digest includes the named patterns, shared validation constants and path patterns. Execution optimizations leave this identity unchanged.
 
 When adding a group, register it in execution order and add positive and negative conformance coverage. Run `DetectorConformanceTests` to check order, coverage and equivalence against direct execution of every scanner. A prefilter may reject input only if every alternative is impossible. Review separators, Unicode and case folding whenever a pattern changes. Shared checks run once per layer and retain no input between calls.
 
