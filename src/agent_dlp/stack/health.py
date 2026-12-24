@@ -299,7 +299,7 @@ def _protection_state(config: RuntimeConfig, phase: Phase, mode: Mode | None) ->
 
 def status(config: RuntimeConfig = DEFAULT_CONFIG, *, state_path: Path | None = None) -> StatusReport:
     """Inspect process state, policy, and listeners to produce a structured status report."""
-    target = state_path if state_path is not None else config.state_dir / "processes.json"
+    target = state_path if state_path is not None else DEFAULT_CONFIG.state_dir / "processes.json"
     try:
         state = read_state(target)
         owners = owned_processes(state)

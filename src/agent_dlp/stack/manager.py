@@ -32,15 +32,8 @@ if TYPE_CHECKING:
     from psutil import Process
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-_DEFAULT_STATE = DEFAULT_CONFIG.state_dir / "processes.json"
-STATE = _DEFAULT_STATE
-
-
-def state_path(config: RuntimeConfig = DEFAULT_CONFIG) -> Path:
-    """Return the active ``processes.json`` path, honoring explicit ``STATE`` overrides."""
-    if STATE != _DEFAULT_STATE:
-        return STATE
-    return config.state_dir / "processes.json"
+# The process registry and lock stay in the checkout even when service state is redirected (see install.sh).
+STATE = DEFAULT_CONFIG.state_dir / "processes.json"
 
 
 def executable(environment: str, name: str) -> str:
@@ -50,12 +43,11 @@ def executable(environment: str, name: str) -> str:
 
 
 @contextmanager
-def stack_lock(config: RuntimeConfig = DEFAULT_CONFIG) -> Iterator[None]:
+def stack_lock() -> Iterator[None]:
     """Acquire a non-blocking cross-platform lock for stack lifecycle commands."""
-    target = state_path(config)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
     # The OS releases the lock when the command exits, even after a crash.
-    with target.with_name("stack.lock").open("a+b") as lock_file:
+    with STATE.with_name("stack.lock").open("a+b") as lock_file:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -107,22 +99,21 @@ def _capture_pre_stop_stats(config: RuntimeConfig, target: Path | None) -> None:
 
 def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False, save_stats: Path | None = None) -> None:
     """Stop all recorded stack services, optionally export stats, and clear state."""
-    target_state = state_path(config)
-    state = read_state(target_state)
+    state = read_state(STATE)
     owners = list(health.owned_processes(state).values())
     if (owners and state.phase != Phase.STARTING) or save_stats is not None:
         _capture_pre_stop_stats(config, save_stats)
     if owners:
         stopping = replace(state, phase=Phase.STOPPING, operator=health.process_identity(os.getpid()), failure=None)
-        write_state(target_state, stopping)
+        write_state(STATE, stopping)
         if warn:
             print("Stopping services may interrupt active agent sessions.", file=sys.stderr)
         try:
             _terminate(owners, config)
         except BaseException:
-            write_state(target_state, replace(stopping, phase=Phase.FAILED, operator=None, failure="STOP_FAILED"))
+            write_state(STATE, replace(stopping, phase=Phase.FAILED, operator=None, failure="STOP_FAILED"))
             raise
-    target_state.unlink(missing_ok=True)
+    STATE.unlink(missing_ok=True)
     clear_sessions(config.state_dir)
 
 
@@ -148,7 +139,6 @@ def launch_services(
     *, quiet: bool = False, cwd: Path = ROOT, bounded_logs: bool = True, policy_fingerprint: str | None = None,
 ) -> list[tuple[str, int, subprocess.Popen[bytes]]]:
     """Spawn configured stack subprocesses and record their identities in state."""
-    target_state = state_path(config)
     creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     children: list[tuple[str, int, subprocess.Popen[bytes]]] = []
     config.state_dir.mkdir(parents=True, exist_ok=True)
@@ -159,7 +149,7 @@ def launch_services(
         mode=config.mode,
         operator=health.process_identity(os.getpid()),
     )
-    write_state(target_state, state)
+    write_state(STATE, state)
     for name, port, command in services:
         launch_cmd, log_path = _prepare_service_launch(
             name, port, command, config.state_dir, quiet=quiet, bounded_logs=bounded_logs,
@@ -191,7 +181,7 @@ def _record_service(
     try:
         record = {**health.process_identity(process.pid), "name": name, "port": port}
         updated = replace(state, processes=[*state.processes, record])
-        write_state(state_path(config), updated)
+        write_state(STATE, updated)
         return updated
     except BaseException:
         owner = health.owned_process(record) if record is not None else None
@@ -329,15 +319,14 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     policy_fp = load_policy().fingerprint() if config.mode.dlp_enabled else None
     import certifi
 
-    target_state = state_path(config)
-    state = read_state(target_state)
+    state = read_state(STATE)
     owners = health.owned_processes(state)
     if owners:
         if health.evaluate_health(config, state, owners, policy_fp)[0] == Phase.READY:
             print("Stack already ready.")
             return
         raise RuntimeError("The stack has running services. Check status before restarting.")
-    _ensure_ports_free(config, target_state, policy_fp)
+    _ensure_ports_free(config, STATE, policy_fp)
     try:
         protect_ca_directory(config.ca_dir)
         clear_sessions(config.state_dir)
@@ -345,12 +334,12 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
         wait_until_ready(launch_services(service_commands(config), env, config, policy_fingerprint=policy_fp), config)
         ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()
         config.ca_bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
-        write_state(target_state, replace(read_state(target_state), phase=Phase.READY, operator=None))
+        write_state(STATE, replace(read_state(STATE), phase=Phase.READY, operator=None))
         print(f"Listening on {LOOPBACK} ports", *config.ports)
         print(config.mode.summary)
     except BaseException:
         stop(config)
-        write_state(target_state, StackState(
+        write_state(STATE, StackState(
             config=config.fingerprint(), policy=policy_fp, mode=config.mode,
             phase=Phase.FAILED, failure="START_FAILED",
         ))
@@ -361,7 +350,7 @@ def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     """Verify ports are not held externally, then stop and restart the stack."""
     if config.mode.dlp_enabled:
         load_policy()
-    owners = health.owned_processes(read_state(state_path(config)))
+    owners = health.owned_processes(read_state(STATE))
     owner_ports: set[int] | None = None
     for port in config.ports:
         if not health.listening(port):
@@ -376,12 +365,12 @@ def restart(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
 
 def status(config: RuntimeConfig = DEFAULT_CONFIG) -> health.StatusReport:
     """Inspect process state, policy, and listeners to produce a structured status report."""
-    return health.status(config, state_path=state_path(config))
+    return health.status(config, state_path=STATE)
 
 
 def is_ready(config: RuntimeConfig) -> bool:
     """Return True when the stack status phase is READY."""
-    return health.is_ready(config, state_path=state_path(config))
+    return health.is_ready(config, state_path=STATE)
 
 
 def ensure(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
@@ -428,11 +417,11 @@ def _legacy_action(args: argparse.Namespace, config: RuntimeConfig) -> None:
     if launch_output and not config.mode.dlp_enabled:
         raise ConfigError("Legacy safe-* launchers require DLP. Use agent-dlp run for compression-only mode.")
     if launch_output:
-        with stack_lock(config):
+        with stack_lock():
             _legacy_agent_env(args.action, config)
         _print_agent_env(config, launch_output)
         return
-    with stack_lock(config):
+    with stack_lock():
         if args.action == "stop":
             stop(config, warn=True, save_stats=getattr(args, "save_stats", None))
         else:

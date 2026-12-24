@@ -3002,22 +3002,25 @@ class TransportTests(unittest.TestCase):
             stack_dlp_stats.read_dlp_report(Path("dlp-stats.json"), 8)
         self.assertEqual(sleep_fail.call_count, 4)
 
-    def test_stack_state_dir_isolation_and_atomic_io_retry(self) -> None:
+    def test_stack_registry_stays_checkout_scoped_and_atomic_io_retries(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
+            registry = root / "checkout-logs" / "processes.json"
             cfg = replace(DEFAULT_CONFIG, state_dir=root / "custom-state")
-            self.assertEqual(stack.state_path(cfg), cfg.state_dir / "processes.json")
-            with stack.stack_lock(cfg):
-                self.assertTrue((cfg.state_dir / "stack.lock").is_file())
-            self.assertEqual(stack.status(cfg)["state"], Phase.STOPPED)
+            with patch.object(stack, "STATE", registry):
+                with stack.stack_lock():
+                    self.assertTrue((registry.parent / "stack.lock").is_file())
+                    self.assertFalse((cfg.state_dir / "stack.lock").exists())
+                self.assertEqual(stack.status(cfg)["state"], Phase.STOPPED)
 
-            original = StackState(config=cfg.fingerprint(), phase=Phase.STARTING, processes=[])
-            fake_proc = Mock(pid=4242, poll=Mock(return_value=None))
-            with patch.object(stack_health, "process_identity", return_value={"pid": 4242, "created": 100.0}):
-                updated = stack._record_service(original, "mitmdump", cfg.proxy_port, fake_proc, cfg)
-            self.assertEqual(original.processes, [])
-            self.assertEqual(len(updated.processes), 1)
-            self.assertEqual(read_state(cfg.state_dir / "processes.json").processes, updated.processes)
+                original = StackState(config=cfg.fingerprint(), phase=Phase.STARTING, processes=[])
+                fake_proc = Mock(pid=4242, poll=Mock(return_value=None))
+                with patch.object(stack_health, "process_identity", return_value={"pid": 4242, "created": 100.0}):
+                    updated = stack._record_service(original, "mitmdump", cfg.proxy_port, fake_proc, cfg)
+                self.assertEqual(original.processes, [])
+                self.assertEqual(len(updated.processes), 1)
+                self.assertEqual(read_state(registry).processes, updated.processes)
+                self.assertFalse((cfg.state_dir / "processes.json").exists())
 
             target = root / "export.json"
             with (
