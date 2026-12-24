@@ -209,7 +209,7 @@ def prepare_forwarding(request: http.Request, port: int, content: bytes, spec: R
     """Rewrite a sanitized request to target the local Headroom backend on ``port``."""
     prepare_origin(request, port, content, spec)
     if spec is not None:
-        if override := spec.upstream_override:
+        if override := spec.headroom_origin(spec.headroom_path or request.path):
             request.headers["x-headroom-base-url"] = override
         if spec.forward_original_path:
             request.headers["x-headroom-original-path"] = request.path.split("?", 1)[0]
