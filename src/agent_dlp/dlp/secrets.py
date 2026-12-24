@@ -135,6 +135,66 @@ NON_SECRET_LITERALS = frozenset({
     "undefined", "empty", "todo", "changeme", "placeholder", "example", "test", "dummy",
     "secret", "password", "passwd", "token", "redacted", "masked", "hidden", "xxx",
 })
+CLI_PROSE_WORDS = frozenset({
+    "from", "with", "when", "that", "this", "into", "onto", "than", "then", "instead",
+    "option", "options", "flag", "flags", "file", "files", "prompt", "stdin", "stdout",
+    "value", "values", "argument", "arguments", "parameter", "parameters", "header",
+    "headers", "string", "field", "mode", "type", "format", "default", "using", "used",
+    "only", "must", "should", "will", "would", "could", "before", "after", "during",
+    "without", "where", "which", "while", "also", "here", "there", "more", "some",
+    "each", "both", "such", "your", "their", "other", "either", "neither", "always",
+    "never", "below", "above", "under", "over", "between", "through", "about", "against",
+    "because", "unless", "until",
+})
+_CLI_TOOL_NAMES = (
+    "mysql", "mariadb", "mysqldump", "sshpass", "redis-cli", "mongosh", "mongo", "sqlcmd",
+)
+_CLI_VALUE = (
+    r'(?:\\"(?:[^"\\\r\n]|\\[^"\r\n]){1,512}\\"'
+    r'|"(?:[^"\\\r\n]|\\[^\r\n]){1,512}"'
+    r"|'(?:[^'\\\r\n]|\\[^\r\n]){1,512}'"
+    r'|[^-\s,;)\]}\'"][^\s,;)\]}\'"]{0,255})'
+)
+CLI_MYSQL_PASSWORD = re.compile(
+    r"(?i)(?:^|[\s;|&(/\\])(?:mysql|mariadb|mysqldump)\b[^\r\n;|&]{0,256}[ \t]+-p"
+    + f"(?P<val>{_CLI_VALUE})",
+    re.ASCII,
+)
+CLI_TOOL_PASSWORD = re.compile(
+    r"(?:^|[\s;|&(/\\])"
+    r"(?:(?i:sshpass|mongosh|mongo|mongodump|mongorestore)\b[^\r\n;|&]{0,256}[ \t]+-p"
+    r"|(?i:redis-cli)\b[^\r\n;|&]{0,256}[ \t]+-a"
+    r"|sqlcmd\b[^\r\n;|&]{0,256}[ \t]+-P)"
+    r"(?:[ \t]+)?"
+    + f"(?P<val>{_CLI_VALUE})",
+    re.ASCII,
+)
+CLI_LONG_FLAG = re.compile(
+    r"(?i)(?:^|[\s(\[{;,])"
+    r"(?P<flag>--(?:password|passwd|pass|api[-_]?key|access[-_]?token|auth[-_]?token|client[-_]?secret|secret[-_]?key|token))"
+    r"(?P<sep>=|[ \t]+)"
+    + f"(?P<val>{_CLI_VALUE})",
+    re.ASCII,
+)
+PGPASS_LINE = re.compile(
+    r"(?m)^[ \t]*(?P<host>\*|[A-Za-z0-9][A-Za-z0-9._-]{0,252})"
+    r":(?P<port>\*|[1-9][0-9]{0,4})"
+    r":(?P<db>\*|[A-Za-z_][A-Za-z0-9_.-]{0,127})"
+    r":(?P<user>\*|[A-Za-z_][A-Za-z0-9_.@-]{0,127})"
+    r":(?P<val>(?:\\[:\\]|[^:\s\\\"']){4,256})[ \t]*$",
+    re.ASCII,
+)
+_ISO_HOUR_PREFIX = re.compile(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}", re.ASCII)
+NETRC_PASSWORD = re.compile(
+    r"(?m)^[ \t]*(?:"
+    r"machine[ \t]+\S{1,253}(?:(?:[ \t]+|\r?\n[ \t]*)(?:login|account)[ \t]+\S{1,253}){0,2}"
+    r"|default(?:[ \t]+|\r?\n[ \t]*)login[ \t]+\S{1,253}(?:(?:[ \t]+|\r?\n[ \t]*)account[ \t]+\S{1,253})?"
+    r")(?:[ \t]+|\r?\n[ \t]*)password[ \t]+(?P<val>"
+    r'"(?:[^"\\\r\n]|\\[^\r\n]){1,256}"'
+    r"|'(?:[^'\\\r\n]|\\[^\r\n]){1,256}'"
+    r"|[^\s\"']{4,256})(?=[ \t]|$)",
+    re.ASCII,
+)
 ENV_OR_CALL_PREFIX = ("$", "os.getenv", "os.environ", "process.env", "env.", "self.", "config.", "settings.")
 NON_SECRET_PREFIXES = (*ENV_OR_CALL_PREFIX, "<", "{", "[REDACTED_")
 
@@ -304,6 +364,109 @@ def _scan_assignments(text: str, pattern: re.Pattern[str], *, require_entropy: b
     return spans
 
 
+def _is_cli_long_flag_non_secret(flag: str, sep: str, value: str, *, quoted: bool) -> bool:
+    """Reject prose words after space-separated unquoted long credential flags."""
+    if sep == "=" or quoted:
+        return False
+    if value.lower() in CLI_PROSE_WORDS:
+        return True
+    if flag.lower() not in ("--token", "--pass"):
+        return False
+    if any(not (ch.isascii() and ch.islower()) for ch in value):
+        return False
+    return len(value) < 12 or _shannon_entropy(value) < 3.0
+
+
+def _collect_cli_matches(text: str, pattern: re.Pattern[str], *, check_long_flag: bool = False) -> list[Span]:
+    """Extract validated credential spans for one CLI flag pattern."""
+    spans: list[Span] = []
+    for match in pattern.finditer(text):
+        raw = match.group("val")
+        start, end = match.span("val")
+        value, start, end, quoted = _unwrap_value(raw, start, end)
+        if _is_non_secret_value(raw, value, quoted=quoted):
+            continue
+        if check_long_flag and _is_cli_long_flag_non_secret(match.group("flag"), match.group("sep"), value, quoted=quoted):
+            continue
+        spans.append(Span(start, end, "SECRET", PRIO_SECRET, 1.0))
+    return spans
+
+
+def _scan_cli_flags(text: str) -> list[Span]:
+    """Detect credentials passed via CLI short/long password and token flags."""
+    spans = _collect_cli_matches(text, CLI_MYSQL_PASSWORD)
+    spans.extend(_collect_cli_matches(text, CLI_TOOL_PASSWORD))
+    spans.extend(_collect_cli_matches(text, CLI_LONG_FLAG, check_long_flag=True))
+    return spans
+
+
+def _is_valid_pgpass_match(match: re.Match[str]) -> bool:
+    """Reject numeric/timestamp pseudo-hosts, out-of-range ports, and placeholders."""
+    host = match.group("host")
+    if host != "*" and (host.isdigit() or _ISO_HOUR_PREFIX.fullmatch(host) is not None):
+        return False
+    port = match.group("port")
+    if port != "*" and not (1 <= int(port) <= 65535):
+        return False
+    value = match.group("val")
+    return not _is_non_secret_value(value, value, quoted=True)
+
+
+def _scan_pgpass(text: str) -> list[Span]:
+    """Detect password fields in ``host:port:database:user:password`` lines."""
+    if "\n" not in text:
+        match = PGPASS_LINE.match(text)
+        if match is None or not _is_valid_pgpass_match(match):
+            return []
+        return [Span(match.start("val"), match.end("val"), "SECRET", PRIO_SECRET, 1.0)]
+    return [
+        Span(match.start("val"), match.end("val"), "SECRET", PRIO_SECRET, 1.0)
+        for match in PGPASS_LINE.finditer(text)
+        if _is_valid_pgpass_match(match)
+    ]
+
+
+def _scan_netrc(text: str) -> list[Span]:
+    """Detect password fields in GNU/BSD ``.netrc`` machine or default stanzas."""
+    if "\n" not in text:
+        match = NETRC_PASSWORD.match(text)
+        matches = (match,) if match is not None else ()
+    else:
+        matches = NETRC_PASSWORD.finditer(text)
+    spans: list[Span] = []
+    for match in matches:
+        raw = match.group("val")
+        start, end = match.span("val")
+        value, start, end, quoted = _unwrap_value(raw, start, end)
+        if _is_non_secret_value(raw, value, quoted=quoted):
+            continue
+        spans.append(Span(start, end, "SECRET", PRIO_SECRET, 1.0))
+    return spans
+
+
+_CLI_FLAG_NEEDLE_RE = re.compile(r"--|-[pPaA]", re.ASCII)
+
+
+def _may_have_cli_flag(text: str) -> bool:
+    """Every ASCII ``re.ASCII`` CLI flag pattern requires '--' or -[pPaA], plus '--' or a tool name."""
+    if _CLI_FLAG_NEEDLE_RE.search(text) is None:
+        return False
+    if "--" in text:
+        return True
+    lowered = text.lower()
+    return any(tool in lowered for tool in _CLI_TOOL_NAMES)
+
+
+def _may_have_pgpass(text: str) -> bool:
+    """A ``.pgpass`` line requires at least four colon separators."""
+    return text.count(":") >= 4
+
+
+def _may_have_netrc(text: str) -> bool:
+    """A ``.netrc`` stanza requires lowercase ``password`` and ``machine`` or ``default``."""
+    return "password" in text and ("machine" in text or "default" in text)
+
+
 def _may_have_assignment(text: str) -> bool:
     """Every ASCII key in both assignment patterns contains one of these fragments."""
     if not text.isascii():
@@ -313,6 +476,9 @@ def _may_have_assignment(text: str) -> bool:
 
 
 _ASSIGNMENT = Prefilter("assignment", 1, _may_have_assignment)
+_CLI_FLAG = Prefilter("cli_flag", 1, _may_have_cli_flag)
+_PGPASS = Prefilter("pgpass", 1, _may_have_pgpass)
+_NETRC = Prefilter("netrc", 1, _may_have_netrc)
 
 DETECTORS: tuple[Detector[[str]], ...] = (
     Detector(
@@ -352,6 +518,31 @@ DETECTORS: tuple[Detector[[str]], ...] = (
         constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var", "hex_sha"),
         prefilter=_ASSIGNMENT,
     ),
+    Detector(
+        "cli_flags", _scan_cli_flags,
+        (
+            ("cli_mysql_password", CLI_MYSQL_PASSWORD),
+            ("cli_tool_password", CLI_TOOL_PASSWORD),
+            ("cli_long_flag", CLI_LONG_FLAG),
+        ),
+        categories=("SECRET",),
+        constants=("cli_prose_words", "non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        prefilter=_CLI_FLAG,
+    ),
+    Detector(
+        "pgpass", _scan_pgpass,
+        (("pgpass_line", PGPASS_LINE),),
+        categories=("SECRET",),
+        constants=("iso_hour_prefix", "non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        prefilter=_PGPASS,
+    ),
+    Detector(
+        "netrc", _scan_netrc,
+        (("netrc_password", NETRC_PASSWORD),),
+        categories=("SECRET",),
+        constants=("non_secret_literals", "non_secret_prefixes", "windows_env_var"),
+        prefilter=_NETRC,
+    ),
 )
 
 
@@ -362,8 +553,10 @@ def detector_spec() -> dict[str, Any]:
         "leading_disallowed": dict(sorted(_LEADING_DISALLOWED.items())),
         "non_secret_literals": sorted(NON_SECRET_LITERALS),
         "non_secret_prefixes": list(NON_SECRET_PREFIXES),
+        "cli_prose_words": sorted(CLI_PROSE_WORDS),
         "patterns": {
             **pattern_spec(DETECTORS),
+            "iso_hour_prefix": [_ISO_HOUR_PREFIX.pattern, int(_ISO_HOUR_PREFIX.flags)],
             "windows_env_var": [WINDOWS_ENV_VAR.pattern, int(WINDOWS_ENV_VAR.flags)],
             "hex_sha": [HEX_SHA.pattern, int(HEX_SHA.flags)],
         },
