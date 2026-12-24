@@ -133,7 +133,7 @@ from benchmarks.token_cache import Session, loopback_session
 from benchmarks.token_metrics import Usage, prompt_units, read_usage, reduction, shared_prefix
 from benchmarks.protocol_fixtures import TRANSCRIPTS, encode_stream, stream_contract
 from benchmarks.regression import assess_timing, run_smoke, smoke_result
-from scripts import quality_gate, repo_map, select_tests
+from scripts import installation, quality_gate, repo_map, select_tests
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -599,9 +599,8 @@ class AgentCliTests(unittest.TestCase):
         if bash is None:
             self.skipTest("Bash is unavailable")
         with tempfile.TemporaryDirectory(prefix="dlp cli ") as folder:
-            root = Path(folder)
-            for name in ("install-wrappers.sh", "agent-dlp.sh", "stats.sh", "stop-stack.sh"):
-                copyfile(ROOT / name, root / name)
+            root = Path(folder).resolve()
+            self._copy_installer(root)
             python = root / ".venvs/runtime/bin/python"
             python.parent.mkdir(parents=True)
             python.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nif [[ "$3" == run ]]; then exit 27; fi\n')
@@ -618,10 +617,88 @@ class AgentCliTests(unittest.TestCase):
                     if cmd.is_file():
                         self.assertIn(f'-m agent_dlp run --legacy-wrapper {agent} -- %*', cmd.read_text())
 
+    def _copy_installer(self, root: Path) -> None:
+        (root / "scripts").mkdir(parents=True)
+        for name in ("install-wrappers.sh", "agent-dlp.sh", "stats.sh", "stop-stack.sh", "scripts/installation.py"):
+            copyfile(ROOT / name, root / name)
+
+    def test_wrapper_ownership_and_repeated_removal(self) -> None:
+        bash = which("bash")
+        if bash is None:
+            self.skipTest("Bash is unavailable")
+        with tempfile.TemporaryDirectory(prefix="dlp ownership ") as folder:
+            root = Path(folder).resolve()
+            other = root / "second"
+            self._copy_installer(root)
+            self._copy_installer(other)
+            shared = root / "shared bin"
+            command = ["install-wrappers.sh", "--bin-dir", str(shared), "--no-path-update"]
+            remove = [*command, "--remove-wrappers"]
+            self._check_bash_launcher(bash, root, command, 0)
+            foreign = shared / "unrelated"
+            foreign.write_bytes(b"keep")
+            target = shared / "safe-ai-stop"
+            original = target.read_bytes()
+            preview = self._check_bash_launcher(bash, root, [*command, "--preview-removal"], 0)
+            self.assertTrue(any("Would remove" in line for line in preview))
+            self._check_bash_launcher(bash, other, remove, 1)
+            self._check_bash_launcher(bash, other, command, 1)
+            self.assertEqual(target.read_bytes(), original)
+            target.write_bytes(b"modified")
+            self._check_bash_launcher(bash, root, remove, 1)
+            self.assertEqual(target.read_bytes(), b"modified")
+            self.assertTrue((shared / "agent-dlp").is_file())
+            target.rename(root / "saved")
+            (root / "logs").mkdir()
+            registry = root / "logs/processes.json"
+            registry.write_bytes(b"{}")
+            self._check_bash_launcher(bash, root, remove, 1)
+            registry.rename(root / "saved-registry")
+            self._check_bash_launcher(bash, root, remove, 0)
+            self._check_bash_launcher(bash, root, remove, 0)
+            self.assertEqual(list(shared.iterdir()), [foreign])
+            self.assertEqual(foreign.read_bytes(), b"keep")
+
+    def test_environment_ownership(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch.object(installation, "ROOT", Path(folder).resolve()):
+            env = installation.ROOT / ".venvs/runtime"
+            env.mkdir(parents=True)
+            config = env / "pyvenv.cfg"
+            config.write_bytes(b"version = 3.12")
+            with self.assertRaisesRegex(ValueError, "No installer"):
+                installation.review_environments()
+            installation.record("runtime")
+            with patch("builtins.print"):
+                installation.review_environments()
+            config.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Modified"):
+                installation.review_environments()
+            self.assertEqual(config.read_bytes(), b"changed")
+
+    def test_wrapper_path_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            with self.assertRaises(ValueError):
+                installation.check_directory(root / ".." / "bin")
+            source = root / "original"
+            source.write_bytes(b"fixture")
+            alias = root / "agent-dlp"
+            alias.hardlink_to(source)
+            with self.assertRaises(ValueError):
+                installation.matches(alias, b"fixture")
+            link = root / "linked"
+            try:
+                link.symlink_to(root, target_is_directory=True)
+            except OSError:
+                self.skipTest("Directory symlinks unavailable")
+            with self.assertRaises(ValueError):
+                installation.check_directory(link / "bin")
+
     def _check_bash_launcher(
         self, bash: str, root: Path, command: list[str], status: int,
     ) -> list[str]:
-        result = run([bash, *command], cwd=root, check=False, capture_output=True, encoding="utf-8")  # noqa: S603
+        env = {**os.environ, "AGENT_DLP_INSTALL_PYTHON": Path(sys.executable).as_posix()}
+        result = run([bash, *command], cwd=root, env=env, check=False, capture_output=True, encoding="utf-8")  # noqa: S603
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stdout.splitlines()
 

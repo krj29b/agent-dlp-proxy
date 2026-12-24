@@ -126,6 +126,20 @@ if [[ "$mode" == dlp-only ]]; then
     agent-dlp doctor --json
     check_status STOPPED unverified
 fi
+# Exercise the real installer and both launcher formats on each disposable CI host.
+printf 'unrelated\n' > "$wrapper_dir/keep"
+preview="$(bash install-wrappers.sh --bin-dir "$wrapper_dir" --preview-removal)"
+[[ "$preview" == *"Would remove"* && "$preview" == *"Installer-created environment"* ]]
+test -f "$wrapper_dir/agent-dlp"
+for attempt in 1 2; do
+    printf 'Wrapper removal attempt %s\n' "$attempt"
+    bash install-wrappers.sh --bin-dir "$wrapper_dir" --remove-wrappers
+    test ! -e "$wrapper_dir/agent-dlp"
+    test ! -e "$wrapper_dir/agent-dlp.cmd"
+    test "$(cat "$wrapper_dir/keep")" = unrelated
+    test -x "$python"
+done
+bash install-wrappers.sh --bin-dir "$wrapper_dir" --no-path-update
 cmp agent-dlp.toml "$fixture/expected-config.toml"
 test "$(cat "$fixture/user-data.txt")" = 'preserve user data'
 printf 'Installation and lifecycle smoke passed for %s.\n' "$mode"
