@@ -1,5 +1,15 @@
 # Release qualification evidence
 
+## Preparation for v0.12.0
+
+See the [modular proxy results](evidence/2026-12-24/proxy-qualification.md) and [upgrade notes](upgrade-rollback.md#upgrading-from-v0110). Review CI on the frozen version bump and verify the tagged assets separately using the [release checklist](../development/release-checklist.md).
+
+## v0.11.0 release verification
+
+GitHub published [v0.11.0](https://github.com/krj29b/agent-dlp-proxy/releases/tag/v0.11.0) on 2026-12-22 at `0d9c9472cad8bb78f2f46461ecbdcaea22fbdab8`. The [tag workflow](https://github.com/krj29b/agent-dlp-proxy/actions/runs/50955730496) passed, including upgrade and rollback on all four platforms and release attestation. The separate [main workflow](https://github.com/krj29b/agent-dlp-proxy/actions/runs/50955653668) at that commit reported macOS clean-install failures.
+
+On 2026-12-24, GitHub CLI verified the published manifest against the repository, CI workflow, tag, source commit and hosted runner requirement. All eight listed files matched their SHA-256 digests. The manifest digest was `415d7c326201f6c2263cce3848ece15180fa8cc37dec8fbea978518ef7a38637`. This retrospective check covered published assets only. It did not repeat the draft download or clean-install smoke test.
+
 ## v0.10.0 release verification
 
 On 2026-12-20, GitHub published [v0.10.0](https://github.com/krj29b/agent-dlp-proxy/releases/tag/v0.10.0) at `b56590e09d5c710ed790963e524fa2fbec25dcb9`. The [version policy](../reference/release-verification.md) calls for a minor release because JSON reports gained optional detector metadata. The published notes matched the reviewed upgrade guidance and changelog.

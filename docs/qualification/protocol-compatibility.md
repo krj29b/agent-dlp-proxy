@@ -15,6 +15,8 @@ Route matching also recognizes Anthropic `/v1/messages/count_tokens`, OpenAI `/v
 
 ## Installed OpenCode with a loopback provider
 
+The [2026-12-24 repeat](evidence/2026-12-24/proxy-qualification.md#opencode-stream-completion) verified the new disconnect counters in both protected modes across immediate and delayed HTTP completion. All 14 scripted sessions passed, including the direct controls.
+
 On 2026-12-20, OpenCode 2.4.5 on Linux x64 completed a file read and a
 same-session follow-up twice in each mode on proxy revision `3ff9e0e`.
 The [qualification record](evidence/2026-12-20/opencode-loopback.md)
