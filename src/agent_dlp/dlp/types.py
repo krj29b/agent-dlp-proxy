@@ -6,16 +6,20 @@ from dataclasses import dataclass, replace
 from heapq import heappop, heappush
 from itertools import pairwise
 import re
+from typing import Literal
 
 
 TOKEN = re.compile(r"\[REDACTED_[A-Z0-9_]+_\d+\]")
 STRIP_CHARS = " \t\r\n`\"'()[]{}<>,.;:!?"
 
 PRIO_LITERAL = 100
+PRIO_BLOCK = 95
 PRIO_SECRET = 90
 PRIO_POLICY = 80
 PRIO_PII = 70
 PRIO_PROSE = 50
+
+type SpanAction = Literal["redact", "block"]
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,7 @@ class Span:
     score: float = 1.0
     encoded: bool = False
     normalized: bool = False
+    action: SpanAction = "redact"
 
 
 def is_allowed(snippet: str, allow_terms: frozenset[str]) -> bool:

@@ -113,8 +113,10 @@ def _add_usage_bucket(bucket: dict[str, int], usage: UsageSnapshot) -> None:
 def _policy_summary(policy: Policy) -> dict[str, str | int | bool]:
     return {
         "deny_terms_count": len(policy.deny_terms),
+        "block_terms_count": len(policy.block_terms),
         "internal_domains_count": len(policy.internal_domains),
         "allow_terms_count": len(policy.allow_terms),
+        "media_images": policy.media_images,
         "mask_local_usernames": policy.mask_local_usernames,
         "mask_private_ips": policy.mask_private_ips,
         "scan_normalized_values": policy.scan_normalized_values,
@@ -231,7 +233,7 @@ class DLPStats:
             "rejected": 0,
             "rejected_by_reason": {},
             "blocked": 0,
-            "blocked_by_status": {"413": 0, "422": 0, "503": 0},
+            "blocked_by_status": {"403": 0, "413": 0, "422": 0, "503": 0},
             "blocked_by_reason": {},
             "unmapped_routes": {"allowed": 0, "blocked": 0},
             "secrets_total": 0,
@@ -322,7 +324,9 @@ class DLPStats:
             return
         self.data[field] += 1
         if field == RequestOutcome.FAILED:
-            self.data["blocked_by_status"][str(status)] += 1
+            statuses: dict[str, int] = self.data["blocked_by_status"]
+            key = str(status)
+            statuses[key] = statuses.get(key, 0) + 1
             if reason:
                 blocked_reasons: dict[str, int] = self.data.setdefault("blocked_by_reason", {})
                 blocked_reasons[reason] = blocked_reasons.get(reason, 0) + 1

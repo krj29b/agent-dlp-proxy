@@ -127,7 +127,7 @@ Policy selection uses `--dlp-policy-file` (relative to the working directory), t
 | Exit code | Meaning |
 |---|---|
 | `0` | Scan completed with decision `allow`, or sanitization succeeded. |
-| `1` | Scan found data to redact. Reserved for a future policy block in `sanitize`. |
+| `1` | Scan found data to redact (`redact`) or block (`deny`), or sanitization was blocked by policy. |
 | `2` | Usage, configuration, policy, or execution error. |
 | `3` | Input cannot be read, is unsupported, or exceeds the size limit. |
 
@@ -137,7 +137,7 @@ With two or more paths, `scan` reads each file in argument order, including repe
 
 `scan --json` streams a single schema v2 object to stdout. Its `inputs` array contains a schema v1 report for each file with an additional `input_id` field, including for clean files. Each report has its own 10,000-finding display limit. The top-level `summary` totals `inputs_scanned`, `inputs_failed` and all `findings` across files. Its `truncated` flag is true if any report omitted findings.
 
-The final `status` and `decision` describe the whole batch. Any failure yields `error` and `indeterminate`. Execution errors (exit 2) take precedence over input errors (exit 3). Otherwise the status is `completed` and the decision is `redact` (exit 1) if any file has findings or `allow` (exit 0) if all are clean. Consumers should check the exit code and parse the complete document before acting. An interrupted write can leave partial JSON.
+The final `status` and `decision` describe the whole batch. Any failure yields `error` and `indeterminate`. Execution errors (exit 2) take precedence over input errors (exit 3). Otherwise the status is `completed` and the decision is `deny` (exit 1) if any file matched a block rule, `redact` (exit 1) if any file has redaction findings, or `allow` (exit 0) if all are clean. Consumers should check the exit code and parse the complete document before acting. An interrupted write can leave partial JSON.
 
 ### Single file or stdin
 
@@ -177,7 +177,7 @@ agent-dlp --dlp-policy-file team-policy.toml inspect --strict --json request.jso
 
 > **Warning:** `transformed_request` prints any **undetected** sensitive input text to stdout. Never run `inspect` on live captures in shared logs, and treat stdout as potentially sensitive. Reverse placeholder mappings and raw policy literals are never emitted in metadata or errors.
 
-The JSON report (`--json`, `schema_version: 1`) includes `status` (`"completed"` or `"error"`), `strict`, `transformed`, `blocked`, `matches`, `categories` (counts of non-`LITERAL` placeholder kinds), `warnings`, `transformed_request` (`null` on error or block), `errors` (`input_id`, fixed `code`, safe `message`), and metadata-only `detector` provenance. Exit codes are `0` (completed), `1` (blocked by policy or budget: `sensitive_field`, `mapping_budget`, `request_too_large`), `2` (usage, policy, or execution error: `incomplete_evaluation`, `internal_error`), and `3` (input error: `input_too_large`, `invalid_utf8`, `unsupported_file_type`, `symlink_rejected`, `unreadable_input`, `invalid_json`).
+The JSON report (`--json`, `schema_version: 1`) includes `status` (`"completed"` or `"error"`), `strict`, `transformed`, `blocked`, `matches`, `categories` (counts of non-`LITERAL` placeholder kinds), `warnings`, `transformed_request` (`null` on error or block), `errors` (`input_id`, fixed `code`, safe `message`), and metadata-only `detector` provenance. Exit codes are `0` (completed), `1` (blocked by policy or budget: `policy_blocked`, `media_blocked`, `sensitive_field`, `mapping_budget`, `request_too_large`), `2` (usage, policy, or execution error: `incomplete_evaluation`, `internal_error`), and `3` (input error: `input_too_large`, `invalid_utf8`, `unsupported_file_type`, `symlink_rejected`, `unreadable_input`, `invalid_json`).
 
 ## Agent-native runtime hooks
 
@@ -194,7 +194,7 @@ agent-dlp hooks uninstall --runtime RUNTIME [--dry-run] [--json | --format json]
 Built-in runtimes are `claude-code`, `codex`, `cursor`, `gemini-cli`, and `opencode`. The `hook` adapter reads a bounded UTF-8 JSON object from stdin (`8 MiB` max, `64` max JSON nesting depth, NUL-byte rejection), resolves the local DLP policy (`--dlp-policy-file`, `DLP_POLICY_FILE`, or `[paths].dlp_policy_file`), and translates the shared `Scanner` decision to the target runtime's wire JSON without echoing matched values or tracebacks.
 
 - **Pre-tool restricted paths & envelope isolation:** At `PreToolUse`, explicit path arguments targeting `.env`, `.env.*` (except `.env.example`, `.env.sample`, `.env.template`, and `.env.test.example`), `dlp-policy.toml`, `.mitmproxy/`, `.ssh/`, `.gnupg/`, `.aws/credentials`, or `*.key` / `*.p12` / `*.pfx` are denied with `RESTRICTED_PATH` without opening or stating files on disk. Envelope metadata (`cwd`, `transcript_path`) and non-restricted workspace file-path arguments are isolated from free-text scanning to prevent `USERNAME` false positives.
-- **Modes:** `monitor` observes and counts findings while allowing execution. `enforce` denies sensitive prompts, restricted paths, and sensitive pre-tool inputs, and withholds supported post-tool results. `strict` additionally requires verified runtime-side crash/timeout fail-closed behavior (supported for `claude-code` via `onFailure: "block"`, and refused on unverified runtimes).
+- **Modes:** `monitor` observes and counts findings while allowing execution. `enforce` denies sensitive prompts, restricted paths, `[block_terms]` (`POLICY_BLOCKED`), blocked `data:image/` media (`MEDIA_BLOCKED`), and sensitive pre-tool inputs, and withholds supported post-tool results. `strict` additionally requires verified runtime-side crash/timeout fail-closed behavior (supported for `claude-code` via `onFailure: "block"`, and refused on unverified runtimes).
 - **Aggregate metrics:** Passing `--metrics-file PATH` atomically updates aggregate counters and duration buckets (disabled by default; never stores prompts, paths, tool names, or matched values).
 
 `hooks install`, `hooks uninstall`, `hooks status`, and `hooks doctor` reject symlink or reparse-point settings files, write settings atomically (`0600`) while preserving unrelated user hooks and environment entries, record minimal rollback state in `~/.agent-dlp/hooks-state.json`, and withhold existing user settings and credentials from `--dry-run` output. Inspection reports distinct states (`unconfigured`, `configured`, `verified`, `degraded`) and runs synthetic canary readiness probes under `doctor` or `status --probe`.

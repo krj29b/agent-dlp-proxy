@@ -35,7 +35,7 @@ from benchmarks.token_metrics import prompt_units, shared_prefix
 from benchmarks.protocol_fixtures import REVISION, TRANSCRIPTS, decode_stream, encode_stream, stream_contract
 from agent_dlp import cli as agent_dlp
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, SNAPSHOT_ENV, Mode, RoutePolicy, RuntimeConfig
-from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
+from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
 from agent_dlp.proxy.addon import DLP
 from agent_dlp.proxy.response_handler import unwrap_stream
 from agent_dlp.proxy.transport import ENDPOINTS, route
@@ -1761,6 +1761,113 @@ class FullStackTests(unittest.TestCase):
                 "disconnect_before_terminal": 0,
                 "disconnect_after_terminal": 0,
             })
+
+    def test_policy_block_terms_and_media_images_block_before_forwarding(self) -> None:
+        block_term = "IntegrationBlockedCodename"
+        image_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+        image_uri = f"data:image/png;base64,{image_b64}"
+        control = ProviderCase("api.openai.com", "/v1/responses", {"model": "gpt-4o", "input": "clean control"})
+        blocked_cases = (
+            (
+                ProviderCase(
+                    "api.openai.com",
+                    "/v1/responses",
+                    {"model": "gpt-4o", "input": f"{CANARY} {block_term}"},
+                ),
+                "policy_blocked",
+            ),
+            (
+                ProviderCase(
+                    "api.anthropic.com",
+                    "/v1/messages",
+                    {
+                        "model": "claude-sonnet-4",
+                        "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_b64}}]}],
+                    },
+                ),
+                "media_blocked",
+            ),
+            (
+                ProviderCase(
+                    "api.openai.com",
+                    "/v1/chat/completions",
+                    {
+                        "model": "gpt-4o",
+                        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_uri}}]}],
+                    },
+                ),
+                "media_blocked",
+            ),
+            (
+                ProviderCase(
+                    "api.openai.com",
+                    "/v1/responses",
+                    {
+                        "model": "gpt-4o",
+                        "input": [{"role": "user", "content": [{"type": "input_image", "image_url": image_uri}]}],
+                    },
+                ),
+                "media_blocked",
+            ),
+            (
+                ProviderCase(
+                    "generativelanguage.googleapis.com",
+                    "/v1beta/models/gemini-2.5-pro:generateContent",
+                    {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": image_b64}}]}]},
+                ),
+                "media_blocked",
+            ),
+        )
+        with tempfile.TemporaryDirectory(prefix="dlp-block-policy-") as temp:
+            policy_path = Path(temp) / "policy.toml"
+            policy_path.write_text(
+                f'media_images = "block"\n[block_terms]\nRESTRICTED = ["{block_term}"]\n',
+                encoding="utf-8",
+            )
+            with running_stack(
+                mode=Mode.DLP_ONLY, policy_file=policy_path, capture_stats=True, event_log=True,
+            ) as services:
+                for case, _reason in blocked_cases:
+                    status, body = services.request(case)
+                    self.assertEqual(status, 403, body)
+                    self.assertNotIn(block_term.encode("utf-8"), body)
+                    self.assertNotIn(image_b64.encode("utf-8"), body)
+                    self.assertNotIn(CANARY.encode("utf-8"), body)
+                status, response = services.request(control)
+                self.assertEqual(status, 200, response)
+                self.assertEqual([path for path, _ in services.provider.requests()], [control.path])
+                self._assert_blocked_policy_artifacts(services, len(blocked_cases), (block_term, image_b64, CANARY))
+            # Invalid media_images value prevents stack startup.
+            bad_policy = Path(temp) / "bad-media.toml"
+            bad_policy.write_text('media_images = "invalid"\n', encoding="utf-8")
+            with self.assertRaises(PolicyError), running_stack(mode=Mode.DLP_ONLY, policy_file=bad_policy):
+                pass
+
+    def _assert_blocked_policy_artifacts(
+        self, services: RunningStack, expected_count: int, markers: tuple[str, ...],
+    ) -> None:
+        stats_path = services.folder / "logs" / "dlp-stats.json"
+        events_path = services.folder / "logs" / "dlp-events.jsonl"
+        deadline = time.monotonic() + 8
+        stats = json.loads(stack._read_text_retry(stats_path))
+        while time.monotonic() < deadline and stats["blocked_by_status"].get("403", 0) < expected_count:
+            time.sleep(0.05)
+            stats = json.loads(stack._read_text_retry(stats_path))
+        self.assertEqual(stats["blocked_by_status"]["403"], expected_count)
+        self.assertEqual(stats["blocked_by_reason"], {"policy_blocked": 1, "media_blocked": 4})
+        self.assertEqual(stats["vault"]["minted_total"], 0)
+        stats_raw = stack._read_text_retry(stats_path)
+        events_raw = stack._read_text_retry(events_path)
+        for marker in markers:
+            self.assertNotIn(marker, stats_raw)
+            self.assertNotIn(marker, events_raw)
+        parsed_events = [json.loads(line) for line in events_raw.splitlines() if line]
+        blocked_events = [ev for ev in parsed_events if ev.get("status") == 403]
+        self.assertEqual(len(blocked_events), expected_count)
+        for ev in blocked_events:
+            self.assertIn(ev["reason"], ("policy_blocked", "media_blocked"))
+            self.assertTrue(ev["reason_explanation"])
+            self.assertTrue(ev["reason_next_step"])
 
 
 if __name__ == "__main__":

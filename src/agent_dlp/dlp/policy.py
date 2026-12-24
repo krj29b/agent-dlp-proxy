@@ -1,6 +1,6 @@
 """Local TOML policy loading and custom deny/domain scanning."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import re
 import tomllib
-from typing import Any
+from typing import Any, Literal
 
-from agent_dlp.dlp.types import PRIO_POLICY, Span
+from agent_dlp.dlp.types import PRIO_BLOCK, PRIO_POLICY, Span
 
+
+type MediaImagePolicy = Literal["allow", "block"]
 
 ROOT = Path(__file__).resolve().parents[3]
 POLICY_FINGERPRINT_ENV = "_AGENT_DLP_POLICY_FINGERPRINT"
@@ -29,10 +31,14 @@ MAX_POLICY_BYTES = 256 * 1024
 MAX_VALIDATION_ERRORS = 16
 POLICY_KEYS = frozenset({
     "mask_local_usernames", "mask_private_ips", "scan_encoded_values", "scan_normalized_values",
-    "allow_terms", "internal_domains", "deny_terms", "prose_ner",
+    "media_images", "allow_terms", "internal_domains", "deny_terms", "block_terms", "prose_ner",
 })
 PROSE_KEYS = frozenset({"enabled", "threshold", "use_onnx", "english_model", "polish_model"})
 DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+DATA_URI_IMAGE_RE = re.compile(
+    r"(?i)data:image/[A-Za-z0-9.+-]{1,64}(?:;[^,;\s]{1,64})*,\S",
+    re.ASCII,
+)
 
 
 class PolicyError(RuntimeError):
@@ -87,9 +93,16 @@ class ProseNerConfig:
     polish_model: str = ""
 
 
+def _terms_by_kind(pairs: Sequence[tuple[str, str]]) -> dict[str, list[str]]:
+    by_kind: dict[str, set[str]] = {}
+    for kind, term in pairs:
+        by_kind.setdefault(kind, set()).add(term)
+    return {kind: sorted(terms) for kind, terms in sorted(by_kind.items())}
+
+
 @dataclass(frozen=True)
 class Policy:
-    """Validated local DLP policy controlling PII toggles, terms, domains, and NER."""
+    """Validated local DLP policy controlling PII toggles, terms, domains, media, and NER."""
 
     mask_local_usernames: bool = True
     mask_private_ips: bool = True
@@ -97,23 +110,24 @@ class Policy:
     allow_terms: frozenset[str] = DEFAULT_ALLOW_TERMS
     internal_domains: tuple[str, ...] = ()
     deny_terms: tuple[tuple[str, str], ...] = ()
+    block_terms: tuple[tuple[str, str], ...] = ()
+    media_images: MediaImagePolicy = "allow"
     prose_ner: ProseNerConfig = ProseNerConfig()
     scan_normalized_values: bool = False
 
     def canonical_dict(self) -> dict[str, Any]:
         """Return a normalized dictionary capturing every setting that affects detection."""
-        by_kind: dict[str, set[str]] = {}
-        for kind, term in self.deny_terms:
-            by_kind.setdefault(kind, set()).add(term)
         threshold = 0.0 if self.prose_ner.threshold == 0 else float(self.prose_ner.threshold)
         return {
             "mask_local_usernames": self.mask_local_usernames,
             "mask_private_ips": self.mask_private_ips,
             "scan_normalized_values": self.scan_normalized_values,
             "scan_encoded_values": self.scan_encoded_values,
+            "media_images": self.media_images,
             "allow_terms": sorted(self.allow_terms),
             "internal_domains": sorted(set(self.internal_domains)),
-            "deny_terms": {kind: sorted(terms) for kind, terms in sorted(by_kind.items())},
+            "deny_terms": _terms_by_kind(self.deny_terms),
+            "block_terms": _terms_by_kind(self.block_terms),
             "prose_ner": {
                 "enabled": self.prose_ner.enabled,
                 "threshold": threshold,
@@ -182,12 +196,48 @@ def _parse_domains(value: object) -> tuple[str, ...]:
     return domains
 
 
-def _parse_deny_terms(section: dict[str, object], problems: _PolicyProblems) -> tuple[tuple[str, str], ...]:
-    """Flatten ``deny_terms`` category tables into ``(UPPER_KIND, term)`` pairs."""
+def _media_images(value: object, field: str = "media_images") -> MediaImagePolicy:
+    """Validate a ``media_images`` policy setting (``allow`` or ``block``)."""
+    if not isinstance(value, str):
+        raise PolicyError(f"{field} must be 'allow' or 'block'")
+    normalized = value.strip().lower()
+    if normalized == "allow":
+        return "allow"
+    if normalized == "block":
+        return "block"
+    raise PolicyError(f"{field} must be 'allow' or 'block'")
+
+
+def _env_media_images(name: str, default: MediaImagePolicy) -> MediaImagePolicy:
+    """Parse an optional ``media_images`` environment variable override."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return _media_images(raw, name)
+
+
+def _parse_media_images(data: dict[str, object], problems: _PolicyProblems) -> MediaImagePolicy:
+    """Parse ``media_images`` and apply any ``DLP_MEDIA_IMAGES`` environment override."""
+    configured: MediaImagePolicy = "allow"
+    try:
+        configured = _media_images(data.get("media_images", "allow"))
+    except PolicyError as exc:
+        problems.add(exc.errors[0])
+    try:
+        return _env_media_images("DLP_MEDIA_IMAGES", configured)
+    except PolicyError as exc:
+        problems.add(exc.errors[0])
+        return configured
+
+
+def _parse_term_table(
+    section: dict[str, object], field: str, problems: _PolicyProblems,
+) -> tuple[tuple[str, str], ...]:
+    """Flatten a term-list category table into ``(UPPER_KIND, term)`` pairs."""
     pairs: list[tuple[str, str]] = []
     for kind, values in section.items():
         clean_kind = re.sub(r"[^A-Z0-9_]", "_", kind.upper()).strip("_") or "CUSTOM"
-        entries = problems.collect(lambda values=values: _terms(values, "deny_terms category"), ())
+        entries = problems.collect(lambda values=values, field=field: _terms(values, field), ())
         pairs.extend((clean_kind, term) for term in entries)
     return tuple(pairs)
 
@@ -265,9 +315,12 @@ def _parse_policy(data: dict[str, object]) -> Policy:
     scan_encoded = problems.collect(
         lambda: _env_bool("DLP_SCAN_ENCODED_VALUES", scan_encoded_cfg), scan_encoded_cfg,
     )
+    media_images = _parse_media_images(data, problems)
     domains = problems.collect(lambda: _parse_domains(data.get("internal_domains", [])), ())
     deny_table = problems.collect(lambda: _table(data.get("deny_terms", {}), "deny_terms"), None)
-    deny_terms = _parse_deny_terms(deny_table, problems) if deny_table is not None else ()
+    deny_terms = _parse_term_table(deny_table, "deny_terms category", problems) if deny_table is not None else ()
+    block_table = problems.collect(lambda: _table(data.get("block_terms", {}), "block_terms"), None)
+    block_terms = _parse_term_table(block_table, "block_terms category", problems) if block_table is not None else ()
     prose_table = problems.collect(lambda: _table(data.get("prose_ner", {}), "prose_ner"), None)
     prose_ner = _parse_prose_config(prose_table, problems) if prose_table is not None else ProseNerConfig()
     problems.raise_if_any()
@@ -279,6 +332,8 @@ def _parse_policy(data: dict[str, object]) -> Policy:
         allow_terms=allow_terms,
         internal_domains=domains,
         deny_terms=deny_terms,
+        block_terms=block_terms,
+        media_images=media_images,
         prose_ner=prose_ner,
     )
 
@@ -300,16 +355,22 @@ def load_policy(path: Path | None = None) -> Policy:
         raise PolicyError(f"{source}: {exc}", errors=exc.errors) from None
 
 
-def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern[str]]], re.Pattern[str] | None]:
-    """Precompile deny-term and internal-domain regular expressions for fast scanning."""
+def _compile_term_patterns(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, re.Pattern[str]]]:
+    """Precompile literal word-bounded case-insensitive patterns grouped by category."""
     by_kind: dict[str, list[str]] = {}
-    for kind, term in policy.deny_terms:
+    for kind, term in pairs:
         by_kind.setdefault(kind, []).append(term)
-    deny_patterns = []
+    patterns: list[tuple[str, re.Pattern[str]]] = []
     for kind, terms in by_kind.items():
         ordered = sorted(set(terms), key=len, reverse=True)
         body = "|".join(map(re.escape, ordered))
-        deny_patterns.append((kind, re.compile(rf"(?i)(?<!\w)(?:{body})(?!\w)")))
+        patterns.append((kind, re.compile(rf"(?i)(?<!\w)(?:{body})(?!\w)")))
+    return patterns
+
+
+def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern[str]]], re.Pattern[str] | None]:
+    """Precompile deny-term and internal-domain regular expressions for fast scanning."""
+    deny_patterns = _compile_term_patterns(policy.deny_terms)
     domain_pattern = None
     if policy.internal_domains:
         ordered_domains = sorted(set(policy.internal_domains), key=len, reverse=True)
@@ -320,12 +381,20 @@ def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern[
     return deny_patterns, domain_pattern
 
 
+def compile_block_patterns(policy: Policy) -> list[tuple[str, re.Pattern[str]]]:
+    """Precompile block-term regular expressions for hard-blocking policy enforcement."""
+    return _compile_term_patterns(policy.block_terms)
+
+
 def scan_policy(
     text: str,
     deny_patterns: list[tuple[str, re.Pattern[str]]],
     domain_pattern: re.Pattern[str] | None,
+    *,
+    block_patterns: Sequence[tuple[str, re.Pattern[str]]] = (),
+    block_image_uris: bool = False,
 ) -> list[Span]:
-    """Emit spans for custom policy deny_terms and internal_domains."""
+    """Emit spans for custom policy deny_terms, internal_domains, block_terms, and image data URIs."""
     spans: list[Span] = []
     for kind, pattern in deny_patterns:
         for match in pattern.finditer(text):
@@ -333,4 +402,10 @@ def scan_policy(
     if domain_pattern is not None:
         for match in domain_pattern.finditer(text):
             spans.append(Span(match.start(), match.end(), "INTERNAL_DOMAIN", PRIO_POLICY, 1.0))
+    for kind, pattern in block_patterns:
+        for match in pattern.finditer(text):
+            spans.append(Span(match.start(), match.end(), kind, PRIO_BLOCK, 1.0, action="block"))
+    if block_image_uris and "data:" in text.lower():
+        for match in DATA_URI_IMAGE_RE.finditer(text):
+            spans.append(Span(match.start(), match.end(), "IMAGE_MEDIA", PRIO_BLOCK, 1.0, action="block"))
     return spans

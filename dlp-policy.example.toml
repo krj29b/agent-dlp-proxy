@@ -13,9 +13,14 @@ mask_private_ips = true
 scan_normalized_values = false
 
 # Optional bounded single-level encoded-value scanning (OFF by default).
-# When enabled, decodes bounded base64/base64url/hex runs and matches encoded forms of long deny_terms.
+# When enabled, decodes bounded base64/base64url/hex runs and matches encoded forms of long deny_terms/block_terms.
 # Override with DLP_SCAN_ENCODED_VALUES=1 or 0.
 scan_encoded_values = false
+
+# Optional image-media policy ("allow" or "block"; default "allow").
+# When set to "block", rejects inline/referenced image blocks across Anthropic, OpenAI, Gemini, and data:image/ URIs.
+# Override with DLP_MEDIA_IMAGES=allow or block.
+media_images = "allow"
 
 # Terms never masked by optional Layer 4 prose NER (case-insensitive, supports multi-word spans).
 # Explicit deny_terms, internal_domains, structured PII, and Layer 1 secrets take precedence over allow_terms.
@@ -43,6 +48,16 @@ PERSON = [
 ]
 PROJECT = [
   # "Project Apollo",
+]
+
+# Custom restricted terms that hard-block the entire request locally (HTTP 403 / policy_blocked)
+# instead of redacting and forwarding.
+[block_terms]
+PROJECT = [
+  # "Project Falcon",
+]
+LEGAL = [
+  # "Matter 2026-0001",
 ]
 
 # Optional Layer 4: prose-only NER (OFF by default; zero ML loaded at startup).

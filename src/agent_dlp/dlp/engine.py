@@ -1,7 +1,7 @@
 """Orchestrator combining Layers 1-4 with single-pass masking and offset-only caching."""
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -19,7 +19,7 @@ from agent_dlp.dlp.encoded import (
 )
 from agent_dlp.dlp.normalization import NormalizationBudget, NormalizationLimit, inspection_view
 from agent_dlp.dlp.pii import scan_pii
-from agent_dlp.dlp.policy import Policy, compile_policy_patterns, load_policy, scan_policy
+from agent_dlp.dlp.policy import Policy, compile_block_patterns, compile_policy_patterns, load_policy, scan_policy
 from agent_dlp.dlp.provenance import (
     LAYER_NAMES, ActiveEvaluationStatus, DetectorProvenance, EvaluationStatus, LayerName, detector_provenance,
 )
@@ -107,6 +107,26 @@ class SensitiveJsonField(ValueError):
     """A strict request contains a detection in a field that must stay intact."""
 
 
+class PolicyBlocked(ValueError):
+    """A request matched a configured hard-blocking policy rule."""
+
+    def __init__(
+        self,
+        message: str = "DLP policy blocked the request",
+        *,
+        reason: Literal["policy_blocked", "media_blocked"] = "policy_blocked",
+    ) -> None:
+        super().__init__(message)
+        self.reason: Literal["policy_blocked", "media_blocked"] = reason
+
+
+class MediaBlocked(PolicyBlocked):
+    """A request contained image media blocked by ``media_images = 'block'``."""
+
+    def __init__(self, message: str = "DLP policy blocked image media in the request") -> None:
+        super().__init__(message, reason="media_blocked")
+
+
 class IncompleteEvaluation(RuntimeError):
     """A required detection layer failed or exhausted its evaluation budget."""
 
@@ -163,9 +183,9 @@ def mapping_bytes(mapping: Mapping[str, str]) -> int:
     return sum(_utf8_len(placeholder) + _utf8_len(original) for placeholder, original in mapping.items())
 
 
-def _cache_entry_bytes(digest: bytes, compact: tuple[tuple[int, int, str, bool, bool], ...]) -> int:
+def _cache_entry_bytes(digest: bytes, compact: tuple[tuple[int, int, str, bool, bool, bool], ...]) -> int:
     """Estimate logical byte cost of one offset-only span cache entry."""
-    return len(digest) + sum(18 + _utf8_len(kind) for _, _, kind, _, _ in compact)
+    return len(digest) + sum(19 + _utf8_len(kind) for _, _, kind, _, _, _ in compact)
 
 
 def _token_kind(placeholder: str) -> str:
@@ -498,6 +518,48 @@ def _child_context(context: WalkContext, key: str, value: Any) -> WalkContext:
     return "payload"
 
 
+_IMAGE_NON_PAYLOAD_CONTEXTS: frozenset[WalkContext] = frozenset({"tool_def", "schema", "schema_map", "config"})
+
+
+def _is_image_media_type(value: object) -> bool:
+    """Return True when ``value`` is an ``image/*`` MIME type."""
+    if not isinstance(value, str):
+        return False
+    return value.partition(";")[0].strip().lower().startswith("image/")
+
+
+def _has_image_url_value(value: object) -> bool:
+    """Return True when an ``image_url`` field carries a non-empty URL string or ``{url}`` dict."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, Mapping):
+        url = value.get("url")
+        return isinstance(url, str) and bool(url.strip())
+    return False
+
+
+def _is_image_type_block(container: Mapping[str, Any], context: WalkContext) -> bool:
+    """Return True for explicit image content-block ``type`` markers."""
+    block_type = container.get("type")
+    if block_type in ("image_url", "input_image"):
+        return True
+    return block_type == "image" and (context == "envelope" or isinstance(container.get("source"), Mapping))
+
+
+def _is_image_block_container(container: Mapping[str, Any], context: WalkContext) -> bool:
+    """Return True for inline or referenced image blocks outside tool/schema definitions."""
+    if context in _IMAGE_NON_PAYLOAD_CONTEXTS:
+        return False
+    if any(_is_image_media_type(container.get(field)) for field in ("media_type", "mimeType", "mime_type")):
+        return True
+    if _is_image_type_block(container, context):
+        return True
+    if "image_url" in container and _has_image_url_value(container["image_url"]):
+        return True
+    b64 = container.get("b64_json")
+    return isinstance(b64, str) and bool(b64.strip())
+
+
 def _is_binary_media_field(context: WalkContext, container: Mapping[str, Any], key: str) -> bool:
     """Return True for binary multimodal payload fields excluded from encoded scanning."""
     if context != "envelope":
@@ -517,6 +579,7 @@ def _walk_entry(
     context: WalkContext,
     check_preserved: CheckPreserved | None,
     on_binary: Callable[[str, str], str] | None,
+    on_dict: Callable[[Mapping[str, Any], WalkContext], None] | None,
 ) -> Any:
     if check_preserved is not None:
         check_preserved(key, "", "key")
@@ -528,7 +591,7 @@ def _walk_entry(
         if check_preserved is not None:
             check_preserved(item, key, "metadata field")
         return item
-    return _walk(item, transform, _child_context(context, key, item), check_preserved, on_binary, key=key)
+    return _walk(item, transform, _child_context(context, key, item), check_preserved, on_binary, on_dict, key=key)
 
 
 def _walk(
@@ -537,16 +600,19 @@ def _walk(
     context: WalkContext,
     check_preserved: CheckPreserved | None,
     on_binary: Callable[[str, str], str] | None = None,
+    on_dict: Callable[[Mapping[str, Any], WalkContext], None] | None = None,
     *,
     key: str = "",
 ) -> Any:
     if isinstance(value, str):
         return transform(value, "")
     if isinstance(value, list):
-        return [_walk(item, transform, context, check_preserved, on_binary) for item in value]
+        return [_walk(item, transform, context, check_preserved, on_binary, on_dict) for item in value]
     if isinstance(value, dict):
+        if on_dict is not None:
+            on_dict(value, context)
         return {
-            name: _walk_entry(value, name, item, transform, context, check_preserved, on_binary)
+            name: _walk_entry(value, name, item, transform, context, check_preserved, on_binary, on_dict)
             for name, item in value.items()
         }
     if check_preserved is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -591,7 +657,7 @@ class Scanner:
         self._retired_minted = 0
         self._retired_reused = 0
         self._retired_evictions = 0
-        self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str, bool, bool], ...]] = OrderedDict()
+        self.sanitize_cache: OrderedDict[bytes, tuple[tuple[int, int, str, bool, bool, bool], ...]] = OrderedDict()
         self._cache_sizes: dict[bytes, int] = {}
         self._cache_bytes = 0
         self._cache_peak_bytes = 0
@@ -599,6 +665,7 @@ class Scanner:
         self._cache_misses = 0
         self._completed_layers: set[LayerName] = set()
         self._deny_patterns, self._domain_pattern = compile_policy_patterns(self.policy)
+        self._block_patterns = compile_block_patterns(self.policy)
         self._encoded_policy: EncodedPolicyMatcher = (
             compile_encoded_policy(self.policy) if self.policy.scan_encoded_values else EncodedPolicyMatcher()
         )
@@ -781,7 +848,10 @@ class Scanner:
         )
 
     def _remember(self, digest: bytes, spans: list[Span]) -> None:
-        compact = tuple((span.start, span.end, span.kind, span.encoded, span.normalized) for span in spans)
+        compact = tuple(
+            (span.start, span.end, span.kind, span.encoded, span.normalized, span.action == "block")
+            for span in spans
+        )
         size = _cache_entry_bytes(digest, compact)
         if size > self.max_cache_bytes:
             return
@@ -797,17 +867,44 @@ class Scanner:
             self._cache_bytes = max(0, self._cache_bytes - self._cache_sizes.pop(old_digest, 0))
         self._cache_peak_bytes = max(self._cache_peak_bytes, self._cache_bytes)
 
+    def _scan_policy(self, text: str) -> list[Span]:
+        return scan_policy(
+            text,
+            self._deny_patterns,
+            self._domain_pattern,
+            block_patterns=self._block_patterns,
+            block_image_uris=self.policy.media_images == "block",
+        )
+
     def _configured_layers(self, text: str) -> tuple[tuple[LayerName, Callable[[], list[Span]]], ...]:
         """Return ordered (layer_name, scan_fn) pairs for all configured detection layers."""
         layers: list[tuple[LayerName, Callable[[], list[Span]]]] = [
             ("secrets", lambda: scan_secrets(text)),
             ("pii", lambda: scan_pii(text, self.policy)),
-            ("policy", lambda: scan_policy(text, self._deny_patterns, self._domain_pattern)),
+            ("policy", lambda: self._scan_policy(text)),
         ]
         if self.prose_ner is not None:
             prose = self.prose_ner
             layers.append(("prose_ner", lambda: prose.scan(text)))
         return tuple(layers)
+
+    @staticmethod
+    def _raise_if_blocked(spans: Sequence[Span]) -> None:
+        """Raise PolicyBlocked or MediaBlocked when any resolved span carries ``action='block'``."""
+        saw_media = False
+        for span in spans:
+            if span.action != "block":
+                continue
+            if span.kind != "IMAGE_MEDIA":
+                raise PolicyBlocked()
+            saw_media = True
+        if saw_media:
+            raise MediaBlocked()
+
+    @staticmethod
+    def _check_media_dict(container: Mapping[str, Any], context: WalkContext) -> None:
+        if _is_image_block_container(container, context):
+            raise MediaBlocked()
 
     @staticmethod
     def _run_layer(
@@ -830,7 +927,7 @@ class Scanner:
         findings = [
             *scan_secrets(view.text),
             *scan_pii(view.text, self.policy),
-            *scan_policy(view.text, self._deny_patterns, self._domain_pattern),
+            *self._scan_policy(view.text),
         ]
         return [view.project(span) for span in findings]
 
@@ -838,7 +935,7 @@ class Scanner:
         """Run deterministic Layers 1 and 3 on decoded text without recursion or PII scanning."""
         return [
             *scan_secrets(decoded),
-            *scan_policy(decoded, self._deny_patterns, self._domain_pattern),
+            *self._scan_policy(decoded),
         ]
 
     def _run_encoded_layer(
@@ -969,8 +1066,11 @@ class Scanner:
                 self._cache_hits += 1
                 self.sanitize_cache.move_to_end(digest)
                 return [
-                    Span(start, end, kind, 0, encoded=encoded, normalized=normalized)
-                    for start, end, kind, encoded, normalized in cached
+                    Span(
+                        start, end, kind, 0,
+                        encoded=encoded, normalized=normalized, action="block" if blocked else "redact",
+                    )
+                    for start, end, kind, encoded, normalized, blocked in cached
                 ]
             self._cache_misses += 1
         skipped_before = encoded_budget.skipped if encoded_budget is not None else 0
@@ -991,8 +1091,31 @@ class Scanner:
         evaluation = self.evaluate_text(
             text, encoded_budget=budget, fail_on_encoded_budget=False, normalization_budget=limits,
         )
-        if self._require_complete(evaluation):
+        spans = self._require_complete(evaluation)
+        if spans:
+            self._raise_if_blocked(spans)
             raise SensitiveJsonField(f"DLP detected sensitive data in a JSON {field}")
+
+    def _has_block_rules(self) -> bool:
+        return bool(self._block_patterns) or self.policy.media_images == "block"
+
+    @staticmethod
+    def _record_sanitize_telemetry(
+        telemetry: RequestScanTelemetry | None,
+        normalized_count: int,
+        encoded_count: int,
+        encoded_budget: EncodedScanBudget | None,
+    ) -> None:
+        if telemetry is None:
+            return
+        telemetry.normalized_detections = normalized_count
+        telemetry.encoded_detections = encoded_count
+        telemetry.encoded_scan_skipped = encoded_budget.skipped if encoded_budget is not None else 0
+
+    def _commit_if_requested(self, vault: SessionVault, mapping: Mapping[str, str], *, commit: bool, scope: str | None) -> None:
+        if commit and scope:
+            vault.commit(mapping)
+            self._enforce_total_vault_budget(vault)
 
     def sanitize(
         self,
@@ -1057,28 +1180,42 @@ class Scanner:
             parts.append(text[cursor:])
             return "".join(parts)
 
+        has_block_rules = self._has_block_rules()
+
+        def check_secret_key_blocks(text: str, *, skip_encoded: bool) -> None:
+            if not (has_block_rules and text.strip()):
+                return
+            spans = self._resolve_cached(
+                text, encoded_budget=encoded_budget, skip_encoded=skip_encoded,
+                normalization_budget=normalization_budget,
+            )
+            self._raise_if_blocked(spans)
+
         def sanitize_text(text: str, key: str, *, skip_encoded: bool = False) -> str:
             if key.lower() in SECRET_KEYS and text:
+                check_secret_key_blocks(text, skip_encoded=skip_encoded)
                 return mask("SECRET", text)
             if not text.strip():
                 return text
             spans = self._resolve_cached(
                 text, encoded_budget=encoded_budget, skip_encoded=skip_encoded, normalization_budget=normalization_budget,
             )
+            self._raise_if_blocked(spans)
             return apply_with_tracking(text, spans)
 
-        sanitized = _walk(
-            payload,
-            sanitize_text,
-            "root",
-            None,
-            lambda text, key: sanitize_text(text, key, skip_encoded=True),
-        )
-        if telemetry is not None:
-            telemetry.normalized_detections = len(normalized_placeholders)
-            telemetry.encoded_detections = len(encoded_placeholders)
-            telemetry.encoded_scan_skipped = encoded_budget.skipped if encoded_budget is not None else 0
-        if commit and scope:
-            vault.commit(mapping)
-            self._enforce_total_vault_budget(vault)
+        on_dict = self._check_media_dict if self.policy.media_images == "block" else None
+        try:
+            sanitized = _walk(
+                payload,
+                sanitize_text,
+                "root",
+                None,
+                lambda text, key: sanitize_text(text, key, skip_encoded=True),
+                on_dict,
+            )
+        except Exception:
+            mapping.clear()
+            raise
+        self._record_sanitize_telemetry(telemetry, len(normalized_placeholders), len(encoded_placeholders), encoded_budget)
+        self._commit_if_requested(vault, mapping, commit=commit, scope=scope)
         return sanitized, mapping

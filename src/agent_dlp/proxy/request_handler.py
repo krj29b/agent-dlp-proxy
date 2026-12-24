@@ -11,6 +11,7 @@ from agent_dlp.dlp.engine import (
     DEFAULT_SCOPE,
     BudgetExceeded,
     IncompleteEvaluation,
+    PolicyBlocked,
     RequestScanTelemetry,
     Scanner,
     SensitiveJsonField,
@@ -206,6 +207,8 @@ async def scan_request(
 
 def classify_protection_failure(exc: Exception) -> tuple[int, bytes | None, str]:
     """Map a request-protection exception to ``(http_status, body_or_none, reason_code)``."""
+    if isinstance(exc, PolicyBlocked):
+        return 403, str(exc).encode("ascii"), exc.reason
     if isinstance(exc, RequestTooLarge):
         return 413, b"DLP request body exceeds the size limit", "request_too_large"
     if isinstance(exc, (BodyEncodingError, SensitiveJsonField)):

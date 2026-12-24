@@ -137,6 +137,14 @@ REASON_EXPLANATIONS: Mapping[str, ReasonExplanation] = MappingProxyType({
         "The HTTP message used an unsupported Content-Encoding value.",
         "Use identity, gzip, deflate, or zstd encoding.",
     ),
+    "policy_blocked": ReasonExplanation(
+        "The request matched a configured block_terms policy rule.",
+        "Remove the restricted term from the prompt or tool output, or review [block_terms] in dlp-policy.toml.",
+    ),
+    "media_blocked": ReasonExplanation(
+        'The request contained inline or referenced image media blocked by media_images = "block".',
+        'Remove image attachments or set media_images = "allow" in dlp-policy.toml if images are permitted.',
+    ),
 })
 
 

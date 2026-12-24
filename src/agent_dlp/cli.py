@@ -709,8 +709,9 @@ def _scan_one(scanner: Scanner, path: str | None, input_id: str) -> tuple[ScanRe
     return report, 0 if report.decision == "allow" else 1
 
 
-def _finish_batch(summary: ScanSummary, exit_code: int, *, json_output: bool) -> None:
-    decision = {0: "allow", 1: "redact", 2: "indeterminate", 3: "indeterminate"}[exit_code]
+def _finish_batch(summary: ScanSummary, exit_code: int, *, json_output: bool, had_deny: bool = False) -> None:
+    finding_decision = "deny" if had_deny else "redact"
+    decision = {0: "allow", 1: finding_decision, 2: "indeterminate", 3: "indeterminate"}[exit_code]
     if json_output:
         status = "error" if summary.inputs_failed else "completed"
         _write_local_stdout(
@@ -731,6 +732,7 @@ def _scan_batch(scanner: Scanner, paths: Sequence[str], *, json_output: bool) ->
     # Execution failures take precedence over input errors, then findings.
     priority = (0, 1, 3, 2)
     exit_code = 0
+    had_deny = False
     for index, path in enumerate(paths, 1):
         input_id = f"input-{index}"
         report, code = _scan_one(scanner, path, input_id)
@@ -738,13 +740,14 @@ def _scan_batch(scanner: Scanner, paths: Sequence[str], *, json_output: bool) ->
             _write_local_stdout(",")
         _emit_scan(report, json_output=json_output, batch_id=input_id)
         exit_code = max(exit_code, code, key=priority.index)
+        had_deny = had_deny or report.decision == "deny"
         summary = ScanSummary(
             summary.inputs_scanned + report.summary.inputs_scanned,
             summary.inputs_failed + report.summary.inputs_failed,
             summary.findings + report.summary.findings,
             summary.truncated or report.summary.truncated,
         )
-    _finish_batch(summary, exit_code, json_output=json_output)
+    _finish_batch(summary, exit_code, json_output=json_output, had_deny=had_deny)
     return exit_code
 
 
@@ -765,7 +768,7 @@ def _inspect_exit_code(report: InspectReport) -> int:
     if report.status == "completed":
         return 0
     code = report.errors[0].code if report.errors else "internal_error"
-    if code in {"sensitive_field", "mapping_budget", "request_too_large"}:
+    if code in {"policy_blocked", "media_blocked", "sensitive_field", "mapping_budget", "request_too_large"}:
         return 1
     if code in {
         "input_too_large", "invalid_utf8", "unsupported_file_type",

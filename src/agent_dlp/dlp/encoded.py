@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from agent_dlp.dlp.policy import Policy
-from agent_dlp.dlp.types import PRIO_POLICY, Span
+from agent_dlp.dlp.types import PRIO_BLOCK, PRIO_POLICY, Span, SpanAction
 
 
 MIN_BASE64_CANDIDATE_LEN = 32
@@ -95,16 +95,26 @@ class EncodedScanBudget:
 
 @dataclass(frozen=True)
 class EncodedPolicyMatcher:
-    """Compiled encoded-form patterns for sufficiently long policy deny_terms."""
+    """Compiled encoded-form patterns for sufficiently long policy deny_terms and block_terms."""
 
     base64_patterns: tuple[tuple[str, re.Pattern[str]], ...] = ()
     hex_patterns: tuple[tuple[str, re.Pattern[str]], ...] = ()
     percent_patterns: tuple[tuple[str, re.Pattern[str]], ...] = ()
+    block_base64_patterns: tuple[tuple[str, re.Pattern[str]], ...] = ()
+    block_hex_patterns: tuple[tuple[str, re.Pattern[str]], ...] = ()
+    block_percent_patterns: tuple[tuple[str, re.Pattern[str]], ...] = ()
 
     @property
     def is_empty(self) -> bool:
         """Return True when no encoded policy patterns are compiled."""
-        return not (self.base64_patterns or self.hex_patterns or self.percent_patterns)
+        return not (
+            self.base64_patterns
+            or self.hex_patterns
+            or self.percent_patterns
+            or self.block_base64_patterns
+            or self.block_hex_patterns
+            or self.block_percent_patterns
+        )
 
 
 def is_binary_media_type(value: object) -> bool:
@@ -373,7 +383,7 @@ def _evaluate_decoded(
     if not inner:
         return True, None
     winner = _best_inner_span(inner)
-    return True, Span(orig_start, orig_end, winner.kind, winner.priority, winner.score, encoded=True)
+    return True, Span(orig_start, orig_end, winner.kind, winner.priority, winner.score, encoded=True, action=winner.action)
 
 
 def _scan_b64_candidate(
@@ -539,17 +549,25 @@ def _compile_alternations(by_kind: dict[str, set[str]]) -> tuple[tuple[str, re.P
     return tuple(compiled)
 
 
-def compile_encoded_policy(policy: Policy) -> EncodedPolicyMatcher:
-    """Precompile encoded-form patterns for up to 512 eligible ``deny_terms`` entries."""
+def _collect_encoded_variants(
+    pairs: Sequence[tuple[str, str]],
+    remaining: int,
+) -> tuple[
+    tuple[tuple[str, re.Pattern[str]], ...],
+    tuple[tuple[str, re.Pattern[str]], ...],
+    tuple[tuple[str, re.Pattern[str]], ...],
+    int,
+]:
+    """Compile encoded-form patterns for up to ``remaining`` eligible term entries."""
     b64_by_kind: dict[str, set[str]] = {}
     hex_by_kind: dict[str, set[str]] = {}
     pct_by_kind: dict[str, set[str]] = {}
     seen: set[tuple[str, str]] = set()
     eligible = 0
-    for kind, term in policy.deny_terms:
+    for kind, term in pairs:
         if (kind, term) in seen or len(term.encode("utf-8")) < MIN_POLICY_TERM_BYTES:
             continue
-        if eligible >= MAX_POLICY_VARIANT_TERMS:
+        if eligible >= remaining:
             break
         seen.add((kind, term))
         eligible += 1
@@ -560,10 +578,27 @@ def compile_encoded_policy(policy: Policy) -> EncodedPolicyMatcher:
             hex_by_kind.setdefault(kind, set()).update(hex_vars)
         if pct_vars:
             pct_by_kind.setdefault(kind, set()).update(pct_vars)
+    return (
+        _compile_alternations(b64_by_kind),
+        _compile_alternations(hex_by_kind),
+        _compile_alternations(pct_by_kind),
+        remaining - eligible,
+    )
+
+
+def compile_encoded_policy(policy: Policy) -> EncodedPolicyMatcher:
+    """Precompile encoded-form patterns for up to 512 eligible ``block_terms`` and ``deny_terms``."""
+    block_b64, block_hex, block_pct, remaining = _collect_encoded_variants(
+        policy.block_terms, MAX_POLICY_VARIANT_TERMS,
+    )
+    deny_b64, deny_hex, deny_pct, _ = _collect_encoded_variants(policy.deny_terms, remaining)
     return EncodedPolicyMatcher(
-        base64_patterns=_compile_alternations(b64_by_kind),
-        hex_patterns=_compile_alternations(hex_by_kind),
-        percent_patterns=_compile_alternations(pct_by_kind),
+        base64_patterns=deny_b64,
+        hex_patterns=deny_hex,
+        percent_patterns=deny_pct,
+        block_base64_patterns=block_b64,
+        block_hex_patterns=block_hex,
+        block_percent_patterns=block_pct,
     )
 
 
@@ -604,6 +639,8 @@ def _scan_policy_group(
     char_re: re.Pattern[str] | None,
     max_original_bytes: int,
     allow_b64_pad: bool = False,
+    priority: int = PRIO_POLICY,
+    action: SpanAction = "redact",
 ) -> list[Span]:
     """Emit encoded policy spans for one encoding family, extending runs only when ``char_re`` is set."""
     spans: list[Span] = []
@@ -617,7 +654,7 @@ def _scan_policy_group(
                 )
             else:
                 start, end = match.start(), match.end()
-            spans.append(Span(start, end, kind, PRIO_POLICY, 1.0, encoded=True))
+            spans.append(Span(start, end, kind, priority, 1.0, encoded=True, action=action))
     return spans
 
 
@@ -628,10 +665,25 @@ def _scan_encoded_policy(
     skip_starts: tuple[int, ...],
     max_original_bytes: int,
 ) -> list[Span]:
-    """Emit policy spans for base64, hex, and percent-encoded ``deny_terms``."""
+    """Emit policy spans for base64, hex, and percent-encoded ``block_terms`` and ``deny_terms``."""
     if matcher.is_empty:
         return []
     return [
+        *_scan_policy_group(
+            text, matcher.block_base64_patterns, skip_intervals, skip_starts,
+            char_re=_B64_CHAR_RE, max_original_bytes=max_original_bytes, allow_b64_pad=True,
+            priority=PRIO_BLOCK, action="block",
+        ),
+        *_scan_policy_group(
+            text, matcher.block_hex_patterns, skip_intervals, skip_starts,
+            char_re=_HEX_CHAR_RE, max_original_bytes=max_original_bytes,
+            priority=PRIO_BLOCK, action="block",
+        ),
+        *_scan_policy_group(
+            text, matcher.block_percent_patterns, skip_intervals, skip_starts,
+            char_re=None, max_original_bytes=max_original_bytes,
+            priority=PRIO_BLOCK, action="block",
+        ),
         *_scan_policy_group(
             text, matcher.base64_patterns, skip_intervals, skip_starts,
             char_re=_B64_CHAR_RE, max_original_bytes=max_original_bytes, allow_b64_pad=True,

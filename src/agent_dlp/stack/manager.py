@@ -1193,17 +1193,27 @@ def _project_detector(detector: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _project_policy_and_encoded(data: dict[str, Any], out: dict[str, Any]) -> None:
-    """Populate optional encoded-scanning policy flags and counters."""
-    if out["policy"] is not None and "scan_encoded_values" in data["policy"]:
-        out["policy"]["scan_encoded_values"] = _project_stat(data["policy"]["scan_encoded_values"], bool)
-    if out["policy"] is not None and "scan_normalized_values" in data["policy"]:
-        out["policy"]["scan_normalized_values"] = _project_stat(data["policy"]["scan_normalized_values"], bool)
+    """Populate optional policy flags, media policy, and encoded-scanning counters."""
+    if out["policy"] is not None:
+        raw_policy = data["policy"]
+        for key in ("scan_encoded_values", "scan_normalized_values"):
+            if key in raw_policy:
+                out["policy"][key] = _project_stat(raw_policy[key], bool)
+        if "block_terms_count" in raw_policy:
+            out["policy"]["block_terms_count"] = _project_stat(raw_policy["block_terms_count"], int)
+        if "media_images" in raw_policy:
+            media_images = _project_stat(raw_policy["media_images"], str)
+            if media_images not in ("allow", "block"):
+                raise ValueError
+            out["policy"]["media_images"] = media_images
     _project_optional_ints(data, out, ("encoded_detections", "encoded_scan_skipped"))
     _project_optional_ints(data, out, ("normalized_detections", "normalization_incomplete"))
 
 
 def _apply_optional_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:
     """Populate optional v2 DLP stats sections (limits, budgets, detector, transport, usage)."""
+    if out["blocked_by_status"] is not None:
+        _project_optional_ints(data["blocked_by_status"], out["blocked_by_status"], ("403",))
     if out["restoration"] is not None:
         count = data["restoration"]["fallbacks"].get("output_limit", 0)
         out["restoration"]["fallbacks"]["output_limit"] = _project_stat(count, int)
@@ -1251,10 +1261,14 @@ def _dlp_summary(data: dict[str, Any]) -> str:
     if data["in_flight"] is not None:
         fields.append(f"in-flight {data['in_flight']}")
     if policy := data["policy"]:
-        fields.append(
-            f"policy {policy['deny_terms_count']} deny, "
-            f"{policy['internal_domains_count']} domains, {policy['allow_terms_count']} allow"
-        )
+        policy_parts = [f"{policy['deny_terms_count']} deny"]
+        if block_count := policy.get("block_terms_count"):
+            policy_parts.append(f"{block_count} block")
+        policy_parts.append(f"{policy['internal_domains_count']} domains")
+        policy_parts.append(f"{policy['allow_terms_count']} allow")
+        if policy.get("media_images") == "block":
+            policy_parts.append("images=block")
+        fields.append(f"policy {', '.join(policy_parts)}")
     return f"DLP ({' | '.join(fields)})" if fields else "DLP"
 
 
@@ -1340,10 +1354,10 @@ def _render_dlp(data: dict[str, Any]) -> list[str]:
     if not data["available"]:
         return ["DLP", "No stats file (logs/dlp-stats.json)"]
     statuses = data["blocked_by_status"] or {}
-    headers = ("Reqs", "Masked", "415", "413", "422", "503", "Blocked", "Secrets", "Redactions")
+    headers = ("Reqs", "Masked", "415", "403", "413", "422", "503", "Blocked", "Secrets", "Redactions")
     values = (
         data["requests"], data["requests_with_redactions"], data["rejected"],
-        *(statuses.get(status, "-") for status in ("413", "422", "503")),
+        *(statuses.get(status, "-") for status in ("403", "413", "422", "503")),
         data["blocked"], data["secrets_total"], data["redactions_total"],
     )
     table, _ = render_table(headers, [tuple(map(str, values))], align_right=range(len(headers)))

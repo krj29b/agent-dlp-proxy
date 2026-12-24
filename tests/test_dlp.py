@@ -61,21 +61,21 @@ from agent_dlp.dlp.encoded import (
 )
 from agent_dlp.dlp.engine import (
     BudgetExceeded, DEFAULT_SCOPE, IncompleteEvaluation, MAX_MAPPINGS, MAX_SESSION_MAPPINGS,
-    RequestScanTelemetry, SensitiveJsonField, SessionVault, walk,
+    MediaBlocked, PolicyBlocked, RequestScanTelemetry, SensitiveJsonField, SessionVault, walk,
 )
 from agent_dlp.dlp.local import (
     MAX_INPUT_BYTES, MAX_REPORTED_FINDINGS, UnsupportedInputError, read_bounded_file, read_bounded_stdin,
     sanitize_text_input, scan_text_input,
 )
 from agent_dlp.dlp.policy import (
-    MAX_POLICY_BYTES, MAX_VALIDATION_ERRORS as MAX_POLICY_ERRORS, POLICY_FINGERPRINT_ENV, Policy, PolicyError,
+    DATA_URI_IMAGE_RE, MAX_POLICY_BYTES, MAX_VALIDATION_ERRORS as MAX_POLICY_ERRORS, POLICY_FINGERPRINT_ENV, Policy, PolicyError,
     ProseNerConfig, load_policy,
 )
 from agent_dlp.dlp.provenance import DETECTOR_SET_VERSION, detector_provenance, detector_set_digest
 from agent_dlp.dlp.prose import extract_prose_segments
 from agent_dlp.dlp.secrets import _scan_structured, scan_secrets
 from agent_dlp.dlp.sse import split_safe_and_hold
-from agent_dlp.dlp.types import PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, apply_spans, is_allowed, resolve_spans
+from agent_dlp.dlp.types import PRIO_BLOCK, PRIO_LITERAL, PRIO_PII, PRIO_POLICY, PRIO_PROSE, PRIO_SECRET, Span, apply_spans, is_allowed, resolve_spans
 from agent_dlp.proxy import addon as dlp_headroom_addon
 from agent_dlp.proxy import (
     events as proxy_events,
@@ -278,7 +278,7 @@ class AgentCliTests(unittest.TestCase):
             self.assertEqual(report["recent"], [{"endpoint": "api.example/last"}])
             self.assertNotIn("unrecognized", report)
             row = format_dlp_stats(path)[3].split()
-            self.assertEqual(row, ["12", "0", "0", "-", "-", "-", "7", "0", "0"])
+            self.assertEqual(row, ["12", "0", "0", "-", "-", "-", "-", "7", "0", "0"])
             self.assertEqual(self._stats_json(root, Mode.DLP_ONLY, "--recent", "0")["dlp"]["recent"], [])
 
     def _stats_json(self, root: Path, mode: Mode, *options: str) -> dict[str, Any]:
@@ -1059,6 +1059,70 @@ class LocalScannerTests(unittest.TestCase):
                         else:
                             self.assertTrue(err)
                             self.assertEqual(out, "")
+
+    def test_scan_sanitize_and_inspect_block_terms_and_media_images(self) -> None:
+        block_term = "UltraBlockedCodename"
+        image_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            policy_path = root / "block-policy.toml"
+            policy_path.write_text(
+                f'media_images = "block"\n[block_terms]\nRESTRICTED = ["{block_term}"]\n',
+                encoding="utf-8",
+            )
+            term_file = root / "private-term-canary.txt"
+            clean_file = root / "clean.txt"
+            term_file.write_text(f"line 1\nMention {block_term}\n", encoding="utf-8")
+            clean_file.write_text("clean text\n", encoding="utf-8")
+
+            scan_status, scan_out, scan_err = self._invoke(
+                "--dlp-policy-file", str(policy_path), "scan", "--json", str(term_file),
+            )
+            self.assertEqual((scan_status, scan_err), (1, ""))
+            scan_report = json.loads(scan_out)
+            self.assertEqual(scan_report["decision"], "deny")
+            self.assertEqual(scan_report["findings"][0]["action"], "block")
+            self.assertEqual(scan_report["findings"][0]["category"], "RESTRICTED")
+            self.assertNotIn(block_term, scan_out)
+
+            batch_status, batch_out, batch_err = self._invoke(
+                "--dlp-policy-file", str(policy_path), "scan", "--json", str(clean_file), str(term_file),
+            )
+            self.assertEqual((batch_status, batch_err), (1, ""))
+            self.assertEqual(json.loads(batch_out)["decision"], "deny")
+
+            san_status, san_out, san_err = self._invoke(
+                "--dlp-policy-file", str(policy_path), "sanitize", str(term_file),
+            )
+            self.assertEqual((san_status, san_out), (1, ""))
+            self.assertIn("blocked", san_err.lower())
+            self.assertNotIn(block_term, san_err)
+
+            term_json = root / "private-block-req.json"
+            term_json.write_text(json.dumps({"input": f"Discuss {block_term}"}), encoding="utf-8")
+            img_json = root / "private-img-req.json"
+            img_json.write_text(json.dumps({
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_uri}}]}],
+            }), encoding="utf-8")
+            for src, expected_code, marker in (
+                (term_json, "policy_blocked", block_term),
+                (img_json, "media_blocked", image_uri),
+            ):
+                for flags in ((), ("--json",)):
+                    with self.subTest(code=expected_code, flags=flags):
+                        st, out, err = self._invoke(
+                            "--dlp-policy-file", str(policy_path), "inspect", str(src), *flags,
+                        )
+                        self.assertEqual(st, 1)
+                        self.assertNotIn(src.name, out + err)
+                        self.assertNotIn(marker, out + err)
+                        if flags:
+                            rep = json.loads(out)
+                            self.assertEqual((rep["status"], rep["blocked"], rep["transformed_request"]), ("error", True, None))
+                            self.assertEqual(rep["errors"][0]["code"], expected_code)
+                        else:
+                            self.assertEqual(out, "")
+                            self.assertIn(expected_code, err)
 
     def test_inspect_rejects_oversize_symlink_invalid_json_and_budget_errors(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -3322,7 +3386,7 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(request.host, "api.openai.com")
             self.assertEqual(request.content, b'{"input":"sample"}')
             self.assertFalse(addon.mappings)
-            self.assertEqual(addon.stats.data["blocked_by_status"], {"413": 0, "422": 0, "503": 1})
+            self.assertEqual(addon.stats.data["blocked_by_status"], {"403": 0, "413": 0, "422": 0, "503": 1})
 
     def test_request_rejects_unsupported_formats_with_415(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -3457,8 +3521,64 @@ class DlpHookTests(unittest.TestCase):
             asyncio.run(addon.request(cast(HTTPFlow, missing_body)))
             self.assertEqual(missing_body.response.status_code, 422)
             self.assertEqual(addon.stats.data["blocked"], 4)
-            self.assertEqual(addon.stats.data["blocked_by_status"], {"413": 1, "422": 3, "503": 0})
+            self.assertEqual(addon.stats.data["blocked_by_status"], {"403": 0, "413": 1, "422": 3, "503": 0})
             self.assertEqual(addon.stats.data["in_flight"], 0)
+
+    def test_policy_block_terms_and_media_images_return_403_without_vault_commits(self) -> None:
+        block_term = "SampleBlockedCodename"
+        image_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            policy_path = root / "policy.toml"
+            policy_path.write_text(
+                f'media_images = "block"\n[block_terms]\nRESTRICTED = ["Sample", "{block_term}"]\n',
+                encoding="utf-8",
+            )
+            stats_path = root / "dlp-stats.json"
+            events_path = root / "dlp-events.jsonl"
+            addon = DLP(stats_path, event_log_file=events_path)
+            with (
+                patch.dict(os.environ, {"DLP_POLICY_FILE": str(policy_path), "DLP_MODE": "dlp-only"}),
+                redirect_stdout(StringIO()),
+            ):
+                addon.running()
+            assert addon.scanner is not None
+            cases = (
+                (
+                    json.dumps({"input": f"sk-ant-firstsecret1234567890abcdef {block_term}"}).encode("utf-8"),
+                    "policy_blocked",
+                    block_term,
+                ),
+                (
+                    json.dumps({
+                        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}}]}],
+                    }).encode("utf-8"),
+                    "media_blocked",
+                    image_b64,
+                ),
+            )
+            for raw, expected_reason, marker in cases:
+                flow, destinations, downstream = self._run_http_request(addon, raw)
+                self.assertEqual((destinations, downstream), ([], []))
+                assert flow.response is not None
+                self.assertEqual(flow.response.status_code, 403)
+                self.assertNotIn(marker.encode("utf-8"), flow.response.content or b"")
+                self.assertNotIn(marker, stats_path.read_text(encoding="utf-8"))
+                self.assertNotIn(expected_reason + marker, events_path.read_text(encoding="utf-8"))
+            self.assertEqual(addon.scanner.vault_metrics().minted_total, 0)
+            self.assertEqual(addon.stats.data["blocked_by_status"]["403"], 2)
+            self.assertEqual(addon.stats.data["blocked_by_reason"], {"policy_blocked": 1, "media_blocked": 1})
+            rendered = "\n".join(stack.format_dlp_stats(stats_path))
+            self.assertIn("2 block", rendered)
+            self.assertIn("images=block", rendered)
+            self.assertIn("403", rendered)
+            self.assertIn("policy_blocked", rendered)
+            self.assertIn("media_blocked", rendered)
+            event_lines = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines() if line]
+            self.assertEqual([e["reason"] for e in event_lines], ["policy_blocked", "media_blocked"])
+            for entry in event_lines:
+                self.assertTrue(entry["reason_explanation"])
+                self.assertTrue(entry["reason_next_step"])
 
     def test_forwarding_failure_blocks_request_and_clears_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -5261,6 +5381,122 @@ class CodeFirstScannerTests(unittest.TestCase):
             [],
         )
 
+    def test_block_terms_precedence_secret_keys_normalized_and_literal_isolation(self) -> None:
+        term = "Project Falcon"
+        secret_canary = "sk-ant-blockoverlap1234567890abcdef"
+        policy = Policy(
+            allow_terms=frozenset({"project falcon"}),
+            deny_terms=(("DENY_CAT", term),),
+            block_terms=(("RESTRICTED", term), ("RESTRICTED", secret_canary)),
+            scan_normalized_values=True,
+        )
+        scanner = Scanner(policy)
+        # PRIO_BLOCK beats PRIO_SECRET, PRIO_POLICY, and allow_terms; PRIO_LITERAL still beats PRIO_BLOCK.
+        resolved = resolve_spans(
+            term,
+            [Span(0, len(term), "SECRET", PRIO_SECRET), Span(0, len(term), "RESTRICTED", PRIO_BLOCK, action="block")],
+            policy.allow_terms,
+        )
+        self.assertEqual((resolved[0].kind, resolved[0].action), ("RESTRICTED", "block"))
+        lit_resolved = resolve_spans(
+            "[REDACTED_SECRET_1]",
+            [
+                Span(0, 19, "RESTRICTED", PRIO_BLOCK, action="block"),
+                Span(0, 19, "LITERAL", PRIO_LITERAL),
+            ],
+            frozenset(),
+        )
+        self.assertEqual((lit_resolved[0].kind, lit_resolved[0].action), ("LITERAL", "redact"))
+
+        for payload in (
+            {"messages": [{"role": "user", "content": f"Working on {term}"}]},
+            {"messages": [{"role": "user", "content": f"Token {secret_canary}"}]},
+            {"password": f"prefix {term}"},
+            {"messages": [{"role": "user", "content": "Pro\u200bject Falcon"}]},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(PolicyBlocked) as err:
+                    scanner.sanitize(payload)
+                self.assertEqual(err.exception.reason, "policy_blocked")
+                self.assertNotIn(term, str(err.exception))
+                self.assertEqual(scanner.vault_metrics().minted_total, 0)
+
+        # Second call hits sanitize_cache and must still raise PolicyBlocked.
+        with self.assertRaises(PolicyBlocked):
+            scanner.sanitize({"messages": [{"role": "user", "content": f"Working on {term}"}]})
+        # Strict preserved field raises PolicyBlocked rather than SensitiveJsonField.
+        with self.assertRaises(PolicyBlocked):
+            scanner.sanitize({"model": term}, strict=True)
+        # Earlier secret in same request must NOT be committed when blocked later.
+        with self.assertRaises(PolicyBlocked):
+            scanner.sanitize({
+                "messages": [
+                    {"role": "user", "content": "sk-ant-uncommitted9999999999abcdef"},
+                    {"role": "user", "content": f"Restricted {term}"},
+                ],
+            })
+        self.assertEqual(scanner.vault_metrics().minted_total, 0)
+
+    def test_media_images_allow_vs_block_across_providers_and_redos(self) -> None:
+        image_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+        image_uri = f"data:image/png;base64,{image_b64}"
+        image_payloads = (
+            ("anthropic_base64", {"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": image_b64}}]}]}),
+            ("anthropic_url", {"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "https://img.example.invalid/a.png"}}]}]}),
+            ("anthropic_file", {"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "file", "file_id": "file-123"}}]}]}),
+            ("anthropic_tool_result", {"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": image_b64}}]}]}]}),
+            ("openai_chat_data", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": image_uri}}]}]}),
+            ("openai_chat_url", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://img.example.invalid/b.png"}}]}]}),
+            ("openai_responses_data", {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": image_uri}]}]}),
+            ("openai_responses_file", {"input": [{"role": "user", "content": [{"type": "input_image", "file_id": "file-456"}]}]}),
+            ("openai_responses_output", {"input": [{"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": "https://img.example.invalid/c.png"}]}]}),
+            ("gemini_inlineData", {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": image_b64}}]}]}),
+            ("gemini_inline_data", {"contents": [{"role": "user", "parts": [{"inline_data": {"mime_type": "image/webp", "data": image_b64}}]}]}),
+            ("gemini_fileData", {"contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "image/png", "fileUri": "gs://bucket/a.png"}}]}]}),
+            ("gemini_nested", {"generateContentRequest": {"contents": [{"parts": [{"inlineData": {"mimeType": "image/gif", "data": image_b64}}]}]}}),
+            ("b64_json", {"data": [{"b64_json": image_b64}]}),
+            ("inline_data_uri", {"messages": [{"role": "user", "content": f"See {image_uri}"}]}),
+            ("data_uri_secret_key", {"password": image_uri}),
+        )
+        default_scanner = Scanner(Policy())
+        block_scanner = Scanner(Policy(media_images="block"))
+        for label, payload in image_payloads:
+            with self.subTest(case=label):
+                sanitized, mapping = default_scanner.sanitize(payload, commit=False)
+                if label == "data_uri_secret_key":
+                    self.assertNotIn(image_uri, str(sanitized))
+                    self.assertEqual(list(mapping.values()), [image_uri])
+                else:
+                    self.assertEqual(sanitized, payload)
+                with self.assertRaises(MediaBlocked) as err:
+                    block_scanner.sanitize(payload)
+                self.assertEqual(err.exception.reason, "media_blocked")
+                self.assertNotIn(image_b64, str(err.exception))
+        # Tool schemas mentioning image_url and non-image PDF/audio payloads remain allowed.
+        non_image_payloads = (
+            {
+                "tools": [{
+                    "name": "fetch",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "image_url": {"type": "string", "description": "URL"},
+                            "kind": {"type": "string", "enum": ["image", "text"]},
+                        },
+                    },
+                }],
+            },
+            {"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQ="}}]}]},
+            {"contents": [{"parts": [{"inlineData": {"mimeType": "audio/wav", "data": "UklGRg=="}}]}]},
+        )
+        for payload in non_image_payloads:
+            sanitized, mapping = block_scanner.sanitize(payload, commit=False)
+            self.assertEqual((sanitized, mapping), (payload, {}))
+        # ReDoS linearity check on DATA_URI_IMAGE_RE.
+        started = time.perf_counter()
+        self.assertIsNone(DATA_URI_IMAGE_RE.search("data:image/png" + ";" * 20000))
+        self.assertLess(time.perf_counter() - started, 0.2)
+
     def test_nip_and_pesel_require_non_alnum_boundaries_and_context(self) -> None:
         clean_samples = [
             "0123456789abcdef0123456789abcdef",
@@ -6519,6 +6755,50 @@ class PolicyLoadingTests(unittest.TestCase):
                     output.assert_not_called()
                     self.assertIsNone(addon.scanner)
 
+    def test_block_terms_and_media_images_validation_and_fingerprint(self) -> None:
+        default = Policy()
+        self.assertEqual((default.block_terms, default.media_images), ((), "allow"))
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True):
+            root = Path(folder)
+            p1 = root / "p1.toml"
+            p2 = root / "p2.toml"
+            p1.write_text('media_images = "block"\n[block_terms]\nPROJECT = ["Falcon", "Eagle", "Falcon"]\n', encoding="utf-8")
+            p2.write_text('media_images = "BLOCK"\n[block_terms]\nPROJECT = ["Eagle", "Falcon"]\n', encoding="utf-8")
+            pol1, pol2 = load_policy(p1), load_policy(p2)
+            self.assertEqual(pol1.fingerprint(), pol2.fingerprint())
+            self.assertNotEqual(pol1.fingerprint(), default.fingerprint())
+            self.assertEqual(pol1.media_images, "block")
+            with patch.dict(os.environ, {"DLP_MEDIA_IMAGES": "allow"}, clear=True):
+                overridden = load_policy(p1)
+                self.assertEqual(overridden.media_images, "allow")
+                self.assertNotEqual(overridden.fingerprint(), pol1.fingerprint())
+            for bad_content, expected in (
+                (b'media_images = "warn"\n', "media_images must be 'allow' or 'block'"),
+                (b"media_images = true\n", "media_images must be 'allow' or 'block'"),
+                (b"block_terms = 42\n", "block_terms must be a table"),
+                (b"[block_terms]\nsecret-cat = 123\n", "block_terms category must be an array"),
+            ):
+                p2.write_bytes(bad_content)
+                with self.assertRaisesRegex(PolicyError, expected) as err:
+                    load_policy(p2)
+                self.assertNotIn("warn", str(err.exception))
+                self.assertNotIn("secret-cat", str(err.exception))
+            with patch.dict(os.environ, {"DLP_MEDIA_IMAGES": "private-invalid"}, clear=True):
+                with self.assertRaisesRegex(PolicyError, "DLP_MEDIA_IMAGES must be 'allow' or 'block'") as err:
+                    load_policy(p1)
+                self.assertNotIn("private-invalid", str(err.exception))
+        # Ensure manager projection validates optional media_images and block_terms_count cleanly.
+        raw_policy = {
+            "deny_terms_count": 0, "block_terms_count": 2, "internal_domains_count": 0, "allow_terms_count": 0,
+            "media_images": "block", "mask_local_usernames": True, "mask_private_ips": True, "prose_ner_enabled": False,
+        }
+        out: dict[str, Any] = {"policy": dict(raw_policy)}
+        stack._project_policy_and_encoded({"policy": raw_policy}, out)
+        self.assertEqual(out["policy"]["media_images"], "block")
+        self.assertEqual(out["policy"]["block_terms_count"], 2)
+        with self.assertRaises(ValueError):
+            stack._project_policy_and_encoded({"policy": {**raw_policy, "media_images": "invalid"}}, {"policy": dict(raw_policy)})
+
     def test_policy_aggregates_multiple_safe_errors_and_bounds_count(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "multi.toml"
@@ -7157,7 +7437,7 @@ class DetectorIdentityTests(unittest.TestCase):
         self.assertEqual(detector_set_digest(), "0d2a2233c7798fd8576e94980dd4a5087871843f4799b35d48b0fe2511bdefa9")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "830e911e3ecde74e650cd5a96f03fe23811b5ab96dd8272714d5470eec708a3f")
+        self.assertEqual(golden.detector_digest, "211edff418f8829667464fdcb3406979158774c839771ce0e0aedda9c67782c6")
         self.assertEqual(identity.detector_count, 20)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)
@@ -7182,7 +7462,7 @@ class DetectorIdentityTests(unittest.TestCase):
         self.assertTrue(diff["rules_changed"])
         self.assertFalse(diff["implementation_changed"])
         self.assertFalse(diff["rules_modified"])
-        with patch.object(identity, "ENCODED_REVISION", 2):
+        with patch.object(identity, "ENCODED_REVISION", identity.ENCODED_REVISION + 1):
             changed = identity.aggregate(groups).to_dict()
         diff = _compare(original, {**original, **changed})
         self.assertTrue(diff["encoded_revision_changed"])
@@ -9055,6 +9335,31 @@ class RuntimeHooksTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn(f"uninstall {runtime}:", out)
 
+    def test_hook_block_terms_and_media_images_decisions(self) -> None:
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+        from agent_dlp.hooks.engine import execute_hook_stream
+        from agent_dlp.hooks.types import DecisionKind, HookMode, ReasonCode
+
+        term = "HookBlockedCodename"
+        image_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+        scanner = Scanner(Policy(block_terms=(("RESTRICTED", term),), media_images="block"))
+        claude = DEFAULT_HOOK_REGISTRY.get("claude-code")
+        codex = DEFAULT_HOOK_REGISTRY.get("codex")
+
+        for text, expected_reason in ((f"Prompt with {term}", ReasonCode.POLICY_BLOCKED), (f"See {image_uri}", ReasonCode.MEDIA_BLOCKED)):
+            raw = json.dumps(claude.sample_prompt_payload(text)).encode("utf-8")
+            dec_enf, wire_enf = execute_hook_stream(claude, BytesIO(raw), scanner=scanner, mode=HookMode.ENFORCE)
+            dec_mon, wire_mon = execute_hook_stream(claude, BytesIO(raw), scanner=scanner, mode=HookMode.MONITOR)
+            self.assertEqual((dec_enf.decision, dec_enf.reason_code, dec_enf.enforced_action), (DecisionKind.DENY, expected_reason, "deny"))
+            self.assertEqual((dec_mon.decision, dec_mon.reason_code, dec_mon.enforced_action), (DecisionKind.DENY, expected_reason, "allow"))
+            self.assertNotIn(term, wire_enf.stdout + wire_enf.stderr + wire_mon.stdout)
+            self.assertNotIn(image_uri, wire_enf.stdout + wire_enf.stderr + wire_mon.stdout)
+
+        post_raw = json.dumps({"hook_event_name": "PostToolUse", "tool_output": {"stdout": term}}).encode("utf-8")
+        post_dec, post_wire = execute_hook_stream(codex, BytesIO(post_raw), scanner=scanner, mode=HookMode.ENFORCE)
+        self.assertEqual((post_dec.decision, post_dec.reason_code, post_dec.enforced_action), (DecisionKind.DENY, ReasonCode.POLICY_BLOCKED, "withhold"))
+        self.assertNotIn(term, post_wire.stdout)
+
     def test_hook_subprocess_runs_without_proxy_dependencies(self) -> None:
         script = (
             "import sys; from agent_dlp import cli; "
@@ -9656,6 +9961,25 @@ class EncodedScanningTests(unittest.TestCase):
         self.assertEqual(tiny_budget.skipped, 1)
         self.assertIsNone(encoded_module._decode_utf8_prefix(b"\xff\xfe\xfd\xfc"))
 
+    def test_encoded_block_terms_prioritized_and_block(self) -> None:
+        import base64
+
+        block_term = "UltraBlockedEncodedTerm"
+        encoded_b64 = base64.b64encode(block_term.encode("utf-8")).decode("ascii")
+        filler_deny = tuple(("PROJECT", f"FillerTermNumber{i:04d}") for i in range(MAX_POLICY_VARIANT_TERMS))
+        scanner = Scanner(Policy(
+            scan_encoded_values=True,
+            block_terms=(("RESTRICTED", block_term),),
+            deny_terms=filler_deny,
+        ))
+        with self.assertRaises(PolicyBlocked) as err:
+            scanner.sanitize({"messages": [{"role": "user", "content": f"Blob {encoded_b64}"}]})
+        self.assertEqual(err.exception.reason, "policy_blocked")
+        self.assertNotIn(block_term, str(err.exception))
+        self.assertEqual(scanner.vault_metrics().minted_total, 0)
+        with self.assertRaises(PolicyBlocked):
+            scanner.sanitize({"password": encoded_b64})
+
 
 class ProxyModuleTests(unittest.TestCase):
     def test_events_helpers_and_serialization(self) -> None:
@@ -9675,6 +9999,7 @@ class ProxyModuleTests(unittest.TestCase):
             "session_revoked", "restoration_limit", "restoration_failed", "malformed_stream",
             "truncated_compressed_body", "trailing_compressed_data",
             "invalid_compressed_body", "unsupported_content_encoding",
+            "policy_blocked", "media_blocked",
         )
         for code in required_codes:
             info = proxy_events.explain_reason(code)
