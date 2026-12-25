@@ -33,7 +33,7 @@ from agent_dlp.dlp.provenance import (
 )
 from agent_dlp.dlp.known import KnownSecrets, is_distinctive, merge_known
 from agent_dlp.dlp.registry import blank_terminal_codes
-from agent_dlp.dlp.secrets import child_secret_key, is_secret_key, is_secret_value, may_hold_secret, scan_secrets
+from agent_dlp.dlp.secrets import entry_secret_key, is_secret_key, is_secret_value, may_hold_secret, scan_secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, resolve_spans
 
 
@@ -636,7 +636,7 @@ def _walk_dict(
     return {
         name: _walk_entry(
             value, name, item, transform, context, check_preserved, on_binary, on_dict,
-            child_secret_key(inherited, name),
+            entry_secret_key(inherited, value, name),
         )
         for name, item in value.items()
     }

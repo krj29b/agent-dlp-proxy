@@ -4,7 +4,7 @@
 # "{w20}" expands to 20 fixed characters derived from the entry name:
 #   w = letters and digits, l = lowercase and digits, u = uppercase and digits, h = lowercase hex, d = digits
 # "{v}" marks the place of the value inside a format.
-revision = 2
+revision = 3
 
 # ---------------------------------------------------------------------------
 # Values that must be recognised on their own, without a label.
@@ -144,6 +144,8 @@ systemd = "Environment=DB_PASSWORD={v}"
 helm_set = "helm install app --set auth.password={v}"
 yaml = "password: {v}"
 yaml_name_value = "env:\n  - name: DB_PASSWORD\n    value: {v}"
+yaml_name_value_numbered = "    12\t- name: DB_PASSWORD\n    13\t  value: {v}"
+yaml_name_value_diff = "+  - name: DB_PASSWORD\n+    value: {v}"
 camel_unquoted = "dbPassword={v}"
 yaml_nested = "db:\n  user: app\n  password: {v}\n  port: 5432"
 ini = "[db]\npassword = {v}"
@@ -155,6 +157,7 @@ grep_output = "config/.env:12:DB_PASSWORD={v}"
 flag_equals = "tool --password={v} run"
 flag_space = "tool --password {v} run"
 mysql_flag = "mysql -u root -p{v} app"
+podman_login = "podman login registry.fixture.invalid -u app -p={v}"
 docker_login = "docker login -u app -p {v} registry.fixture.invalid"
 curl_user = "curl {u_flag} admin:{v} https://api.fixture.invalid/"
 url = "postgres://app:{v}@db.fixture.invalid/store"
@@ -173,6 +176,9 @@ yaml = 'password: "{v}"'
 toml = 'db_password = "{v}"'
 json = '{"password": "{v}"}'
 json_prefixed = '{"db_password": "{v}", "port": 5432}'
+yaml_name_value = "- name: DB_PASSWORD\n  value: \"{v}\""
+json_name_value = '{"name": "DB_PASSWORD", "value": "{v}"}'
+json_name_value_lines = "{\n  \"name\": \"DB_PASSWORD\",\n  \"value\": \"{v}\"\n}"
 json_camel = '{"user": "app", "dbPassword": "{v}"}'
 json_escaped = 'log: "{\"password\": \"{v}\"}"'
 terraform = 'variable "db_password" {\n  default = "{v}"\n}'
@@ -223,6 +229,7 @@ missing_begin = "{pem}\n{end}"
 
 # One-off cases that do not fit the grids above.
 [singles]
+name_value_token = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "- name: GITHUB_TOKEN\n  value: {v}" }
 password_like_variable = { value = "$ecretPa55w0rd", text = "DB_PASSWORD={v}" }
 password_like_call = { value = "Tr0ub(4dorZeta)x", text = "DB_PASSWORD={v}" }
 random_token = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "token={v}" }
@@ -255,6 +262,13 @@ schema = '{"password": {"type": "string", "minLength": 8}}'
 ansible_vault = "db_password: !vault |"
 interface_text = "forgot_password: 'Forgot your password?'"
 prose = "Pass --password when connecting, and rotate the password every month."
+name_value_reference = "- name: DB_PASSWORD\n  value: $(DB_PASS)"
+name_value_from = "- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db\n      key: password"
+name_value_next_item = "- name: DB_PASSWORD\n- name: LOG_LEVEL\n  value: verbose"
+name_value_token = "- name: NEXT_TOKEN\n  value: next-page"
+docker_ports = "docker run -p 8080:80 app"
+docker_login_stdin = "docker login -u app --password-stdin registry.fixture.invalid"
+docker_login_reference = "docker login -u app -p $REGISTRY_PASS"
 max_tokens = "max_tokens = 4096"
 git_sha = "commit 3f786850e387550fdab836ed7e6dc881de23001b"
 version = "Released v1.2.3.4 and v10.2.0"
@@ -300,14 +314,6 @@ cases = [
     "singles/password_like_variable/*@*",
     "singles/password_like_call/*@*",
 ]
-
-[[known_gaps]]
-reason = "The name and the value are on separate lines, as in a Kubernetes manifest. Needs a pattern of its own."
-cases = ["passwords/*/yaml_name_value@*"]
-
-[[known_gaps]]
-reason = "docker login -p is not recognised. Needs a pattern of its own."
-cases = ["passwords/*/docker_login@*"]
 
 [[known_gaps]]
 reason = "An unquoted value after a camelCase name is usually a variable, as in dbPassword=props.value."

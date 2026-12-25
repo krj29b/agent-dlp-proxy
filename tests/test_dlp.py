@@ -7092,10 +7092,28 @@ class CredentialCoverageTests(unittest.TestCase):
                 self.assertEqual(sorted(mapping.values()), ["10.43.12.7", "Northwind", self.VALUE])
                 self.assertEqual(restore_json(clean, mapping), {"content": text})
 
+    def test_name_and_value_fields_in_tool_arguments(self) -> None:
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
+        from agent_dlp.hooks.engine import evaluate_event
+        from agent_dlp.hooks.types import HookMode
+
+        adapter = DEFAULT_HOOK_REGISTRY.get("claude-code")
+        for name, value, masked in (
+            ("DB_PASSWORD", self.VALUE, True), ("GITHUB_TOKEN", self.VALUE, True),
+            ("NEXT_TOKEN", "next-page", False), ("LOG_LEVEL", self.VALUE, False),
+        ):
+            arguments = {"env": [{"value": value, "name": name}]}
+            payload = {"messages": [{"content": [{"type": "tool_use", "name": "x", "input": arguments}]}]}
+            event = adapter.parse_event({"hook_event_name": "PreToolUse", "tool_name": "x", "tool_input": arguments})
+            action = evaluate_event(self.scanner, adapter, event, mode=HookMode.ENFORCE).enforced_action
+            with self.subTest(name=name):
+                self.assertEqual(bool(self._masked(payload, *([value] if masked else []))), masked)
+                self.assertEqual(action == "deny", masked)
+
     def test_repeated_credential_names_scan_in_linear_time(self) -> None:
         from agent_dlp.dlp.secrets import scan_secrets
 
-        for unit in ("&token=a", "password=", "set('password','", "password or ", "curl -u a", "A" * 20 + "\n"):
+        for unit in ("&token=a", "password=", "set('password','", "password or ", "curl -u a", "name: password\n", "docker login ", "A" * 20 + "\n"):
             text = unit * (200_000 // len(unit)) + "-----END PRIVATE KEY-----"
             started = time.process_time()
             scan_secrets(text)
@@ -8209,11 +8227,11 @@ class DetectorIdentityTests(unittest.TestCase):
         from agent_dlp.dlp.identity import aggregate, detector_identity, inventory
 
         identity = detector_identity()
-        self.assertEqual(detector_set_digest(), "20ec9530a0ce08b4e62ff8dcfead7ce7687fa707dbc3fa67d01c581fba8c5af1")
+        self.assertEqual(detector_set_digest(), "fbf891d8482a580c97531591301349ac1c62ff35df2aa60534b4eeea287fa368")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "6453a69f1679bedb1d581e95b3c27088cb1bc2292c650fff7a4737b24133f3ee")
-        self.assertEqual(identity.detector_count, 27)
+        self.assertEqual(golden.detector_digest, "b70c21ef383fa51d9bc1adc8dd1f028c2991f51fc6901d4153b591487b6c92f3")
+        self.assertEqual(identity.detector_count, 28)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)
         self.assertNotEqual(identity.implementation_digest, swapped.implementation_digest)
@@ -8276,7 +8294,7 @@ class DetectorIdentityTests(unittest.TestCase):
         spec = secrets.detector_spec()
         spec["non_secret_literals"].append("synthetic")
         changed = [g.id for g in secrets.DETECTORS if identity.group_identity("secrets", g, spec) != original[g.id]]
-        self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign", "code_values", "loose_values", "cli_flags", "pgpass", "netrc"])
+        self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign", "code_values", "named_fields", "loose_values", "cli_flags", "pgpass", "netrc"])
         group = secrets.DETECTORS[0]
         updated = identity.group_identity("secrets", replace(group, validator_revision=group.validator_revision + 1), spec)
         self.assertEqual(updated.rules_digest, original[group.id].rules_digest)
@@ -8424,7 +8442,7 @@ class DetectorConformanceTests(unittest.TestCase):
 
         self.assertEqual(
             [rule.id for rule in secrets.DETECTORS],
-            ["pem", "structured", "jwt", "auth_uri", "strong_assign", "moderate_assign", "code_values", "loose_values",
+            ["pem", "structured", "jwt", "auth_uri", "strong_assign", "moderate_assign", "code_values", "named_fields", "loose_values",
              "cookies", "cli_flags", "pgpass", "netrc"],
         )
         self.assertEqual(

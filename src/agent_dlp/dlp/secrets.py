@@ -2,7 +2,7 @@
 
 import base64
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from itertools import pairwise
 import math
 import re
@@ -193,6 +193,12 @@ def child_secret_key(parent: str, name: str) -> str:
     return "" if name.lower() in _DESCRIPTOR_KEYS else parent
 
 
+def entry_secret_key(parent: str, container: Mapping[str, Any], name: str) -> str:
+    """Return the credential key for one object entry. A ``value`` field takes the name from the ``name`` field."""
+    label = container.get("name") if name == "value" else None
+    return child_secret_key(parent, label if isinstance(label, str) and may_hold_secret(label) else name)
+
+
 _ASSIGN_PREFIX = (
     # Besides spaces and brackets, a name can follow a diff sign, ``file:12:``, ``$env:``, or ``Environment=``.
     r"(?i)(?:^|[\s,({\[;:&?]|(?<![=!<>])=|(?<=[\"'])(?=\\[\"'])|(?<![\w+-])[+-])(?P<kq>\\?[\"'])?[$:@]{0,2}"
@@ -252,6 +258,13 @@ CODE_VALUES: tuple[tuple[str, re.Pattern[str]], ...] = (
 TERRAFORM_VARIABLE = re.compile(
     rf"(?i)\bvariable[ \t]+{_QUOTED_NAME}[ \t]*\{{[^{{}}]{{0,512}}?\bdefault[ \t]*=[ \t]*{_QUOTED_VALUE}"
 )
+# A name and its value as two fields, as in a Kubernetes manifest or an ECS task definition. The second field can
+# be on the next line, with a line number or a diff sign before it.
+NAMED_FIELD = re.compile(
+    rf"(?i)\bname[\"']?[ \t]*:[ \t]*[\"']?[\w.-]{{0,64}}?(?:{_CREDENTIAL_NAME}|(?P<weak>{_WEAK_NAMES}))[\"']?"
+    r"[ \t]*,?[ \t]*(?:\r?\n[ \t]*(?:\d{1,6}[ \t]*[:|\u2192\t])?[ \t|+>-]{0,64})?"
+    rf"[\"']?\bvalue[\"']?[ \t]*:[ \t]*(?P<val>{_ASSIGN_VALUE})"
+)
 # These start with a rare operator, and the name is then looked up before it. Starting with the name is far slower.
 VALUES_AFTER_NAME: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("code_fallback", re.compile(rf"(?:\|\||\?\?|\bor\b)[ \t]*{_QUOTED_VALUE}")),
@@ -292,6 +305,7 @@ CLI_PROSE_WORDS = frozenset({
 })
 _CLI_TOOL_NAMES = (
     "mysql", "mariadb", "mysqldump", "sshpass", "redis-cli", "mongosh", "mongo", "sqlcmd", "curl",
+    "docker", "podman", "nerdctl", "buildah",
 )
 _CLI_VALUE = (
     r'(?:\\"(?:[^"\\\r\n]|\\[^"\r\n]){1,512}\\"'
@@ -307,6 +321,7 @@ CLI_MYSQL_PASSWORD = re.compile(
 CLI_TOOL_PASSWORD = re.compile(
     r"(?:^|[\s;|&(/\\\"'`])"
     r"(?:(?i:sshpass|mongosh|mongo|mongodump|mongorestore)\b[^\r\n;|&]{0,256}[ \t]+-p"
+    r"|(?i:docker|podman|nerdctl|buildah)[ \t]+login\b[^\r\n;|&]{0,256}[ \t]+-p=?"
     r"|(?i:redis-cli)\b[^\r\n;|&]{0,256}[ \t]+-a"
     r"|sqlcmd\b[^\r\n;|&]{0,256}[ \t]+-P)"
     r"(?:[ \t]+)?"
@@ -645,6 +660,19 @@ def _scan_code_values(text: str) -> list[Span]:
     return spans
 
 
+def _scan_named_fields(text: str) -> list[Span]:
+    """Detect credentials stored as a ``name`` field followed by a ``value`` field."""
+    spans: list[Span] = []
+    for match in NAMED_FIELD.finditer(text):
+        raw = match.group("val")
+        value, start, end, quoted = _unwrap_value(raw, *match.span("val"))
+        if _is_non_secret_value(raw, value, quoted=quoted, tail=_line_tail(text, match.end("val"))):
+            continue
+        if match.group("weak") is None or looks_random(value):
+            spans.append(Span(start, end, "SECRET", PRIO_SECRET, 1.0))
+    return spans
+
+
 def _scan_loose_values(text: str) -> list[Span]:
     """Detect random-looking values that follow a credential name in a sentence or a Markdown table."""
     spans: list[Span] = []
@@ -779,7 +807,7 @@ def _may_have_assignment(text: str) -> bool:
 
 _ASSIGNMENT = Prefilter("assignment", 2, _may_have_assignment)
 _COOKIE = Prefilter("cookie", 1, lambda text: "cookie" in text.lower())
-_CLI_FLAG = Prefilter("cli_flag", 2, _may_have_cli_flag)
+_CLI_FLAG = Prefilter("cli_flag", 3, _may_have_cli_flag)
 _PGPASS = Prefilter("pgpass", 1, _may_have_pgpass)
 _NETRC = Prefilter("netrc", 1, _may_have_netrc)
 
@@ -835,6 +863,14 @@ DETECTORS: tuple[Detector[[str]], ...] = (
          ("terraform_variable", TERRAFORM_VARIABLE)),
         categories=("SECRET",),
         constants=("non_secret_literals", "non_secret_prefixes",
+            "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
+        prefilter=_ASSIGNMENT,
+    ),
+    Detector(
+        "named_fields", _scan_named_fields,
+        (("named_field", NAMED_FIELD),),
+        categories=("SECRET",),
+        constants=("random_shape", "non_secret_literals", "non_secret_prefixes",
             "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
         prefilter=_ASSIGNMENT,
     ),

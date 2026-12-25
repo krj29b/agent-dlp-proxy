@@ -9,7 +9,7 @@ import shlex
 import subprocess
 from typing import Any
 
-from agent_dlp.dlp.secrets import child_secret_key, is_credential_value, is_secret_value
+from agent_dlp.dlp.secrets import entry_secret_key, is_credential_value, is_secret_value
 from agent_dlp.hooks.types import (
     DEFAULT_HOOK_TIMEOUT_SECONDS,
     DENY_REASON_TEXT,
@@ -120,7 +120,7 @@ def _push_container_children(
     if isinstance(value, Mapping):
         for key, child in value.items():
             name = str(key)
-            stack.append((child, in_path_key or _is_path_key(name), child_secret_key(secret_key, name)))
+            stack.append((child, in_path_key or _is_path_key(name), entry_secret_key(secret_key, value, name)))
     elif isinstance(value, list | tuple):
         for child in value:
             stack.append((child, in_path_key, secret_key))
