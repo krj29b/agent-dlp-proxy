@@ -4972,20 +4972,32 @@ class DlpHookTests(unittest.TestCase):
                 original()
                 swept.set()
 
-            with patch.object(addon, "_sweep_deleted_scopes", side_effect=observe) as sweep:
+            with (
+                patch("agent_dlp.proxy.addon.SCOPE_SWEEP_SECONDS", 60.0),
+                patch.object(addon, "_sweep_deleted_scopes", side_effect=observe) as sweep,
+            ):
+                timers: list[asyncio.TimerHandle | None] = []
                 for index in range(3):
                     flow = FakeFlow(str(index), FakeRequest(content=b'{"input":"clean"}'), client_conn=conn)
                     await addon.request(cast(HTTPFlow, flow))
                     addon.error(cast(HTTPFlow, flow))
+                    timers.append(addon._sweep_timer)
+                first_timer = timers[0]
+                assert first_timer is not None
+                self.assertTrue(all(handle is first_timer for handle in timers))
                 addon.client_disconnected(conn)
                 sweep.assert_not_called()
                 self.assertIn(other.scope_id, scanner.active_scopes())
+                addon._cancel_sweep()
+                with patch("agent_dlp.proxy.addon.SCOPE_SWEEP_SECONDS", 0.01):
+                    addon._schedule_sweep()
                 async with asyncio.timeout(5):
                     await swept.wait()
                 sweep.assert_called_once()
                 self.assertEqual(scanner.active_scopes(), (live.scope_id,))
                 timer = addon._sweep_timer
                 assert timer is not None
+                self.assertIsNot(timer, first_timer)
                 addon.done()
                 self.assertTrue(timer.cancelled())
 
