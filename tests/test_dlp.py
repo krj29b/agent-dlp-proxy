@@ -1326,7 +1326,7 @@ class RuntimeConfigTests(unittest.TestCase):
             policy.write_text('[deny_terms]\nPROJECT = ["bluebird"]\n', encoding="utf-8")
             config_file.write_text(f"[paths]\ndlp_policy_file = {json.dumps(str(policy))}\n", encoding="utf-8")
             config = load_runtime_config(config_file=str(config_file))
-            self.assertEqual(config.policy_path, policy)
+            self.assertEqual(config.policy_path, policy.resolve())
             self.assertNotEqual(config.fingerprint(), DEFAULT_CONFIG.fingerprint())
             addon = DLP(root / "stats.json")
             with patch.dict(os.environ, {SNAPSHOT_ENV: config.snapshot()}), redirect_stdout(StringIO()):
