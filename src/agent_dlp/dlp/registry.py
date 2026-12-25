@@ -6,6 +6,16 @@ import re
 
 from agent_dlp.dlp.types import Span
 
+# A colour or cursor code, either raw or spelled out as in ``\\x1b[32m``.
+TERMINAL_CODE = re.compile(r"(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;:?]{0,32}[A-Za-z]")
+
+
+def blank_terminal_codes(text: str) -> str:
+    """Replace terminal codes with spaces, so that they separate words and every offset stays valid."""
+    if "\x1b" not in text and "\\" not in text:
+        return text
+    return TERMINAL_CODE.sub(lambda match: " " * len(match.group()), text)
+
 
 @dataclass(frozen=True)
 class Prefilter:

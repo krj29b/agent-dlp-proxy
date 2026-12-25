@@ -7066,6 +7066,42 @@ class CredentialCoverageTests(unittest.TestCase):
         self.assertEqual(restore_json(clean, mapping), payload)
         return mapping
 
+    def test_rejected_assignment_does_not_hide_the_next_one(self) -> None:
+        for text in (
+            f'token = dict(access_token="{self.VALUE}")', f"password=$NAME&password={self.VALUE}",
+            f"password: None, password: {self.VALUE}",
+        ):
+            with self.subTest(text=text):
+                self._masked({"input": text}, self.VALUE)
+
+    def test_ambiguous_names_need_a_random_value(self) -> None:
+        for name in ("token", "pwd", "credentials", "csrfToken"):
+            for value, masked in ((self.VALUE, True), ("next-page", False), ("/srv/App2Go-v3b", False)):
+                for item in (value, [value], {"value": value}):
+                    payload = {"messages": [{"content": [{"type": "tool_use", "name": "x", "input": {name: item}}]}]}
+                    with self.subTest(name=name, item=item):
+                        self.assertEqual(bool(self._masked(payload, *([value] if masked else []))), masked)
+        self._masked({"content": [{"type": "tool_use", "name": "x", "input": {"password": {"token": "ordinary"}}}]}, "ordinary")
+
+    def test_terminal_codes_separate_words_for_every_layer(self) -> None:
+        scanner = Scanner(Policy(deny_terms=(("PROJECT", "Northwind"),)))
+        for code in ("\x1b[32m", "\\x1b[1;31m", "\\u001b[0m"):
+            text = f"{code}Northwind{code} {code}10.43.12.7{code} password={code}{self.VALUE}{code}"
+            clean, mapping = scanner.sanitize({"content": text}, commit=False)
+            with self.subTest(code=code):
+                self.assertEqual(sorted(mapping.values()), ["10.43.12.7", "Northwind", self.VALUE])
+                self.assertEqual(restore_json(clean, mapping), {"content": text})
+
+    def test_repeated_credential_names_scan_in_linear_time(self) -> None:
+        from agent_dlp.dlp.secrets import scan_secrets
+
+        for unit in ("&token=a", "password=", "set('password','", "password or ", "curl -u a", "A" * 20 + "\n"):
+            text = unit * (200_000 // len(unit)) + "-----END PRIVATE KEY-----"
+            started = time.process_time()
+            scan_secrets(text)
+            with self.subTest(unit=unit):
+                self.assertLess(time.process_time() - started, 5)
+
     def test_assignment_names_and_operators(self) -> None:
         value = self.VALUE
         for text in (
@@ -8173,11 +8209,11 @@ class DetectorIdentityTests(unittest.TestCase):
         from agent_dlp.dlp.identity import aggregate, detector_identity, inventory
 
         identity = detector_identity()
-        self.assertEqual(detector_set_digest(), "a08cfd9510c0a184484ef1d3164b2a26e44c67677ecb215d2fadf9e9d449194e")
+        self.assertEqual(detector_set_digest(), "20ec9530a0ce08b4e62ff8dcfead7ce7687fa707dbc3fa67d01c581fba8c5af1")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "8c11d20b8c4db2ab471e0ec56e8bedd0610d6631d4cd9db6a6b325ca9ce45d07")
-        self.assertEqual(identity.detector_count, 24)
+        self.assertEqual(golden.detector_digest, "6453a69f1679bedb1d581e95b3c27088cb1bc2292c650fff7a4737b24133f3ee")
+        self.assertEqual(identity.detector_count, 27)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)
         self.assertNotEqual(identity.implementation_digest, swapped.implementation_digest)
@@ -8240,7 +8276,7 @@ class DetectorIdentityTests(unittest.TestCase):
         spec = secrets.detector_spec()
         spec["non_secret_literals"].append("synthetic")
         changed = [g.id for g in secrets.DETECTORS if identity.group_identity("secrets", g, spec) != original[g.id]]
-        self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign", "cli_flags", "pgpass", "netrc"])
+        self.assertEqual(changed, ["auth_uri", "strong_assign", "moderate_assign", "code_values", "loose_values", "cli_flags", "pgpass", "netrc"])
         group = secrets.DETECTORS[0]
         updated = identity.group_identity("secrets", replace(group, validator_revision=group.validator_revision + 1), spec)
         self.assertEqual(updated.rules_digest, original[group.id].rules_digest)
@@ -8388,7 +8424,8 @@ class DetectorConformanceTests(unittest.TestCase):
 
         self.assertEqual(
             [rule.id for rule in secrets.DETECTORS],
-            ["pem", "structured", "jwt", "auth_uri", "strong_assign", "moderate_assign", "cli_flags", "pgpass", "netrc"],
+            ["pem", "structured", "jwt", "auth_uri", "strong_assign", "moderate_assign", "code_values", "loose_values",
+             "cookies", "cli_flags", "pgpass", "netrc"],
         )
         self.assertEqual(
             [rule.id for rule in pii.DETECTORS],

@@ -9,7 +9,7 @@ import shlex
 import subprocess
 from typing import Any
 
-from agent_dlp.dlp.secrets import child_secret_key, is_credential_value
+from agent_dlp.dlp.secrets import child_secret_key, is_credential_value, is_secret_value
 from agent_dlp.hooks.types import (
     DEFAULT_HOOK_TIMEOUT_SECONDS,
     DENY_REASON_TEXT,
@@ -104,7 +104,7 @@ class _ToolStrings:
             self.paths.append(value)
         if not in_path_key or _is_http_url(value):
             self.texts.append(value)
-        if secret_key and is_credential_value(value):
+        if secret_key and is_secret_value(secret_key, value) and is_credential_value(value):
             self.has_secret_field = True
 
 

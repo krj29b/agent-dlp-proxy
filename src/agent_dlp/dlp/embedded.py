@@ -2,12 +2,12 @@
 
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from typing import Any, Literal
 
-from agent_dlp.dlp.secrets import child_secret_key, is_secret_key
+from agent_dlp.dlp.secrets import child_secret_key, is_secret_value, may_hold_secret
 from agent_dlp.dlp.types import Span
 
 
@@ -28,8 +28,9 @@ type PlainRange = tuple[int, int]
 _JSON_TOKEN = re.compile(r'\s*(?:("(?:[^"\\]|\\.)*")|([{}[\]:,])|([^"\s{}\[\]:,]+))')
 _OPEN_JSON_FENCE = re.compile(r"^[ \t]*(`{3,})[ \t]*json[ \t]*\r?\n$", re.IGNORECASE | re.ASCII)
 _EMBEDDED_PGPASS_HINT = re.compile(r'"[^"\r\n]*:[^"\r\n]*:[^"\r\n]*:[^"\r\n]*:[^"\r\n]*"')
+_ASSIGNMENT_MARK = re.compile(r"[=:,'<{]")
 _JSON_LITERALS = frozenset({"true", "false", "null"})
-_SECRET_KEY_FRAGMENTS = ("pass", "has", "key", "secret", "auth", "token")
+_SECRET_KEY_FRAGMENTS = ("pass", "has", "key", "secret", "auth", "token", "pwd", "credential", "cookie", "identified", "curl")
 
 
 @dataclass
@@ -83,12 +84,20 @@ def looks_like_json_container(text: str) -> bool:
     return (first == "{" and last == "}") or (first == "[" and last == "]")
 
 
+def _mentions_credential(text: str) -> bool:
+    lowered = text.lower()
+    return any(part in lowered for part in _SECRET_KEY_FRAGMENTS)
+
+
+def _may_assign_credential(text: str) -> bool:
+    return _ASSIGNMENT_MARK.search(text) is not None and _mentions_credential(text)
+
+
 def _needs_embedded_walk(raw: str) -> bool:
     """Return True when a non-strict JSON string may contain escapes, fences, secret keys, or pgpass."""
     if "\\" in raw or "```" in raw or not raw.isascii():
         return True
-    lowered = raw.lower()
-    if any(part in lowered for part in _SECRET_KEY_FRAGMENTS):
+    if _mentions_credential(raw):
         return True
     return _EMBEDDED_PGPASS_HINT.search(raw) is not None
 
@@ -175,7 +184,7 @@ def _governing_key(stack: list[_ContainerFrame]) -> str:
 def _nested_secret_key(stack: list[_ContainerFrame]) -> str:
     """Return the credential key inherited by a container that starts at the current value."""
     key = _governing_key(stack)
-    return key if is_secret_key(key) else ""
+    return key if may_hold_secret(key) else ""
 
 
 def _advance_punct(stack: list[_ContainerFrame], punct: str) -> None:
@@ -200,9 +209,10 @@ def _decode_json_string(token_raw: str) -> str:
 
 def _is_special_value(decoded: str, parent_key: str, token_raw: str) -> bool:
     """Return True when a JSON value string requires recursive or standalone leaf scanning."""
-    if is_secret_key(parent_key) and decoded != "":
+    if decoded != "" and is_secret_value(parent_key, decoded):
         return True
-    if "\\" in token_raw or looks_like_json_container(decoded) or "```" in decoded:
+    # Text that may assign a credential needs its own scan, because the JSON quotes around it hide where it starts and ends.
+    if _may_assign_credential(decoded) or "\\" in token_raw or looks_like_json_container(decoded) or "```" in decoded:
         return True
     if decoded.count(":") >= 4:
         return True
@@ -248,7 +258,7 @@ def _handle_value_token(
         if replaced != decoded:
             edits.append((start, end, json.dumps(replaced, ensure_ascii=False)))
             return
-        if "\\" in token_raw or is_secret_key(parent_key):
+        if "\\" in token_raw or is_secret_value(parent_key, decoded):
             return
     plain_ranges.append((start + 1, end - 1))
 
@@ -297,8 +307,11 @@ def _merge_raw_spans(
         if idx < 0:
             continue
         inner_start, inner_end = plain_ranges[idx]
-        if inner_start <= span.start and span.end <= inner_end:
-            edits.append((span.start, span.end, mask_span(raw, span)))
+        if not inner_start <= span.start < inner_end:
+            continue
+        # An unquoted value can run into the closing quote. Everything before the quote still has to be masked.
+        clipped = span if span.end <= inner_end else replace(span, end=inner_end)
+        edits.append((clipped.start, clipped.end, mask_span(raw, clipped)))
 
 
 def _splice_replacements(raw: str, replacements: list[TextEdit]) -> str:

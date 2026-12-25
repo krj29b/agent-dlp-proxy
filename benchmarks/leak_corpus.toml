@@ -4,7 +4,7 @@
 # "{w20}" expands to 20 fixed characters derived from the entry name:
 #   w = letters and digits, l = lowercase and digits, u = uppercase and digits, h = lowercase hex, d = digits
 # "{v}" marks the place of the value inside a format.
-revision = 1
+revision = 2
 
 # ---------------------------------------------------------------------------
 # Values that must be recognised on their own, without a label.
@@ -143,6 +143,8 @@ compose_list = "    environment:\n      - DB_PASSWORD={v}"
 systemd = "Environment=DB_PASSWORD={v}"
 helm_set = "helm install app --set auth.password={v}"
 yaml = "password: {v}"
+yaml_name_value = "env:\n  - name: DB_PASSWORD\n    value: {v}"
+camel_unquoted = "dbPassword={v}"
 yaml_nested = "db:\n  user: app\n  password: {v}\n  port: 5432"
 ini = "[db]\npassword = {v}"
 properties = "spring.datasource.password={v}"
@@ -153,6 +155,7 @@ grep_output = "config/.env:12:DB_PASSWORD={v}"
 flag_equals = "tool --password={v} run"
 flag_space = "tool --password {v} run"
 mysql_flag = "mysql -u root -p{v} app"
+docker_login = "docker login -u app -p {v} registry.fixture.invalid"
 curl_user = "curl {u_flag} admin:{v} https://api.fixture.invalid/"
 url = "postgres://app:{v}@db.fixture.invalid/store"
 url_env = "DATABASE_URL=postgres://app:{v}@db.fixture.invalid/store"
@@ -224,6 +227,8 @@ password_like_variable = { value = "$ecretPa55w0rd", text = "DB_PASSWORD={v}" }
 password_like_call = { value = "Tr0ub(4dorZeta)x", text = "DB_PASSWORD={v}" }
 random_token = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "token={v}" }
 session_cookie = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "Cookie: session={v}" }
+word_token = { value = "kestrel-marble-orbit", text = 'token = dict(access_token="{v}")' }
+word_token_camel = { value = "kestrel-marble-orbit", text = 'const accessToken = "{v}";' }
 bearer_header = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "Authorization: Bearer {v}" }
 custom_header = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "X-Api-Key: {v}" }
 curl_header = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "curl -H 'Authorization: Bearer {v}' https://db.invalid" }
@@ -260,6 +265,22 @@ bad_card = "order 4242 4242 4242 4243"
 timestamp = "epoch 1234567893 build 20261224102030"
 system_user = "cd /home/runner/work"
 url_with_port = "http://localhost:3000/path?x=1@2"
+token_count = '{"token": "word", "tokens": 42}'
+page_token = "token=next-page"
+working_directory = "PWD=/home/runner/work/App2Go-v3"
+credentials_mode = "fetch(url, { credentials: 'include' })"
+password_prose = "The password is required and must be at least 8 characters."
+password_algorithm = "The password is SHA-256-hashed."
+password_table = "| password | string | At least 8 characters |"
+camel_reference = "const newPassword = form.newPassword;"
+camel_message = "forgotPassword: 'Forgot your password?'"
+form_field = '<input type="password" name="password" placeholder="Password">'
+sql_column = "ALTER TABLE users ADD COLUMN password VARCHAR(255);"
+csharp_property = "public string Password { get; set; }"
+session_cookie_name = "Cookie: theme=dark; lang=en-US"
+curl_user_only = "curl -u admin https://api.fixture.invalid/"
+colour_code = 'print("\u001b[32mok\u001b[0m 42")'
+pem_end_mention = "The file ends with -----END PRIVATE KEY----- on its own line."
 pem_mention = "The file starts with -----BEGIN PRIVATE KEY----- and base64."
 
 # ---------------------------------------------------------------------------
@@ -267,129 +288,10 @@ pem_mention = "The file starts with -----BEGIN PRIVATE KEY----- and base64."
 # Every case that a glob matches must leak. The run fails when one stops leaking, so that the list stays exact.
 # ---------------------------------------------------------------------------
 [[known_gaps]]
-reason = "Compact JSON: a credential name right after the opening quote of a string is not recognised."
+reason = "A table cell with spaces looks the same as a description, such as `at least 8 characters`."
 cases = [
-    "passwords/*/env@call_arguments",
-    "passwords/*/env_lower@call_arguments",
-    "passwords/*/env_inline@call_arguments",
-    "passwords/*/env_api_key@call_arguments",
-    "passwords/*/env_secret_key@call_arguments",
-    "passwords/*/env_aws@call_arguments",
-    "passwords/*/yaml@call_arguments",
-    "passwords/*/properties@call_arguments",
-    "passwords/*/polish@call_arguments",
-    "quoted_passwords/*/python@call_arguments",
-    "quoted_passwords/*/python_attribute@call_arguments",
-    "singles/custom_header/text@call_arguments",
-]
-
-[[known_gaps]]
-reason = "JSON text: a match that runs into the closing quote of the string is dropped, so a password at the very end stays."
-cases = [
-    "passwords/*/env_export@call_arguments",
-    "passwords/*/batch_set@call_arguments",
-    "passwords/*/dockerfile@call_arguments",
-    "passwords/*/helm_set@call_arguments",
-    "passwords/*/mysql_flag@call_arguments",
-    "passwords/*/prose_colon@call_arguments",
-    "passwords/*/env_export@json_output",
-    "passwords/*/batch_set@json_output",
-    "passwords/*/dockerfile@json_output",
-    "passwords/*/helm_set@json_output",
-    "passwords/*/mysql_flag@json_output",
-    "passwords/*/prose_colon@json_output",
-    "quoted_passwords/*/php_array@call_arguments",
-    "quoted_passwords/*/php_array@json_output",
-]
-
-[[known_gaps]]
-reason = "A colour code or other terminal escape touches the value and hides where it starts."
-cases = [
-    "tokens/*/ansi_colour@*",
-    "personal/ipv4_*/ansi_colour@*",
-    "personal/ipv6/ansi_colour@*",
-    "personal/card_*/ansi_colour@*",
-    "personal/iban_*/ansi_colour@*",
-    "personal/pesel/ansi_colour@*",
-    "personal/ssn/ansi_colour@*",
-    "personal/itin/ansi_colour@*",
-    "personal/ein/ansi_colour@*",
-    "personal/npi/ansi_colour@*",
-    "personal/phone_*/ansi_colour@*",
-    "personal/organization/ansi_colour@*",
-    "personal/user_linux/ansi_colour@*",
-    "personal/user_accent/ansi_colour@*",
-]
-
-[[known_gaps]]
-reason = "These token patterns reject a full stop right after the token."
-cases = [
-    "tokens/sendgrid/sentence_end@*",
-    "tokens/vault/sentence_end@*",
-    "tokens/doppler/sentence_end@*",
-]
-
-[[known_gaps]]
-reason = "A character or name directly before the credential name is not accepted: +, file:line:, $env:, Environment=, /:_ or ?user=x&."
-cases = [
-    "passwords/*/diff@*",
-    "passwords/*/grep_output@*",
-    "passwords/*/powershell_env@*",
-    "passwords/*/systemd@*",
-    "passwords/*/npmrc@*",
-    "passwords/*/jdbc_query@*",
-]
-
-[[known_gaps]]
-reason = "curl -u user:password is not recognised."
-cases = [
-    "passwords/*/curl_user@*",
-]
-
-[[known_gaps]]
-reason = "Prose without a colon or equals sign is not recognised."
-cases = [
-    "passwords/*/prose_is@*",
-]
-
-[[known_gaps]]
-reason = "The name and the value are separated by code that the assignment patterns do not cover."
-cases = [
-    "quoted_passwords/*/terraform@*",
-    "quoted_passwords/*/python_environ@*",
-    "quoted_passwords/*/python_getenv_default@*",
-    "quoted_passwords/*/javascript_fallback@*",
-    "quoted_passwords/*/java_setter@*",
-    "quoted_passwords/*/csharp@*",
-    "quoted_passwords/*/php_define@*",
-    "quoted_passwords/*/sql@*",
-    "quoted_passwords/*/mysql_identified@*",
-    "quoted_passwords/*/xml_element@*",
-    "quoted_passwords/*/xml_add@*",
-    "quoted_passwords/*/markdown_table@*",
-]
-
-[[known_gaps]]
-reason = "A camelCase JSON key is recognised when the whole text is JSON, but not on one line inside a code fence."
-cases = [
-    "quoted_passwords/*/json_camel@fenced",
-]
-
-[[known_gaps]]
-reason = "A private key whose BEGIN line was cut off is not recognised."
-cases = [
-    "private_keys/missing_begin/*@*",
-]
-
-[[known_gaps]]
-reason = "These names are too common in ordinary code to treat every value as a secret."
-cases = [
-    "keys/token/*@*",
-    "keys/passphrase/*@*",
-    "keys/credentials/*@*",
-    "keys/pwd/*@*",
-    "singles/random_token/*@*",
-    "singles/session_cookie/*@*",
+    "quoted_passwords/passphrase/markdown_table@*",
+    "quoted_passwords/punctuation/markdown_table@*",
 ]
 
 [[known_gaps]]
@@ -398,3 +300,15 @@ cases = [
     "singles/password_like_variable/*@*",
     "singles/password_like_call/*@*",
 ]
+
+[[known_gaps]]
+reason = "The name and the value are on separate lines, as in a Kubernetes manifest. Needs a pattern of its own."
+cases = ["passwords/*/yaml_name_value@*"]
+
+[[known_gaps]]
+reason = "docker login -p is not recognised. Needs a pattern of its own."
+cases = ["passwords/*/docker_login@*"]
+
+[[known_gaps]]
+reason = "An unquoted value after a camelCase name is usually a variable, as in dbPassword=props.value."
+cases = ["passwords/*/camel_unquoted@*"]

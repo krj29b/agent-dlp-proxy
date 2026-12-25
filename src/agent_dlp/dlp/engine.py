@@ -32,7 +32,8 @@ from agent_dlp.dlp.provenance import (
     LAYER_NAMES, ActiveEvaluationStatus, DetectorProvenance, EvaluationStatus, LayerName, detector_provenance,
 )
 from agent_dlp.dlp.known import KnownSecrets, is_distinctive, merge_known
-from agent_dlp.dlp.secrets import child_secret_key, is_secret_key, scan_secrets
+from agent_dlp.dlp.registry import blank_terminal_codes
+from agent_dlp.dlp.secrets import child_secret_key, is_secret_key, is_secret_value, may_hold_secret, scan_secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, resolve_spans
 
 
@@ -653,7 +654,7 @@ def _walk(
 ) -> Any:
     if isinstance(value, str):
         return transform(value, key)
-    inherited = key if context == "payload" and is_secret_key(key) else ""
+    inherited = key if context == "payload" and may_hold_secret(key) else ""
     if isinstance(value, list):
         return [_walk(item, transform, context, check_preserved, on_binary, on_dict, key=inherited) for item in value]
     if isinstance(value, dict):
@@ -1032,6 +1033,7 @@ class Scanner:
 
     def _configured_layers(self, text: str) -> tuple[tuple[LayerName, Callable[[], list[Span]]], ...]:
         """Return ordered (layer_name, scan_fn) pairs for all configured detection layers."""
+        text = blank_terminal_codes(text)
         layers: list[tuple[LayerName, Callable[[], list[Span]]]] = [
             ("secrets", lambda: scan_secrets(text)),
             ("pii", lambda: scan_pii(text, self.policy)),
@@ -1275,7 +1277,7 @@ class Scanner:
         limits: NormalizationBudget,
         embedded_budget: EmbeddedJsonBudget,
     ) -> str:
-        if is_secret_key(key) or not text.strip():
+        if not text.strip() or is_secret_value(key, text):
             return text
         if depth >= embedded_budget.max_depth:
             return text
@@ -1429,7 +1431,7 @@ class Scanner:
         def sanitize_text(
             text: str, key: str, *, skip_encoded: bool = False, depth: int = 0, level: int = 0,
         ) -> str:
-            if is_secret_key(key) and text:
+            if text and is_secret_value(key, text):
                 check_secret_key_blocks(text, skip_encoded=skip_encoded)
                 return masker.mask("SECRET", text, level)
             if not text.strip():
