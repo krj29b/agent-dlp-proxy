@@ -100,7 +100,7 @@ def _policy(config: RuntimeConfig) -> Diagnostic:
     if not config.mode.dlp_enabled:
         return Diagnostic("POLICY_INVALID", "not_applicable", 0)
     try:
-        load_policy()
+        load_policy(config.policy_path)
     except PolicyError:
         return _check("POLICY_INVALID", False, 0, "Check the selected DLP policy file and its settings.")
     return _check("POLICY_INVALID", True, 1, "")

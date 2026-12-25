@@ -120,6 +120,7 @@ class NormalizedEvent:
     tool_name: str = ""
     texts: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
+    has_secret_field: bool = False
 
 
 @dataclass(frozen=True)

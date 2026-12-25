@@ -29,6 +29,9 @@ compile() {
 }
 
 compile dlp 3.12 pyproject.toml
+# install.sh uses this lock when the installed uv does not contain the pinned build backend.
+sed -n 's/^requires = \["\(uv_build==[^"]*\)"\]$/\1/p' pyproject.toml > "$scratch/build-requires.txt"
+compile build 3.12 "$scratch/build-requires.txt"
 # The meteorjson shim supplies the import. Exclude the vulnerable distribution
 # explicitly because --no-config skips uv settings in pyproject.toml.
 printf 'orjson\n' > "$scratch/headroom-excludes.txt"

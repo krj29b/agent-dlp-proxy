@@ -1,19 +1,21 @@
 """Safe opt-in installation, rollback, status, and readiness probing for runtime hooks."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 import json
 from pathlib import Path
 import stat
+import subprocess
 import sys
 from tempfile import NamedTemporaryFile
 from typing import Any
 
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.dlp.policy import PolicyError, load_policy
-from agent_dlp.hooks.adapters import HookRegistry, build_hook_command
+from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY, HookRegistry, build_hook_command, split_hook_command
 from agent_dlp.hooks.engine import evaluate_event
 from agent_dlp.hooks.types import (
+    DEFAULT_HOOK_TIMEOUT_SECONDS,
     HOOK_SCHEMA_VERSION,
     DecisionKind,
     HookAdapter,
@@ -31,7 +33,8 @@ def resolve_hook_command_prefix(executable: Path | None = None) -> list[str]:
         if not executable.is_absolute() or not executable.is_file():
             raise HookLifecycleError("Hook executable must be an existing absolute file path.")
         return [str(executable)]
-    py_path = Path(sys.executable).resolve()
+    # A virtual environment is found through its own python link, so keep the link.
+    py_path = Path(sys.executable).absolute()
     names = ("agent-dlp.exe", "agent-dlp") if sys.platform == "win32" else ("agent-dlp",)
     for name in names:
         candidate = py_path.parent / name
@@ -107,16 +110,42 @@ def _update_rollback_state(
     _write_json_atomic(state_path, state)
 
 
+def _sensitive_probe(adapter: HookAdapter) -> tuple[str, dict[str, Any]]:
+    """Return a synthetic credential and a prompt payload that contains it."""
+    canary = "ghp_" + ("A1b2C3d4E5f6" * 3)
+    return canary, adapter.sample_prompt_payload(f"Auth {canary}")
+
+
+def run_command_probe(
+    adapter: HookAdapter, scanner: Scanner, argv: Sequence[str], *, mode: HookMode, cwd: Path,
+) -> str | None:
+    """Run the installed hook command on a synthetic prompt and return an issue code on failure."""
+    if adapter.runtime not in DEFAULT_HOOK_REGISTRY.runtimes():
+        return None  # The command line serves only the built-in runtimes.
+    _, payload = _sensitive_probe(adapter)
+    event = adapter.parse_event(payload)
+    expected = adapter.format_response(event, evaluate_event(scanner, adapter, event, mode=mode))
+    try:
+        result = subprocess.run(  # noqa: S603
+            list(argv), input=json.dumps(payload).encode(), capture_output=True, check=False,
+            timeout=DEFAULT_HOOK_TIMEOUT_SECONDS, cwd=cwd,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "command_failed"
+    output = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return None if (result.returncode, output) == (expected.exit_code, expected.stdout) else "command_failed"
+
+
 def run_readiness_probe(adapter: HookAdapter, scanner: Scanner, *, mode: HookMode) -> tuple[bool, str | None]:
     """Run synthetic benign and sensitive prompt probes without leaking the test value."""
-    canary = "ghp_" + ("A1b2C3d4E5f6" * 3)
+    canary, sensitive_payload = _sensitive_probe(adapter)
     benign_event = adapter.parse_event(adapter.sample_prompt_payload("Explain merge sort."))
     benign_decision = evaluate_event(scanner, adapter, benign_event, mode=mode)
     benign_wire = adapter.format_response(benign_event, benign_decision)
     if benign_decision.decision != DecisionKind.ALLOW or benign_decision.enforced_action != "allow" or benign_wire.exit_code != 0:
         return False, "readiness_probe_failed"
 
-    sensitive_event = adapter.parse_event(adapter.sample_prompt_payload(f"Auth {canary}"))
+    sensitive_event = adapter.parse_event(sensitive_payload)
     sensitive_decision = evaluate_event(scanner, adapter, sensitive_event, mode=mode)
     sensitive_wire = adapter.format_response(sensitive_event, sensitive_decision)
     expected_action = "allow" if mode == HookMode.MONITOR else "deny"
@@ -145,6 +174,7 @@ def install_hooks(
     home: Path | None = None,
     policy_path: Path | None = None,
     executable: Path | None = None,
+    command_options: Sequence[str] = (),
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Install Agent DLP runtime hooks atomically with opt-in rollback metadata."""
@@ -156,7 +186,8 @@ def install_hooks(
         raise HookLifecycleError("Could not load DLP policy for hook installation.")
     base_home = home if home is not None else Path.home()
     settings_path = base_home.joinpath(*manifest.settings_relpath)
-    cmd_prefix = resolve_hook_command_prefix(executable)
+    cmd_prefix = [*resolve_hook_command_prefix(executable), *command_options]
+    command = build_hook_command(cmd_prefix, adapter.runtime, mode)
     existing = _read_json_object(settings_path)
     merged = adapter.merge_install_settings(existing, cmd_prefix, mode)
     changed = merged != existing
@@ -168,6 +199,11 @@ def install_hooks(
             adapter.runtime,
             {"mode": mode.value, "settings_path": str(settings_path), "executable": cmd_prefix[0]},
         )
+        if probe_ok:
+            probe_issue = run_command_probe(
+                adapter, scanner, split_hook_command(command), mode=mode, cwd=base_home,
+            )
+            probe_ok = probe_issue is None
         state = "verified" if probe_ok else "degraded"
     else:
         state = "planned"
@@ -182,7 +218,7 @@ def install_hooks(
         "state": state,
         "probe_passed": probe_ok,
         "issues": [probe_issue] if probe_issue else [],
-        "command": build_hook_command(cmd_prefix, adapter.runtime, mode),
+        "command": command,
         "qualification_tier": manifest.qualification_tier,
         "crash_fail_closed": manifest.crash_fail_closed,
     }
@@ -220,40 +256,54 @@ def uninstall_hooks(
     }
 
 
+def _probe_installed(
+    adapter: HookAdapter, scanner: Scanner, argv: Sequence[str], *, mode: HookMode, cwd: Path,
+) -> list[str]:
+    """Probe the adapter in this process, then the installed command unless ``argv`` is empty."""
+    _, issue = run_readiness_probe(adapter, scanner, mode=mode)
+    if issue is None and argv:
+        issue = run_command_probe(adapter, scanner, argv, mode=mode, cwd=cwd)
+    return [] if issue is None else [issue]
+
+
 def _collect_installed_issues(
     adapter: HookAdapter,
     inst_mode: HookMode | None,
-    inst_exe: str | None,
+    inst_command: str | None,
     *,
     scanner: Scanner | None,
     probe: bool,
+    base_home: Path,
 ) -> list[str]:
     """Check an installed hook entry for missing executables, policy errors, or failed probes."""
     issues: list[str] = []
     manifest = adapter.capabilities()
-    if not inst_exe or not Path(inst_exe).is_file():
+    argv = split_hook_command(inst_command or "")
+    if not argv or not Path(argv[0]).is_file():
         issues.append("missing_executable")
     if inst_mode == HookMode.STRICT and not manifest.supports_strict():
         issues.append("strict_unsupported")
     if scanner is None:
         issues.append("invalid_policy")
     elif probe:
-        probe_ok, probe_issue = run_readiness_probe(adapter, scanner, mode=inst_mode or HookMode.ENFORCE)
-        if not probe_ok and probe_issue:
-            issues.append(probe_issue)
+        mode = inst_mode or HookMode.ENFORCE
+        issues += _probe_installed(adapter, scanner, [] if issues else argv, mode=mode, cwd=base_home)
     return issues
 
 
 def _inspect_installed_entry(
     adapter: HookAdapter,
     inst_mode: HookMode | None,
-    inst_exe: str | None,
+    inst_command: str | None,
     *,
     scanner: Scanner | None,
     probe: bool,
+    base_home: Path,
 ) -> tuple[str, list[str]]:
     """Classify an installed runtime hook as ``verified``, ``configured``, or ``degraded``."""
-    issues = _collect_installed_issues(adapter, inst_mode, inst_exe, scanner=scanner, probe=probe)
+    issues = _collect_installed_issues(
+        adapter, inst_mode, inst_command, scanner=scanner, probe=probe, base_home=base_home,
+    )
     if issues:
         return "degraded", issues
     return ("verified" if probe else "configured"), []
@@ -276,10 +326,10 @@ def _inspect_one_runtime(
     except HookLifecycleError:
         state, issues = "degraded", ["invalid_settings"]
     else:
-        installed, inst_mode, inst_exe = adapter.inspect_installed(settings)
+        installed, inst_mode, inst_command = adapter.inspect_installed(settings)
         if installed:
             state, issues = _inspect_installed_entry(
-                adapter, inst_mode, inst_exe, scanner=scanner, probe=probe,
+                adapter, inst_mode, inst_command, scanner=scanner, probe=probe, base_home=base_home,
             )
         elif probe:
             state, issues = _probe_unconfigured(adapter, scanner)

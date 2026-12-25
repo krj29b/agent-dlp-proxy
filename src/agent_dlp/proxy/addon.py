@@ -56,6 +56,7 @@ from agent_dlp.proxy.telemetry import (
     build_terminal_event,
 )
 from agent_dlp.proxy.transport import (
+    write_restoration_error,
     client_http_version,
     content_type,
     declared_content_length,
@@ -173,7 +174,7 @@ class DLP:
         self.routes = self._injected_routes if self._injected_routes is not None else config.routes
         self.forward = prepare_origin if config.mode == Mode.DLP_ONLY else prepare_forwarding
         if config.mode.dlp_enabled:
-            policy = load_policy()
+            policy = load_policy(config.policy_path)
             expected = os.environ.get(POLICY_FINGERPRINT_ENV)
             if expected and policy.fingerprint() != expected:
                 raise PolicyError("Policy changed during stack startup; restart the stack.")
@@ -609,6 +610,9 @@ class DLP:
         result = Restoration()
         if snapshot_limited:
             mime = "text/event-stream"
+            if response is not None:
+                # mitmproxy buffered the upstream body after responseheaders() wrote the error.
+                write_restoration_error(response, "restoration_limit")
             result = Restoration(sse_abort=True, output_limit=True)
         try:
             if response is not None and not snapshot_limited:

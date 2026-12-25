@@ -1,0 +1,320 @@
+# Synthetic leak corpus. Every value is placed in every format of its section and sent through every route.
+# See docs/development/leak-corpus.md for how to extend it. Never add a real credential or a real person's data.
+#
+# "{w20}" expands to 20 fixed characters derived from the entry name:
+#   w = letters and digits, l = lowercase and digits, u = uppercase and digits, h = lowercase hex, d = digits
+# "{v}" marks the place of the value inside a format.
+revision = 3
+
+# ---------------------------------------------------------------------------
+# Values that must be recognised on their own, without a label.
+# ---------------------------------------------------------------------------
+[tokens]
+aws_access_key = "AKIA{u16}"
+aws_session_key = "ASIA{u16}"
+github_classic = "ghp_{w36}"
+github_oauth = "gho_{w36}"
+github_fine_grained = "github_pat_{w22}_{w59}"
+gitlab = "glpat-{w20}"
+anthropic = "sk-ant-api03-{w40}"
+openai_project = "sk-proj-{w48}"
+openai_legacy = "sk-{w48}"
+google_api = "AIza{w35}"
+google_oauth = "GOCSPX-{w28}"
+slack_bot = "xoxb-{d12}-{d12}-{w24}"
+slack_app = "xapp-1-A{u10}-{d13}-{h64}"
+slack_webhook = "https://hooks.slack.com/services/T{u9}/B{u9}/{w24}"
+discord_webhook = "https://discord.com/api/webhooks/{d18}/{w68}"
+telegram = "{d10}:AA{w33}"
+stripe_live = "sk_live_{w24}"
+stripe_restricted = "rk_live_{w24}"
+huggingface = "hf_{w34}"
+npm = "npm_{w36}"
+pypi = "pypi-AgEIcHlwaS5vcmc{w60}"
+docker = "dckr_pat_{w27}"
+sendgrid = "SG.{w22}.{w43}"
+vault = "hvs.{w28}"
+doppler = "dp.pt.{w43}"
+databricks = "dapi{h32}"
+digitalocean = "dop_v1_{h64}"
+grafana = "glsa_{w32}_{h8}"
+linear = "lin_api_{w40}"
+notion = "ntn_{w46}"
+shopify = "shpat_{h32}"
+postman = "PMAK-{h24}-{h34}"
+tailscale = "tskey-auth-{w12}-{w32}"
+newrelic = "NRAK-{u27}"
+age = "AGE-SECRET-KEY-1{u58}"
+jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ{w32}.{w43}"
+
+# "text" adds the label that the detector requires. Only "value" is searched for in the output.
+[personal]
+ipv4_private = { value = "10.43.12.7" }
+ipv4_public = { value = "233.252.0.42" }
+ipv6 = { value = "fd42:1234::7" }
+email = { value = "jane.doe@fixture.invalid" }
+email_plus = { value = "jane_doe+billing@mail.fixture.invalid" }
+card_plain = { value = "4242424242424242" }
+card_spaced = { value = "4242 4242 4242 4242" }
+card_dashed = { value = "4242-4242-4242-4242" }
+card_amex = { value = "3782 822463 10005" }
+iban_plain = { value = "GB05TEST00000000000000" }
+iban_spaced = { value = "PL61 1090 1014 0000 0712 1981 2874" }
+pesel = { value = "99510100007" }
+nip_dashed = { value = "012-345-67-89", text = "NIP: {v}" }
+ssn = { value = "123-45-6789" }
+itin = { value = "900-70-0001", text = "ITIN: {v}" }
+ein = { value = "12-3456789", text = "EIN: {v}" }
+aba = { value = "021000021", text = "ABA routing: {v}" }
+npi = { value = "1234567893", text = "NPI: {v}" }
+pl_id_card = { value = "ABA300000", text = "Dowód osobisty: {v}" }
+phone_international = { value = "+1 202 555 0135" }
+phone_local = { value = "202-555-0174", text = "Phone: {v}" }
+organization = { value = "Zefir Testowy Sp. z o.o." }
+user_linux = { value = "fixture_dev", text = "/home/{v}/src/main.py" }
+user_accent = { value = "łukasz.testowy", text = "/home/{v}/src/main.py" }
+user_mac = { value = "Jan Testowy", text = "/Users/{v}/Documents/a.txt" }
+user_windows = { value = "Jan Testowy", text = 'C:\Users\{v}\Documents\a.txt' }
+
+# Surroundings for the two sections above.
+[placements]
+alone = "{v}"
+sentence_end = "The value is {v}."
+sentence_middle = "Use {v}, then restart."
+question = "Is it {v}?"
+quoted = 'Set it to "{v}" first.'
+single_quoted = "Set it to '{v}' first."
+backticks = "Run it with `{v}` now."
+parentheses = "The old one ({v}) still works."
+brackets = "values: [{v}]"
+angle_brackets = "Contact <{v}> today"
+bold = "Value: **{v}**"
+markdown_table = "| owner | {v} | active |"
+csv = "42,{v},active"
+semicolon_csv = "42;{v};active"
+tsv = "42\t{v}\tactive"
+python = 'value = "{v}"  # note'
+json_line = '{"id": 42, "item": "{v}", "ok": true}'
+yaml = "item: {v}\nnext: 1"
+xml = "<item>{v}</item>"
+html_attribute = '<input name="item" value="{v}">'
+log_line = "2026-12-24T10:20:30Z INFO worker[7] item={v} status=ok"
+numbered_line = "    12\tvalue = '{v}'"
+diff_added = "+value = '{v}'"
+quoted_email = "> I wrote: {v}\n> thanks"
+comment = "# old: {v}"
+ansi_colour = "\u001b[32m{v}\u001b[0m done"
+followed_by_number = "{v} 123 ok"
+preceded_by_number = "id 7 {v}"
+next_line = "{v}\n{v}\nend"
+windows_newline = "first\r\n{v}\r\nlast"
+non_breaking_space = "wartość\u00a0{v}\u00a0koniec"
+
+# ---------------------------------------------------------------------------
+# Passwords have no shape of their own, so the format has to give them away.
+# ---------------------------------------------------------------------------
+[passwords]
+mixed = "Tr0ub4dorZeta9"
+symbols = "x9!Kq^2mP~z7L"
+dollar = "$ecret-Pa55w0rd"
+bcrypt = "$2b$12$abcdefghijklmnopqrstuuabcdefghij"
+brace = "{9xKq2mPz7L"
+angle = "<9xKq2mPz7L"
+
+# Only valid inside quotes.
+[quoted_passwords]
+passphrase = "correct horse 7 battery"
+punctuation = "x9 (Kq, 2mP); z7L"
+
+[assignments]
+env = "DB_PASSWORD={v}"
+env_export = "export POSTGRES_PASSWORD={v}"
+env_lower = "db_password={v}"
+env_middle = "HOST=db\nMYSQL_ROOT_PASSWORD={v}\nPORT=3306"
+env_inline = "PGPASSWORD={v} psql -h db"
+env_api_key = "SERVICE_API_KEY={v}"
+env_secret_key = "DJANGO_SECRET_KEY={v}"
+env_aws = "AWS_SECRET_ACCESS_KEY={v}"
+powershell_env = '$env:DB_PASSWORD="{v}"'
+batch_set = "set DB_PASSWORD={v}"
+dockerfile = "ENV DB_PASSWORD={v}"
+docker_run = "docker run -e DB_PASSWORD={v} app"
+compose_list = "    environment:\n      - DB_PASSWORD={v}"
+systemd = "Environment=DB_PASSWORD={v}"
+helm_set = "helm install app --set auth.password={v}"
+yaml = "password: {v}"
+yaml_name_value = "env:\n  - name: DB_PASSWORD\n    value: {v}"
+yaml_name_value_numbered = "    12\t- name: DB_PASSWORD\n    13\t  value: {v}"
+yaml_name_value_diff = "+  - name: DB_PASSWORD\n+    value: {v}"
+camel_unquoted = "dbPassword={v}"
+yaml_nested = "db:\n  user: app\n  password: {v}\n  port: 5432"
+ini = "[db]\npassword = {v}"
+properties = "spring.datasource.password={v}"
+npmrc = "//registry.fixture.invalid/:_password={v}"
+diff = "-DB_PASSWORD=old\n+DB_PASSWORD={v}"
+numbered = "    12\tDB_PASSWORD={v}"
+grep_output = "config/.env:12:DB_PASSWORD={v}"
+flag_equals = "tool --password={v} run"
+flag_space = "tool --password {v} run"
+mysql_flag = "mysql -u root -p{v} app"
+podman_login = "podman login registry.fixture.invalid -u app -p={v}"
+docker_login = "docker login -u app -p {v} registry.fixture.invalid"
+curl_user = "curl {u_flag} admin:{v} https://api.fixture.invalid/"
+url = "postgres://app:{v}@db.fixture.invalid/store"
+url_env = "DATABASE_URL=postgres://app:{v}@db.fixture.invalid/store"
+odbc = "Server=db;Database=app;User Id=sa;Password={v};"
+jdbc_query = "jdbc:mysql://db/app?user=app&password={v}"
+dsn = "host=db user=app password={v} dbname=store"
+netrc = "machine api.fixture.invalid login app password {v}"
+prose_colon = "The password: {v}"
+prose_is = "The database password is {v}"
+polish = "hasło: {v}"
+
+[quoted_assignments]
+env = 'DB_PASSWORD="{v}"'
+yaml = 'password: "{v}"'
+toml = 'db_password = "{v}"'
+json = '{"password": "{v}"}'
+json_prefixed = '{"db_password": "{v}", "port": 5432}'
+yaml_name_value = "- name: DB_PASSWORD\n  value: \"{v}\""
+json_name_value = '{"name": "DB_PASSWORD", "value": "{v}"}'
+json_name_value_lines = "{\n  \"name\": \"DB_PASSWORD\",\n  \"value\": \"{v}\"\n}"
+json_camel = '{"user": "app", "dbPassword": "{v}"}'
+json_escaped = 'log: "{\"password\": \"{v}\"}"'
+terraform = 'variable "db_password" {\n  default = "{v}"\n}'
+python = "password = '{v}'"
+python_typed = 'password: str = "{v}"'
+python_optional = 'password: str | None = "{v}"'
+python_attribute = "self.db_password = '{v}'"
+python_keyword = 'connect(host="db", password="{v}")'
+python_dict = "{'user': 'app', 'password': '{v}'}"
+python_environ = "os.environ['DB_PASSWORD'] = '{v}'"
+python_getenv_default = "os.getenv('DB_PASSWORD', '{v}')"
+typescript = 'const password: string = "{v}";'
+javascript_object = "const db = { user: 'app', password: '{v}' };"
+javascript_fallback = "const password = process.env.PASSWORD || '{v}';"
+java = 'private static final String PASSWORD = "{v}";'
+java_setter = 'config.setPassword("{v}");'
+csharp = 'public string Password { get; set; } = "{v}";'
+go = 'password := "{v}"'
+go_struct = 'Config{User: "app", Password: "{v}"}'
+rust = 'let password: &str = "{v}";'
+ruby_hash = "{ user: 'app', :password => '{v}' }"
+php_array = "'password' => '{v}',"
+php_define = "define('DB_PASSWORD', '{v}');"
+sql = "CREATE USER app WITH PASSWORD '{v}';"
+mysql_identified = "ALTER USER 'app'@'%' IDENTIFIED BY '{v}';"
+xml_element = "<password>{v}</password>"
+xml_attribute = '<user name="app" password="{v}"/>'
+xml_add = '<add key="DbPassword" value="{v}"/>'
+flag = "tool --password '{v}' run"
+markdown_table = '| password | `{v}` |'
+
+# Key names for structured tool arguments. Each is tried as a plain value, a list, and a nested object.
+[keys]
+names = [
+    "password", "Password", "dbPassword", "db_password", "passwd", "api_key", "apiKey", "x-api-key", "client_secret",
+    "clientSecret", "access_token", "accessToken", "refresh_token", "private_key", "secretAccessKey", "secret",
+    "authorization", "hasło", "token", "passphrase", "credentials", "pwd",
+]
+
+# Private keys: "{pem}" is the body. A file can be complete, cut short, indented, or shown as a diff.
+[private_keys]
+complete = "{begin}\n{pem}\n{end}"
+truncated = "{begin_rsa}\n{pem}"
+openssh_truncated = "{begin_openssh}\n{pem}\n[output truncated]"
+encrypted = "{begin_rsa}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n{pem}"
+env_line = 'KEY="{begin}\n{pem}\n{end}"'
+missing_begin = "{pem}\n{end}"
+
+# One-off cases that do not fit the grids above.
+[singles]
+name_value_token = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "- name: GITHUB_TOKEN\n  value: {v}" }
+password_like_variable = { value = "$ecretPa55w0rd", text = "DB_PASSWORD={v}" }
+password_like_call = { value = "Tr0ub(4dorZeta)x", text = "DB_PASSWORD={v}" }
+random_token = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "token={v}" }
+session_cookie = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "Cookie: session={v}" }
+word_token = { value = "kestrel-marble-orbit", text = 'token = dict(access_token="{v}")' }
+word_token_camel = { value = "kestrel-marble-orbit", text = 'const accessToken = "{v}";' }
+bearer_header = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "Authorization: Bearer {v}" }
+custom_header = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "X-Api-Key: {v}" }
+curl_header = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "curl -H 'Authorization: Bearer {v}' https://db.invalid" }
+url_user_token = { value = "x9KqT2mPz7Lw4RfB8nVd", text = "git clone https://{v}@git.invalid/app.git" }
+
+# ---------------------------------------------------------------------------
+# Ordinary text that must reach the model unchanged.
+# ---------------------------------------------------------------------------
+[clean]
+env_reference = "DB_PASSWORD=$DB_PASS"
+env_default = "DB_PASSWORD=${DB_PASSWORD:-}"
+command_substitution = "password=$(cat /run/secrets/db)"
+ci_secret = "password: ${{ secrets.DB_PASSWORD }}"
+jinja = "password: {{ vault_password }}"
+placeholder = "password=<your-password>"
+python_environ = 'password = os.environ["DB_PASSWORD"]'
+python_call = "password = getpass.getpass('Password: ')"
+python_annotation = "def login(user: str, password: str) -> bool:"
+python_subscript = 'password = config["password"]'
+python_none = "if password is None:\n    raise ValueError"
+typescript_type = "interface Login { user: string; password: string; }"
+javascript_env = "const apiKey = process.env.API_KEY;"
+schema = '{"password": {"type": "string", "minLength": 8}}'
+ansible_vault = "db_password: !vault |"
+interface_text = "forgot_password: 'Forgot your password?'"
+prose = "Pass --password when connecting, and rotate the password every month."
+name_value_reference = "- name: DB_PASSWORD\n  value: $(DB_PASS)"
+name_value_from = "- name: DB_PASSWORD\n  valueFrom:\n    secretKeyRef:\n      name: db\n      key: password"
+name_value_next_item = "- name: DB_PASSWORD\n- name: LOG_LEVEL\n  value: verbose"
+name_value_token = "- name: NEXT_TOKEN\n  value: next-page"
+docker_ports = "docker run -p 8080:80 app"
+docker_login_stdin = "docker login -u app --password-stdin registry.fixture.invalid"
+docker_login_reference = "docker login -u app -p $REGISTRY_PASS"
+max_tokens = "max_tokens = 4096"
+git_sha = "commit 3f786850e387550fdab836ed7e6dc881de23001b"
+version = "Released v1.2.3.4 and v10.2.0"
+example_email = "Write to docs@example.org."
+localhost = "Listening on 127.0.0.1:8080"
+uuid = "id 123e4567-e89b-42d3-a456-426614174000"
+bad_card = "order 4242 4242 4242 4243"
+timestamp = "epoch 1234567893 build 20261224102030"
+system_user = "cd /home/runner/work"
+url_with_port = "http://localhost:3000/path?x=1@2"
+token_count = '{"token": "word", "tokens": 42}'
+page_token = "token=next-page"
+working_directory = "PWD=/home/runner/work/App2Go-v3"
+credentials_mode = "fetch(url, { credentials: 'include' })"
+password_prose = "The password is required and must be at least 8 characters."
+password_algorithm = "The password is SHA-256-hashed."
+password_table = "| password | string | At least 8 characters |"
+camel_reference = "const newPassword = form.newPassword;"
+camel_message = "forgotPassword: 'Forgot your password?'"
+form_field = '<input type="password" name="password" placeholder="Password">'
+sql_column = "ALTER TABLE users ADD COLUMN password VARCHAR(255);"
+csharp_property = "public string Password { get; set; }"
+session_cookie_name = "Cookie: theme=dark; lang=en-US"
+curl_user_only = "curl -u admin https://api.fixture.invalid/"
+colour_code = 'print("\u001b[32mok\u001b[0m 42")'
+pem_end_mention = "The file ends with -----END PRIVATE KEY----- on its own line."
+pem_mention = "The file starts with -----BEGIN PRIVATE KEY----- and base64."
+
+# ---------------------------------------------------------------------------
+# Leaks that are known and not fixed yet. "cases" are globs over "section/value/format@route".
+# Every case that a glob matches must leak. The run fails when one stops leaking, so that the list stays exact.
+# ---------------------------------------------------------------------------
+[[known_gaps]]
+reason = "A table cell with spaces looks the same as a description, such as `at least 8 characters`."
+cases = [
+    "quoted_passwords/passphrase/markdown_table@*",
+    "quoted_passwords/punctuation/markdown_table@*",
+]
+
+[[known_gaps]]
+reason = "The value cannot be told apart from a variable reference or a function call."
+cases = [
+    "singles/password_like_variable/*@*",
+    "singles/password_like_call/*@*",
+]
+
+[[known_gaps]]
+reason = "An unquoted value after a camelCase name is usually a variable, as in dbPassword=props.value."
+cases = ["passwords/*/camel_unquoted@*"]

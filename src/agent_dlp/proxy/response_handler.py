@@ -17,9 +17,10 @@ from agent_dlp.dlp.sse import (
     OutputLimit,
     ReplacementCount,
     StreamProtocol,
+    acquire_restoration_slot,
     dump,
+    has_gemini_chunks,
     output_budget,
-    restoration_slot,
     restore_json,
 )
 from agent_dlp.dlp.usage import extract_usage
@@ -60,6 +61,20 @@ def restoration_snapshot(
     return copied, sorted_keys, max((len(key) for key in sorted_keys), default=0)
 
 
+def _restore_chunk_array(
+    chunks: list[object], mapping: dict[str, str], expected_missing: frozenset[str],
+) -> tuple[bytes, Restoration]:
+    """Restore a streamed JSON array, joining placeholders that are split between its chunks."""
+    stream = SSE(mapping, protocol=StreamProtocol.GEMINI, expected_missing=expected_missing)
+    frames = stream.transform(b"".join(b"data: " + dump(chunk) + b"\n\n" for chunk in chunks), final=True)
+    if stream.limit_exceeded:
+        raise OutputLimit("buffered chunk array limit")
+    if stream.failed:
+        raise MalformedStream(stream.failure_code)
+    restored = [frame.removeprefix(b"data: ") for frame in frames.split(b"\n\n") if frame]
+    return b"[" + b",".join(restored) + b"]", Restoration.from_stream(stream)
+
+
 def restore_response_body(
     raw: bytes | None,
     encoding: str,
@@ -88,8 +103,10 @@ def restore_response_body(
             raise MalformedStream(stream.failure_code)
         return restored, Restoration.from_stream(stream)
     count = ReplacementCount(expected_missing=expected_missing)
-    with restoration_slot(), output_budget(MAX_RESTORED_BYTES):
-        parsed = json.loads(body)
+    parsed = json.loads(body)
+    if has_gemini_chunks(parsed):
+        return _restore_chunk_array(parsed, mapping, expected_missing)
+    with output_budget(MAX_RESTORED_BYTES):
         usage = extract_usage(parsed)
         restored = dump(restore_json(parsed, mapping, count=count))
     return restored, Restoration(placeholders=count.total, usage=usage, expected_mapping_misses=count.missing)
@@ -225,6 +242,7 @@ async def restore_buffered(
     encoding = message_encoding(response)
     raw = response.raw_content
     if should_offload_response(raw, encoding):
+        cleanup.callback(await acquire_restoration_slot())
         worker = asyncio.create_task(
             asyncio.to_thread(
                 restore_response_body,

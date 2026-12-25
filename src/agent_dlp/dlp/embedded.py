@@ -2,11 +2,12 @@
 
 from bisect import bisect_right
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from typing import Any, Literal
 
+from agent_dlp.dlp.secrets import child_secret_key, is_secret_value, may_hold_secret
 from agent_dlp.dlp.types import Span
 
 
@@ -27,8 +28,9 @@ type PlainRange = tuple[int, int]
 _JSON_TOKEN = re.compile(r'\s*(?:("(?:[^"\\]|\\.)*")|([{}[\]:,])|([^"\s{}\[\]:,]+))')
 _OPEN_JSON_FENCE = re.compile(r"^[ \t]*(`{3,})[ \t]*json[ \t]*\r?\n$", re.IGNORECASE | re.ASCII)
 _EMBEDDED_PGPASS_HINT = re.compile(r'"[^"\r\n]*:[^"\r\n]*:[^"\r\n]*:[^"\r\n]*:[^"\r\n]*"')
+_ASSIGNMENT_MARK = re.compile(r"[=:,'<{]")
 _JSON_LITERALS = frozenset({"true", "false", "null"})
-_SECRET_KEY_FRAGMENTS = ("pass", "has", "key", "secret", "auth")
+_SECRET_KEY_FRAGMENTS = ("pass", "has", "key", "secret", "auth", "token", "pwd", "credential", "cookie", "identified", "curl")
 
 
 @dataclass
@@ -52,6 +54,7 @@ class _ContainerFrame:
     kind: Literal["object", "array"]
     expecting_key: bool
     current_key: str = ""
+    inherited_key: str = ""
 
 
 @dataclass
@@ -59,7 +62,6 @@ class _WalkOptions:
     """Bundled callbacks and context shared across JSON token handlers."""
 
     depth: int
-    secret_keys: frozenset[str]
     transform_value: EmbeddedValueCallback | None
     check_preserved: EmbeddedPreservedCallback | None
 
@@ -82,12 +84,20 @@ def looks_like_json_container(text: str) -> bool:
     return (first == "{" and last == "}") or (first == "[" and last == "]")
 
 
+def _mentions_credential(text: str) -> bool:
+    lowered = text.lower()
+    return any(part in lowered for part in _SECRET_KEY_FRAGMENTS)
+
+
+def _may_assign_credential(text: str) -> bool:
+    return _ASSIGNMENT_MARK.search(text) is not None and _mentions_credential(text)
+
+
 def _needs_embedded_walk(raw: str) -> bool:
-    """Return True when a non-strict JSON string may contain escapes, fences, SECRET_KEYS, or pgpass."""
+    """Return True when a non-strict JSON string may contain escapes, fences, secret keys, or pgpass."""
     if "\\" in raw or "```" in raw or not raw.isascii():
         return True
-    lowered = raw.lower()
-    if any(part in lowered for part in _SECRET_KEY_FRAGMENTS):
+    if _mentions_credential(raw):
         return True
     return _EMBEDDED_PGPASS_HINT.search(raw) is not None
 
@@ -161,12 +171,28 @@ def _advance_object_punct(frame: _ContainerFrame, punct: str) -> None:
         frame.current_key = ""
 
 
+def _governing_key(stack: list[_ContainerFrame]) -> str:
+    """Return the key that applies to the next value, preferring an enclosing credential key."""
+    if not stack:
+        return ""
+    top = stack[-1]
+    if top.kind == "array":
+        return top.inherited_key
+    return child_secret_key(top.inherited_key, top.current_key) or top.current_key
+
+
+def _nested_secret_key(stack: list[_ContainerFrame]) -> str:
+    """Return the credential key inherited by a container that starts at the current value."""
+    key = _governing_key(stack)
+    return key if may_hold_secret(key) else ""
+
+
 def _advance_punct(stack: list[_ContainerFrame], punct: str) -> None:
     """Update the active container stack for one JSON punctuation token."""
     if punct == "{":
-        stack.append(_ContainerFrame("object", expecting_key=True))
+        stack.append(_ContainerFrame("object", expecting_key=True, inherited_key=_nested_secret_key(stack)))
     elif punct == "[":
-        stack.append(_ContainerFrame("array", expecting_key=False))
+        stack.append(_ContainerFrame("array", expecting_key=False, inherited_key=_nested_secret_key(stack)))
     elif punct in ("}", "]"):
         if stack:
             stack.pop()
@@ -181,11 +207,12 @@ def _decode_json_string(token_raw: str) -> str:
     return str(json.loads(token_raw))
 
 
-def _is_special_value(decoded: str, parent_key: str, token_raw: str, opts: _WalkOptions) -> bool:
+def _is_special_value(decoded: str, parent_key: str, token_raw: str) -> bool:
     """Return True when a JSON value string requires recursive or standalone leaf scanning."""
-    if parent_key.lower() in opts.secret_keys and decoded != "":
+    if decoded != "" and is_secret_value(parent_key, decoded):
         return True
-    if "\\" in token_raw or looks_like_json_container(decoded) or "```" in decoded:
+    # Text that may assign a credential needs its own scan, because the JSON quotes around it hide where it starts and ends.
+    if _may_assign_credential(decoded) or "\\" in token_raw or looks_like_json_container(decoded) or "```" in decoded:
         return True
     if decoded.count(":") >= 4:
         return True
@@ -226,12 +253,12 @@ def _handle_value_token(
 ) -> None:
     """Process one JSON string value token, keeping unescaped plain ranges for raw-context scanning."""
     decoded = _decode_json_string(token_raw)
-    if _is_special_value(decoded, parent_key, token_raw, opts) and opts.transform_value is not None:
+    if _is_special_value(decoded, parent_key, token_raw) and opts.transform_value is not None:
         replaced = opts.transform_value(decoded, parent_key, opts.depth + 1)
         if replaced != decoded:
             edits.append((start, end, json.dumps(replaced, ensure_ascii=False)))
             return
-        if "\\" in token_raw or parent_key.lower() in opts.secret_keys:
+        if "\\" in token_raw or is_secret_value(parent_key, decoded):
             return
     plain_ranges.append((start + 1, end - 1))
 
@@ -240,8 +267,8 @@ def _handle_scalar_token(scalar: str, stack: list[_ContainerFrame], opts: _WalkO
     """Invoke ``check_preserved`` for non-literal scalar tokens during strict pre-passes."""
     if opts.check_preserved is None or scalar in _JSON_LITERALS:
         return
-    parent_key = stack[-1].current_key if (stack and stack[-1].kind == "object") else ""
-    opts.check_preserved(scalar, parent_key, "number")
+    in_object = bool(stack) and stack[-1].kind == "object"
+    opts.check_preserved(scalar, stack[-1].current_key if in_object else _governing_key(stack), "number")
 
 
 def _walk_json_tokens(raw: str, opts: _WalkOptions) -> tuple[list[TextEdit], list[PlainRange]]:
@@ -258,8 +285,7 @@ def _walk_json_tokens(raw: str, opts: _WalkOptions) -> tuple[list[TextEdit], lis
             if top is not None and top.kind == "object" and top.expecting_key:
                 _handle_key_token(token_raw, start, end, top, opts, edits, plain_ranges)
             else:
-                parent_key = top.current_key if (top is not None and top.kind == "object") else ""
-                _handle_value_token(token_raw, start, end, parent_key, opts, edits, plain_ranges)
+                _handle_value_token(token_raw, start, end, _governing_key(stack), opts, edits, plain_ranges)
         elif kind == 2:
             _advance_punct(stack, match.group(2))
         else:
@@ -281,8 +307,11 @@ def _merge_raw_spans(
         if idx < 0:
             continue
         inner_start, inner_end = plain_ranges[idx]
-        if inner_start <= span.start and span.end <= inner_end:
-            edits.append((span.start, span.end, mask_span(raw, span)))
+        if not inner_start <= span.start < inner_end:
+            continue
+        # An unquoted value can run into the closing quote. Everything before the quote still has to be masked.
+        clipped = span if span.end <= inner_end else replace(span, end=inner_end)
+        edits.append((clipped.start, clipped.end, mask_span(raw, clipped)))
 
 
 def _splice_replacements(raw: str, replacements: list[TextEdit]) -> str:
@@ -302,7 +331,6 @@ def transform_embedded_json(
     *,
     depth: int,
     budget: EmbeddedJsonBudget,
-    secret_keys: frozenset[str] = frozenset(),
     transform_value: EmbeddedValueCallback | None = None,
     check_preserved: EmbeddedPreservedCallback | None = None,
     scan_raw: EmbeddedRawScanner | None = None,
@@ -313,7 +341,7 @@ def transform_embedded_json(
         return None
     if not _reserve_json_budget(raw, depth, budget):
         return None
-    opts = _WalkOptions(depth, secret_keys, transform_value, check_preserved)
+    opts = _WalkOptions(depth, transform_value, check_preserved)
     edits, plain_ranges = _walk_json_tokens(raw, opts)
     if check_preserved is None and scan_raw is not None and mask_span is not None and plain_ranges:
         _merge_raw_spans(raw, plain_ranges, edits, scan_raw, mask_span)
@@ -367,7 +395,6 @@ def _transform_one_fence(
     *,
     depth: int,
     budget: EmbeddedJsonBudget,
-    secret_keys: frozenset[str],
     transform_value: EmbeddedValueCallback | None,
     check_preserved: EmbeddedPreservedCallback | None,
     scan_raw: EmbeddedRawScanner | None,
@@ -379,7 +406,6 @@ def _transform_one_fence(
         body,
         depth=depth + 1,
         budget=budget,
-        secret_keys=secret_keys,
         transform_value=transform_value,
         check_preserved=check_preserved,
         scan_raw=scan_raw,
@@ -393,7 +419,6 @@ def transform_fenced_json(
     *,
     depth: int,
     budget: EmbeddedJsonBudget,
-    secret_keys: frozenset[str] = frozenset(),
     transform_value: EmbeddedValueCallback | None = None,
     check_preserved: EmbeddedPreservedCallback | None = None,
     scan_raw: EmbeddedRawScanner | None = None,
@@ -417,7 +442,6 @@ def transform_fenced_json(
             body,
             depth=depth,
             budget=budget,
-            secret_keys=secret_keys,
             transform_value=transform_value,
             check_preserved=check_preserved,
             scan_raw=scan_raw,

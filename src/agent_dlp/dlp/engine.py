@@ -5,6 +5,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import hmac
+import json
+import re
 import secrets
 from threading import Lock
 from time import monotonic
@@ -29,7 +31,9 @@ from agent_dlp.dlp.policy import Policy, compile_block_patterns, compile_policy_
 from agent_dlp.dlp.provenance import (
     LAYER_NAMES, ActiveEvaluationStatus, DetectorProvenance, EvaluationStatus, LayerName, detector_provenance,
 )
-from agent_dlp.dlp.secrets import scan_secrets
+from agent_dlp.dlp.known import KnownSecrets, is_distinctive, merge_known
+from agent_dlp.dlp.registry import blank_terminal_codes
+from agent_dlp.dlp.secrets import entry_secret_key, is_secret_key, is_secret_value, may_hold_secret, scan_secrets
 from agent_dlp.dlp.types import PRIO_LITERAL, Span, TOKEN, resolve_spans
 
 
@@ -85,10 +89,6 @@ _SCHEMA_CHILD_KEYS = frozenset({
 })
 _CONFIG_CONTAINERS = frozenset({"function", "format", "json_schema"})
 
-SECRET_KEYS = frozenset({
-    "password", "passwd", "hasło", "haslo", "api_key", "apikey",
-    "x-api-key", "api-key", "client_secret", "authorization",
-})
 MAX_CACHE = 1024
 MAX_CACHE_BYTES = 2 * 1024 * 1024
 MAX_MAPPINGS = 8192
@@ -103,6 +103,7 @@ MAX_LOST_TOKEN_BYTES = 128
 LOST_MAPPING_TTL_SECONDS = 3600
 DEFAULT_SCOPE = "default"
 _HMAC_BYTES = 12
+_JSON_ESCAPABLE = re.compile(r'[\x00-\x1f"\\]')
 
 
 class BudgetExceeded(ValueError):
@@ -280,6 +281,7 @@ class SessionVault:
         self._bytes = 0
         self._peak_bytes = 0
         self._snapshot_cache: tuple[dict[str, str], tuple[str, ...], int] | None = None
+        self._secret_cache: tuple[str, ...] | None = None
         self._minted_total = 0
         self._reused_total = 0
         self._evictions_total = 0
@@ -378,7 +380,7 @@ class SessionVault:
             if not self._by_placeholder:
                 return 0
             freed = self._evict_one()
-            self._snapshot_cache = None
+            self._invalidate()
             return freed
 
     def current_bytes(self) -> int:
@@ -398,7 +400,21 @@ class SessionVault:
             if self._evict_overflow():
                 changed = True
             if changed:
-                self._snapshot_cache = None
+                self._invalidate()
+
+    def _invalidate(self) -> None:
+        self._snapshot_cache = None
+        self._secret_cache = None
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Return the committed credentials that are distinctive enough to match without context."""
+        with self._lock:
+            if self._secret_cache is None:
+                self._secret_cache = tuple(
+                    original for kind, original in self._by_placeholder.values()
+                    if kind == "SECRET" and is_distinctive(original)
+                )
+            return self._secret_cache
 
     def _ensure_cache(self) -> tuple[dict[str, str], tuple[str, ...], int]:
         if self._snapshot_cache is None:
@@ -452,7 +468,7 @@ class SessionVault:
             self._entry_sizes.clear()
             self._bytes = 0
             self._peak_bytes = 0
-            self._snapshot_cache = None
+            self._invalidate()
             self._minted_total = 0
             self._reused_total = 0
             self._evictions_total = 0
@@ -566,15 +582,15 @@ def _is_image_block_container(container: Mapping[str, Any], context: WalkContext
     return isinstance(b64, str) and bool(b64.strip())
 
 
-def _is_binary_media_field(context: WalkContext, container: Mapping[str, Any], key: str) -> bool:
-    """Return True for binary multimodal payload fields excluded from encoded scanning."""
+def _is_opaque_field(context: WalkContext, container: Mapping[str, Any], key: str) -> bool:
+    """Return True for binary media, signatures, and signed thinking text."""
     if context != "envelope":
         return False
     if key == "data":
         return any(is_binary_media_type(container.get(field)) for field in ("media_type", "mimeType", "mime_type"))
     if key == "signature":
         return container.get("type") in ("thinking", "redacted_thinking")
-    return False
+    return key == "thinking" and container.get("type") == "thinking" and bool(container.get("signature"))
 
 
 def _walk_entry(
@@ -586,18 +602,44 @@ def _walk_entry(
     check_preserved: CheckPreserved | None,
     on_binary: Callable[[str, str], str] | None,
     on_dict: Callable[[Mapping[str, Any], WalkContext], None] | None,
+    secret_key: str,
 ) -> Any:
+    """Transform one object entry. ``secret_key`` is the credential key governing it, if any."""
     if check_preserved is not None:
         check_preserved(key, "", "key")
     if isinstance(item, str):
         if key not in _CONTEXT_SKIP[context]:
-            if on_binary is not None and _is_binary_media_field(context, container, key):
+            if on_binary is not None and _is_opaque_field(context, container, key):
                 return on_binary(item, key)
-            return transform(item, key)
+            return transform(item, secret_key or key)
         if check_preserved is not None:
             check_preserved(item, key, "metadata field")
         return item
-    return _walk(item, transform, _child_context(context, key, item), check_preserved, on_binary, on_dict, key=key)
+    child = _child_context(context, key, item)
+    # Schemas and protocol containers describe fields, so only payload values inherit a credential key.
+    governing = secret_key if child == "payload" and isinstance(item, (list, dict)) else key
+    return _walk(item, transform, child, check_preserved, on_binary, on_dict, key=governing)
+
+
+def _walk_dict(
+    value: Mapping[str, Any],
+    transform: Callable[[str, str], str],
+    context: WalkContext,
+    check_preserved: CheckPreserved | None,
+    on_binary: Callable[[str, str], str] | None,
+    on_dict: Callable[[Mapping[str, Any], WalkContext], None] | None,
+    inherited: str,
+) -> dict[str, Any]:
+    """Transform one object whose enclosing credential key is ``inherited``."""
+    if on_dict is not None:
+        on_dict(value, context)
+    return {
+        name: _walk_entry(
+            value, name, item, transform, context, check_preserved, on_binary, on_dict,
+            entry_secret_key(inherited, value, name),
+        )
+        for name, item in value.items()
+    }
 
 
 def _walk(
@@ -611,16 +653,12 @@ def _walk(
     key: str = "",
 ) -> Any:
     if isinstance(value, str):
-        return transform(value, "")
+        return transform(value, key)
+    inherited = key if context == "payload" and may_hold_secret(key) else ""
     if isinstance(value, list):
-        return [_walk(item, transform, context, check_preserved, on_binary, on_dict) for item in value]
+        return [_walk(item, transform, context, check_preserved, on_binary, on_dict, key=inherited) for item in value]
     if isinstance(value, dict):
-        if on_dict is not None:
-            on_dict(value, context)
-        return {
-            name: _walk_entry(value, name, item, transform, context, check_preserved, on_binary, on_dict)
-            for name, item in value.items()
-        }
+        return _walk_dict(value, transform, context, check_preserved, on_binary, on_dict, inherited)
     if check_preserved is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
         check_preserved(str(value), key, "number")
     return value
@@ -631,6 +669,88 @@ def walk(
 ) -> Any:
     """Transform eligible JSON strings and optionally check fields whose values are preserved."""
     return _walk(value, transform, "root", check_preserved)
+
+
+def _json_escape(text: str, levels: int) -> str:
+    """Return ``text`` as it appears inside ``levels`` nested JSON string literals."""
+    if _JSON_ESCAPABLE.search(text) is None:
+        return text
+    for _ in range(levels):
+        text = json.dumps(text, ensure_ascii=False)[1:-1]
+    return text
+
+
+def _value_escape_level(key: str, depth: int, level: int) -> int:
+    """Return the escape level of values inside JSON text found under ``key``."""
+    # Restoration escapes tool arguments itself. Other JSON text has to store its values escaped.
+    return 0 if depth == 0 and key == "arguments" else level + 1
+
+
+class _RequestMasker:
+    """Per-request placeholder mapping, byte budgets, and known-secret matching."""
+
+    def __init__(self, vault: SessionVault, *, max_original_bytes: int, max_mapping_bytes: int) -> None:
+        self.mapping: dict[str, str] = {}
+        self.normalized: set[str] = set()
+        self.encoded: set[str] = set()
+        self._vault = vault
+        self._max_original_bytes = max_original_bytes
+        self._max_mapping_bytes = max_mapping_bytes
+        self._by_value: dict[tuple[str, str], str] = {}
+        self._reverse: dict[str, tuple[str, str]] = {}
+        self._bytes = 0
+        self._known = KnownSecrets(vault.secret_values())
+
+    def mask(self, kind: str, value: str, level: int = 0) -> str:
+        """Return the placeholder for ``value``, stored as written ``level`` JSON strings deep."""
+        original = _json_escape(value, level)
+        key = (kind, original)
+        existing = self._by_value.get(key)
+        if existing is not None:
+            return existing
+        if len(self.mapping) >= MAX_MAPPINGS:
+            raise ValueError("Too many DLP mappings")
+        original_size = _utf8_len(original)
+        if original_size > self._max_original_bytes:
+            raise BudgetExceeded("Masked value exceeds DLP byte budget")
+        placeholder = self._vault.resolve(kind, original, self._reverse)
+        pair_size = _utf8_len(placeholder) + original_size
+        if self._bytes + pair_size > self._max_mapping_bytes:
+            raise BudgetExceeded("Request DLP mappings exceed byte budget")
+        self._by_value[key] = placeholder
+        self._reverse[placeholder] = key
+        self.mapping[placeholder] = original
+        self._bytes += pair_size
+        if kind == "SECRET":
+            self._known.add(original)
+        return placeholder
+
+    def add_known(self, text: str, spans: list[Span]) -> list[Span]:
+        """Add spans for credentials that this session has already masked elsewhere."""
+        known = self._known.find(text)
+        return merge_known(spans, known) if known else spans
+
+    def mask_span(self, text: str, span: Span, level: int = 0) -> str:
+        """Mask one detected span and record how it was found."""
+        placeholder = self.mask(span.kind, text[span.start:span.end], level)
+        if span.normalized:
+            self.normalized.add(placeholder)
+        if span.encoded:
+            self.encoded.add(placeholder)
+        return placeholder
+
+    def apply(self, text: str, spans: Sequence[Span], level: int = 0) -> str:
+        """Replace ``spans`` in ``text`` with placeholders."""
+        if not spans:
+            return text
+        parts: list[str] = []
+        cursor = 0
+        for span in spans:
+            parts.append(text[cursor:span.start])
+            parts.append(self.mask_span(text, span, level))
+            cursor = span.end
+        parts.append(text[cursor:])
+        return "".join(parts)
 
 
 class Scanner:
@@ -913,6 +1033,7 @@ class Scanner:
 
     def _configured_layers(self, text: str) -> tuple[tuple[LayerName, Callable[[], list[Span]]], ...]:
         """Return ordered (layer_name, scan_fn) pairs for all configured detection layers."""
+        text = blank_terminal_codes(text)
         layers: list[tuple[LayerName, Callable[[], list[Span]]]] = [
             ("secrets", lambda: scan_secrets(text)),
             ("pii", lambda: scan_pii(text, self.policy)),
@@ -1116,7 +1237,7 @@ class Scanner:
         return resolved
 
     def _check_preserved(self, text: str, key: str, field: PreservedField, limits: NormalizationBudget) -> None:
-        if field == "number" and key.lower() in SECRET_KEYS:
+        if field == "number" and is_secret_key(key):
             raise SensitiveJsonField(f"DLP detected sensitive data in a JSON {field}")
         budget = EncodedScanBudget(max_encoded_bytes=self.max_original_bytes) if self.policy.scan_encoded_values else None
         evaluation = self.evaluate_text(
@@ -1156,7 +1277,7 @@ class Scanner:
         limits: NormalizationBudget,
         embedded_budget: EmbeddedJsonBudget,
     ) -> str:
-        if key.lower() in SECRET_KEYS or not text.strip():
+        if not text.strip() or is_secret_value(key, text):
             return text
         if depth >= embedded_budget.max_depth:
             return text
@@ -1212,7 +1333,6 @@ class Scanner:
                 text,
                 depth=depth,
                 budget=embedded_budget,
-                secret_keys=SECRET_KEYS,
                 transform_value=sanitize_value,
                 scan_raw=scan_raw,
                 mask_span=mask_span,
@@ -1225,7 +1345,6 @@ class Scanner:
                 text,
                 depth=depth,
                 budget=embedded_budget,
-                secret_keys=SECRET_KEYS,
                 transform_value=sanitize_value,
                 scan_raw=scan_raw,
                 mask_span=mask_span,
@@ -1248,55 +1367,18 @@ class Scanner:
         if strict:
             self._run_strict_prepass(payload)
         vault = self._resolve_vault(scope)
-        mapping: dict[str, str] = {}
-        by_value: dict[tuple[str, str], str] = {}
-        local_reverse: dict[str, tuple[str, str]] = {}
-        request_bytes = 0
+        masker = _RequestMasker(
+            vault,
+            max_original_bytes=self.max_original_bytes,
+            max_mapping_bytes=self.max_request_mapping_bytes,
+        )
         normalization_budget = NormalizationBudget() if self.policy.scan_normalized_values else None
-        normalized_placeholders: set[str] = set()
-        encoded_placeholders: set[str] = set()
         embedded_budget = EmbeddedJsonBudget()
         encoded_budget = (
             EncodedScanBudget(max_encoded_bytes=self.max_original_bytes)
             if self.policy.scan_encoded_values
             else None
         )
-
-        def mask(kind: str, original: str) -> str:
-            nonlocal request_bytes
-            key = (kind, original)
-            if key not in by_value:
-                if len(mapping) >= MAX_MAPPINGS:
-                    raise ValueError("Too many DLP mappings")
-                orig_size = _utf8_len(original)
-                if orig_size > self.max_original_bytes:
-                    raise BudgetExceeded("Masked value exceeds DLP byte budget")
-                placeholder = vault.resolve(kind, original, local_reverse)
-                pair_size = _utf8_len(placeholder) + orig_size
-                if request_bytes + pair_size > self.max_request_mapping_bytes:
-                    raise BudgetExceeded("Request DLP mappings exceed byte budget")
-                by_value[key] = placeholder
-                local_reverse[placeholder] = key
-                mapping[placeholder] = original
-                request_bytes += pair_size
-            return by_value[key]
-
-        def apply_with_tracking(text: str, spans: list[Span]) -> str:
-            if not spans:
-                return text
-            parts: list[str] = []
-            cursor = 0
-            for span in spans:
-                parts.append(text[cursor:span.start])
-                placeholder = mask(span.kind, text[span.start:span.end])
-                if span.normalized:
-                    normalized_placeholders.add(placeholder)
-                if span.encoded:
-                    encoded_placeholders.add(placeholder)
-                parts.append(placeholder)
-                cursor = span.end
-            parts.append(text[cursor:])
-            return "".join(parts)
 
         has_block_rules = self._has_block_rules()
 
@@ -1315,6 +1397,7 @@ class Scanner:
             skip_encoded: bool = False,
             precomputed_digest: bytes | None = None,
             plain_only: bool = False,
+            level: int = 0,
         ) -> str:
             if not text.strip():
                 return text
@@ -1327,7 +1410,7 @@ class Scanner:
                 plain_only=plain_only,
             )
             self._raise_if_blocked(spans)
-            return apply_with_tracking(text, spans)
+            return masker.apply(text, spans if skip_encoded else masker.add_known(text, spans), level)
 
         def scan_raw(raw_json: str) -> list[Span]:
             spans = self._resolve_cached(
@@ -1336,20 +1419,21 @@ class Scanner:
                 normalization_budget=normalization_budget,
             )
             self._raise_if_blocked(spans)
-            return spans
+            return masker.add_known(raw_json, spans)
 
-        def mask_span(raw_json: str, span: Span) -> str:
-            placeholder = mask(span.kind, raw_json[span.start:span.end])
-            if span.normalized:
-                normalized_placeholders.add(placeholder)
-            if span.encoded:
-                encoded_placeholders.add(placeholder)
-            return placeholder
+        def sanitize_opaque(text: str, key: str) -> str:
+            if key != "thinking":
+                return sanitize_text(text, key, skip_encoded=True)
+            # The provider wrote this text and checks its signature. Change it only to remove a credential.
+            secrets_only = [span for span in scan_raw(text) if span.kind == "SECRET"]
+            return masker.apply(text, secrets_only)
 
-        def sanitize_text(text: str, key: str, *, skip_encoded: bool = False, depth: int = 0) -> str:
-            if key.lower() in SECRET_KEYS and text:
+        def sanitize_text(
+            text: str, key: str, *, skip_encoded: bool = False, depth: int = 0, level: int = 0,
+        ) -> str:
+            if text and is_secret_value(key, text):
                 check_secret_key_blocks(text, skip_encoded=skip_encoded)
-                return mask("SECRET", text)
+                return masker.mask("SECRET", text, level)
             if not text.strip():
                 return text
             digest: bytes | None = None
@@ -1358,21 +1442,24 @@ class Scanner:
                 cached_spans = self._lookup_plain_cached(digest)
                 if cached_spans is not None:
                     self._raise_if_blocked(cached_spans)
-                    return apply_with_tracking(text, cached_spans)
+                    return masker.apply(text, masker.add_known(text, cached_spans), level)
             plain_only = False
+            value_level = _value_escape_level(key, depth, level)
             if not skip_encoded:
                 nested, plain_only = self._sanitize_embedded_text(
                     text,
                     depth=depth,
                     embedded_budget=embedded_budget,
-                    sanitize_value=lambda val, k, d: sanitize_text(val, k, depth=d),
-                    sanitize_plain=sanitize_plain,
+                    sanitize_value=lambda val, k, d: sanitize_text(val, k, depth=d, level=value_level),
+                    sanitize_plain=lambda part: sanitize_plain(part, level=level),
                     scan_raw=scan_raw,
-                    mask_span=mask_span,
+                    mask_span=lambda raw, span: masker.mask_span(raw, span, level),
                 )
                 if nested is not None:
                     return nested
-            return sanitize_plain(text, skip_encoded=skip_encoded, precomputed_digest=digest, plain_only=plain_only)
+            return sanitize_plain(
+                text, skip_encoded=skip_encoded, precomputed_digest=digest, plain_only=plain_only, level=level,
+            )
 
         on_dict = self._check_media_dict if self.policy.media_images == "block" else None
         try:
@@ -1381,12 +1468,12 @@ class Scanner:
                 sanitize_text,
                 "root",
                 None,
-                lambda text, key: sanitize_text(text, key, skip_encoded=True),
+                sanitize_opaque,
                 on_dict,
             )
         except Exception:
-            mapping.clear()
+            masker.mapping.clear()
             raise
-        self._record_sanitize_telemetry(telemetry, len(normalized_placeholders), len(encoded_placeholders), encoded_budget)
-        self._commit_if_requested(vault, mapping, commit=commit, scope=scope)
-        return sanitized, mapping
+        self._record_sanitize_telemetry(telemetry, len(masker.normalized), len(masker.encoded), encoded_budget)
+        self._commit_if_requested(vault, masker.mapping, commit=commit, scope=scope)
+        return sanitized, masker.mapping

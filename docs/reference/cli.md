@@ -122,7 +122,7 @@ agent-dlp sanitize -- --leading-dash.txt
 
 Use explicit paths or `--stdin`, never both. Sanitization accepts only one input. Each input is limited to 8 MiB and must be strict UTF-8. An optional UTF-8 BOM is removed. File input must be a regular file. Final-component symlinks, Windows reparse points, and input containing NUL bytes are rejected. Sanitization preserves other text and line endings, and the command never rewrites the input file.
 
-Policy selection uses `--dlp-policy-file` (relative to the working directory), then `DLP_POLICY_FILE`, then the optional `dlp_policy_file` key under `[paths]` in the selected runtime TOML. That key is used by the local commands. Relative paths from the environment or TOML resolve from the checkout root. Select the runtime TOML with `--config-file` or `DLP_CONFIG_FILE`; the default is the checkout's optional `agent-dlp.toml`. When there is no policy override, the commands use the optional checkout policy and built-in defaults described above. The optional prose NER profile is excluded from the supported release; see the [dependency audit](../security/dependency-audit.md).
+Policy selection uses `--dlp-policy-file` (relative to the working directory), then `DLP_POLICY_FILE`, then the optional `dlp_policy_file` key under `[paths]` in the selected runtime TOML. The proxy uses the same key, so local scans and forwarded requests follow one policy. Relative paths from the environment or TOML resolve from the checkout root. Select the runtime TOML with `--config-file` or `DLP_CONFIG_FILE`; the default is the checkout's optional `agent-dlp.toml`. When there is no policy override, the commands use the optional checkout policy and built-in defaults described above. The optional prose NER profile is excluded from the supported release; see the [dependency audit](../security/dependency-audit.md).
 
 | Exit code | Meaning |
 |---|---|
@@ -187,21 +187,21 @@ The JSON report (`--json`, `schema_version: 1`) includes `status` (`"completed"`
 agent-dlp [--config-file FILE] [--dlp-policy-file FILE] hook <runtime> [--mode monitor|enforce|strict] [--metrics-file PATH]
 agent-dlp hooks status [--runtime RUNTIME] [--probe] [--json | --format json]
 agent-dlp hooks doctor [--runtime RUNTIME] [--json | --format json]
-agent-dlp hooks install --runtime RUNTIME [--mode monitor|enforce|strict] [--dry-run] [--json | --format json]
+agent-dlp [--config-file FILE] [--dlp-policy-file FILE] hooks install --runtime RUNTIME [--mode monitor|enforce|strict] [--dry-run] [--json | --format json]
 agent-dlp hooks uninstall --runtime RUNTIME [--dry-run] [--json | --format json]
 ```
 
 Built-in runtimes are `claude-code`, `codex`, `cursor`, `gemini-cli`, and `opencode`. The `hook` adapter reads a bounded UTF-8 JSON object from stdin (`8 MiB` max, `64` max JSON nesting depth, NUL-byte rejection), resolves the local DLP policy (`--dlp-policy-file`, `DLP_POLICY_FILE`, or `[paths].dlp_policy_file`), and translates the shared `Scanner` decision to the target runtime's wire JSON without echoing matched values or tracebacks.
 
-- **Pre-tool restricted paths & envelope isolation:** At `PreToolUse`, explicit path arguments targeting `.env`, `.env.*` (except `.env.example`, `.env.sample`, `.env.template`, and `.env.test.example`), `dlp-policy.toml`, `.mitmproxy/`, `.ssh/`, `.gnupg/`, `.aws/credentials`, or `*.key` / `*.p12` / `*.pfx` are denied with `RESTRICTED_PATH` without opening or stating files on disk. Envelope metadata (`cwd`, `transcript_path`) and non-restricted workspace file-path arguments are isolated from free-text scanning to prevent `USERNAME` false positives.
+- **Pre-tool restricted paths & envelope isolation:** At `PreToolUse`, explicit path arguments targeting `.env`, `.env.*` (except `.env.example`, `.env.sample`, `.env.template`, and `.env.test.example`), `dlp-policy.toml`, `.mitmproxy/`, `.ssh/`, `.gnupg/`, `.aws/credentials`, or `*.key` / `*.p12` / `*.pfx` are denied with `RESTRICTED_PATH` without opening or stating files on disk. Envelope metadata (`cwd`, `transcript_path`) and non-restricted workspace file-path arguments are isolated from free-text scanning to prevent `USERNAME` false positives. A home-folder name alone does not deny a tool call. A value under a credential argument such as `password` is denied as `SECRET`.
 - **Modes:** `monitor` observes and counts findings while allowing execution. `enforce` denies sensitive prompts, restricted paths, `[block_terms]` (`POLICY_BLOCKED`), blocked `data:image/` media (`MEDIA_BLOCKED`), and sensitive pre-tool inputs, and withholds supported post-tool results. `strict` additionally requires verified runtime-side crash/timeout fail-closed behavior (supported for `claude-code` via `onFailure: "block"`, and refused on unverified runtimes).
 - **Aggregate metrics:** Passing `--metrics-file PATH` atomically updates aggregate counters and duration buckets (disabled by default; never stores prompts, paths, tool names, or matched values).
 
-`hooks install`, `hooks uninstall`, `hooks status`, and `hooks doctor` reject symlink or reparse-point settings files, write settings atomically (`0600`) while preserving unrelated user hooks and environment entries, record minimal rollback state in `~/.agent-dlp/hooks-state.json`, and withhold existing user settings and credentials from `--dry-run` output. Inspection reports distinct states (`unconfigured`, `configured`, `verified`, `degraded`) and runs synthetic canary readiness probes under `doctor` or `status --probe`.
+`hooks install`, `hooks uninstall`, `hooks status`, and `hooks doctor` reject symlink or reparse-point settings files, write settings atomically (`0600`) while preserving unrelated user hooks and environment entries, record minimal rollback state in `~/.agent-dlp/hooks-state.json`, and withhold existing user settings and credentials from `--dry-run` output. Inspection reports distinct states (`unconfigured`, `configured`, `verified`, `degraded`) and runs synthetic canary readiness probes under `doctor` or `status --probe`. For an installed runtime, these probes and `hooks install` also run the saved command itself. `hooks install` writes the selected `--config-file` and `--dlp-policy-file` as absolute paths into that command.
 
 | Command / outcome | Exit code |
 | --- | --- |
-| `hook <runtime>` | `0` (writes runtime wire JSON to stdout when blocking or required by the runtime protocol) |
+| `hook <runtime>` | `0` (writes runtime wire JSON to stdout when blocking or required by the runtime protocol), or `2` when Claude Code or Codex input is unreadable and the mode blocks |
 | `hooks status`, `hooks doctor`, `hooks install`, `hooks uninstall` success | `0` |
 | `hooks doctor` / `hooks status --probe` / `hooks install` degraded or probe failure | `1` |
 | Invalid policy, invalid/symlink settings, or unsupported `--mode strict` | `2` |

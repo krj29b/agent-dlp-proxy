@@ -20,3 +20,7 @@
 {"id": "control.clean_mysql_prompt", "input": "mysql -u root -p appdb", "expect": {"decision": "allow", "categories": [], "spans": []}}
 {"id": "control.clean_cli_prose", "input": "Pass --password when connecting or --token from config.", "expect": {"decision": "allow", "categories": [], "spans": []}}
 {"id": "control.clean_iso_timestamp", "input": "2026-12-24T10:20:30:info:completed", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_password_prose", "input": "The password is required and must be at least 8 characters.", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_sql_column", "input": "ALTER TABLE users ADD COLUMN password VARCHAR(255);", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_cookie_names", "input": "Cookie: theme=dark; lang=en-US", "expect": {"decision": "allow", "categories": [], "spans": []}}
+{"id": "control.clean_csharp_property", "input": "public string Password { get; set; }", "expect": {"decision": "allow", "categories": [], "spans": []}}

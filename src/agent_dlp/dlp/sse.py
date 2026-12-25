@@ -1,5 +1,6 @@
 """JSON restoration and cross-event SSE delta placeholder restoration."""
 
+import asyncio
 from bisect import bisect_right
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ import json
 import logging
 import re
 from threading import BoundedSemaphore
+from time import monotonic
 from typing import Any
 
 from agent_dlp.dlp.types import TOKEN
@@ -30,20 +32,20 @@ ChannelKey = tuple[str, ...]
 ANTHROPIC_DELTA_FIELDS = {
     "text_delta": ("text", False),
     "input_json_delta": ("partial_json", True),
-    "thinking_delta": ("thinking", False),
 }
 OPENAI_RESP_DELTA_TYPES = {
     "response.output_text.delta": False,
     "response.refusal.delta": False,
     "response.function_call_arguments.delta": True,
     "response.reasoning_summary_text.delta": False,
+    "response.reasoning_text.delta": False,
+    "response.custom_tool_call_input.delta": False,
+    "response.mcp_call_arguments.delta": True,
+    "response.code_interpreter_call_code.delta": False,
 }
-OPENAI_RESP_DELTA_DONE_MAP = {
-    "response.output_text.done": "response.output_text.delta",
-    "response.refusal.done": "response.refusal.delta",
-    "response.function_call_arguments.done": "response.function_call_arguments.delta",
-    "response.reasoning_summary_text.done": "response.reasoning_summary_text.delta",
-}
+OPENAI_RESP_DELTA_DONE_MAP = {f"{name.removesuffix('.delta')}.done": name for name in OPENAI_RESP_DELTA_TYPES}
+# The provider signs thinking text, so the client must send back exactly what it received.
+_SIGNED_THINKING_TYPES = frozenset({"thinking", "thinking_delta"})
 OPENAI_RESP_PART_DONE_TYPES = frozenset({
     "response.content_part.done",
     "response.reasoning_summary_part.done",
@@ -141,7 +143,12 @@ class OutputLimit(ValueError):
 
 
 MAX_RESTORED_BYTES = MAX_BODY
-_RESTORE_SLOTS = BoundedSemaphore(4)
+MAX_ACTIVE_RESTORATIONS = 4
+MAX_WAITING_RESTORATIONS = 64
+RESTORATION_WAIT_SECONDS = 30.0
+_RESTORATION_POLL_SECONDS = 0.01
+_RESTORE_SLOTS = BoundedSemaphore(MAX_ACTIVE_RESTORATIONS)
+_RESTORE_QUEUE = BoundedSemaphore(MAX_WAITING_RESTORATIONS)
 
 
 @dataclass
@@ -167,15 +174,21 @@ class OutputBudget:
 _ACTIVE: ContextVar[OutputBudget | None] = ContextVar("restore_budget", default=None)
 
 
-@contextmanager
-def restoration_slot() -> Iterator[None]:
-    """Acquire one concurrent response-restoration slot or raise OutputLimit."""
-    if not _RESTORE_SLOTS.acquire(blocking=False):
-        raise OutputLimit("restoration capacity exhausted")
+async def acquire_restoration_slot() -> Callable[[], None]:
+    """Wait in a bounded queue for a buffered-response slot and return its release function."""
+    if _RESTORE_SLOTS.acquire(blocking=False):
+        return _RESTORE_SLOTS.release
+    if not _RESTORE_QUEUE.acquire(blocking=False):
+        raise OutputLimit("restoration queue is full")
     try:
-        yield
+        deadline = monotonic() + RESTORATION_WAIT_SECONDS
+        while not _RESTORE_SLOTS.acquire(blocking=False):
+            if monotonic() >= deadline:
+                raise OutputLimit("restoration capacity exhausted")
+            await asyncio.sleep(_RESTORATION_POLL_SECONDS)
     finally:
-        _RESTORE_SLOTS.release()
+        _RESTORE_QUEUE.release()
+    return _RESTORE_SLOTS.release
 
 
 @contextmanager
@@ -260,10 +273,12 @@ def _walk_dict(
     skip_fields: frozenset[tuple[int, str]],
 ) -> dict[str, Any]:
     obj_id = id(value)
+    signed = value.get("type") in _SIGNED_THINKING_TYPES if isinstance(value.get("type"), str) else False
     out: dict[str, Any] = {}
     for key, item in value.items():
         if isinstance(item, str):
-            out[key] = item if (obj_id, key) in skip_fields else transform(item, key)
+            keep = (obj_id, key) in skip_fields or (signed and key == "thinking")
+            out[key] = item if keep else transform(item, key)
         else:
             out[key] = _walk_all(item, transform, skip_fields)
     return out
@@ -529,6 +544,13 @@ def _extract_gemini(payload: dict[str, Any]) -> list[DeltaSlot]:
     return slots
 
 
+def has_gemini_chunks(payload: Any) -> bool:
+    """Return True for the JSON array that Gemini streams when ``alt=sse`` is not requested."""
+    return isinstance(payload, list) and any(
+        isinstance(item, dict) and _gemini_candidates(item)[0] is not None for item in payload
+    )
+
+
 def extract_delta_slots(payload: Any) -> list[DeltaSlot]:
     """Extract streaming text/argument delta targets for Anthropic, OpenAI, or Gemini events."""
     if not isinstance(payload, dict):
@@ -743,12 +765,10 @@ class SSE:
             return b""
         output = bytearray()
         try:
-            with restoration_slot():
-                self.buffer.extend(chunk)
-                self._read_events(output)
-                if final:
-                    self._finish(output)
-                return bytes(output)
+            self.buffer.extend(chunk)
+            self._read_events(output)
+            if final:
+                self._finish(output)
         except (ValueError, TypeError, AttributeError, RecursionError) as exc:
             self.limit_exceeded = isinstance(exc, OutputLimit)
             self.decode_fallbacks += int(not self.limit_exceeded)

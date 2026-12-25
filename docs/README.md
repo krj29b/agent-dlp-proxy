@@ -32,6 +32,7 @@ Choose a guide for a task, a reference for a contract, or a qualification record
 - [Repository navigation map](development/architecture-map.md)
 - [System Architecture](development/architecture.md)
 - [Offline benchmarks](development/benchmarks.md)
+- [Leak corpus](development/leak-corpus.md)
 - [Dockerized tests](development/dockerized-tests.md)
 - [Maintenance operations and cadence](development/maintenance.md)
 - [Release checklist](development/release-checklist.md)

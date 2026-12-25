@@ -151,6 +151,12 @@ class RuntimeConfig:
     ca_dir: Path = field(default_factory=_default_ca_dir)
     routes_files: tuple[Path, ...] = ()
     routes: RouteRegistry = DEFAULT_ROUTES
+    dlp_policy_file: Path | None = None
+
+    @property
+    def policy_path(self) -> Path | None:
+        """Return the configured policy file, or None when ``DLP_POLICY_FILE`` or the default applies."""
+        return None if os.getenv("DLP_POLICY_FILE", "").strip() else self.dlp_policy_file
 
     @property
     def headroom(self) -> dict[str, int]:
@@ -189,6 +195,7 @@ class RuntimeConfig:
         fields.pop("routes", None)
         fields["state_dir"], fields["ca_dir"] = str(self.state_dir), str(self.ca_dir)
         fields["routes_files"] = [str(path) for path in self.routes_files]
+        fields["dlp_policy_file"] = None if self.dlp_policy_file is None else str(self.dlp_policy_file)
         return fields
 
     def snapshot(self) -> str:
@@ -201,7 +208,8 @@ class RuntimeConfig:
 
 
 DEFAULT_CONFIG = RuntimeConfig()
-ENV_KEYS = {key: f"DLP_{key.upper()}" for key in DEFAULT_CONFIG.settings()}
+# DLP_POLICY_FILE already overrides the policy path, and load_policy() reads it directly.
+ENV_KEYS = {key: f"DLP_{key.upper()}" for key in DEFAULT_CONFIG.settings() if key != "dlp_policy_file"}
 
 
 def _path(value: object, field: str) -> Path:
@@ -211,6 +219,10 @@ def _path(value: object, field: str) -> Path:
         return (ROOT / Path(value).expanduser()).resolve()
     except (OSError, RuntimeError, ValueError):
         raise ConfigError(f"{field} is not a usable local path.") from None
+
+
+def _optional_path(value: object) -> Path | None:
+    return None if value is None else _path(value, "paths.dlp_policy_file")
 
 
 def _directory(value: object, field: str) -> Path:
@@ -404,6 +416,7 @@ def _resolve(
     event_log, state_dir, ca_dir, routes_files, routes = _resolve_paths(
         values, mode, mode_ok, preloaded_routes, collector, skip_keys,
     )
+    dlp_policy_file = collector.collect(lambda: _optional_path(values["dlp_policy_file"]), None)
     if mode_ok and ports_ok:
         active_ports = (anthropic_port, openai_port, google_port, proxy_port) if mode.uses_headroom else (proxy_port,)
         if len(set(active_ports)) != len(active_ports):
@@ -424,6 +437,7 @@ def _resolve(
         ca_dir=ca_dir,
         routes_files=routes_files,
         routes=routes,
+        dlp_policy_file=dlp_policy_file,
     )
 
 
@@ -519,6 +533,16 @@ def local_policy_path(config_file: str | None, policy_file: str | None) -> Path 
     return None
 
 
+def local_selection_options(config_file: str | None, policy_file: str | None) -> list[str]:
+    """Return CLI options that select the same config and policy files from any working directory."""
+    options: list[str] = []
+    if config_file is not None:
+        options += ["--config-file", str(_path(config_file, "The config file"))]
+    if policy_file is not None:
+        options += ["--dlp-policy-file", str(Path(policy_file).absolute())]
+    return options
+
+
 def load_runtime_config(
     *, config_file: str | None = None, overrides: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
@@ -546,7 +570,7 @@ def child_runtime_config() -> RuntimeConfig:
         return load_runtime_config()
     try:
         values = json.loads(snapshot)
-        if not isinstance(values, dict) or values.keys() != (ENV_KEYS.keys() | {"routes"}):
+        if not isinstance(values, dict) or values.keys() != (DEFAULT_CONFIG.settings().keys() | {"routes"}):
             raise ValueError
         routes = RouteRegistry.from_dict(values["routes"])
     except (RouteError, TypeError, ValueError):

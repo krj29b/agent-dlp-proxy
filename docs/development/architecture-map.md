@@ -8,6 +8,7 @@
 | src/agent_dlp/dlp/types.py | Detection spans, conflict resolution |
 | src/agent_dlp/dlp/registry.py | Ordered detector descriptors, shared prefilters and pattern provenance |
 | src/agent_dlp/dlp/secrets.py | Credential detection |
+| src/agent_dlp/dlp/known.py | Matching of credentials already masked in the session |
 | src/agent_dlp/dlp/embedded.py | Bounded span-preserving embedded and fenced JSON inspection |
 | src/agent_dlp/dlp/pii.py | Structured PII detection |
 | src/agent_dlp/dlp/normalization.py | [Bounded Unicode inspection and source offsets](adr/ADR-008-unicode-normalization.md) |
@@ -53,6 +54,7 @@
 | benchmarks/ | Accuracy, fidelity and performance |
 | benchmarks/qualification.py, queue_profile.py, scope_profile.py | [Offline detector, admission, worker and session measurements](../qualification/offline-performance.md) |
 | benchmarks/conformance.py, benchmarks/conformance/ | Synthetic per-case detector conformance suite across scanner, local CLI, hooks, and proxy surfaces |
+| benchmarks/leak_corpus.py, benchmarks/leak_corpus.toml | [Leak corpus](leak-corpus.md): synthetic secrets in everyday formats, sent through each request route |
 | benchmarks/session_analysis.py, session_schema.py, behavioral_metrics.py | [Offline session reports and replay](../guides/session-analysis.md) |
 | benchmarks/edit_cycle_review.py | [Controlled edit-cycle evaluation](../qualification/evidence/2026-12-19/independent-edit-cycles.md) |
 | benchmarks/codex_completions.py | [Opt-in Codex JSON event export](../guides/session-analysis.md#opt-in-codex-export) and [verified native observations](../guides/session-analysis.md#verified-native-command-observations) |

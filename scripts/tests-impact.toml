@@ -6,15 +6,18 @@
 "src/agent_dlp/hooks/" = ["RuntimeHooksTests", "AgentCliTests", "DetectorConformanceTests"]
 "src/agent_dlp/dlp/policy.py" = ["PolicyLoadingTests", "CodeFirstScannerTests", "DlpHookTests", "LocalScannerTests", "DetectorConformanceTests"]
 "src/agent_dlp/dlp/provenance.py" = ["PolicyLoadingTests", "LocalScannerTests", "DetectorConformanceTests"]
-"src/agent_dlp/dlp/secrets.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests"]
-"src/agent_dlp/dlp/pii.py" = ["CodeFirstScannerTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests"]
+"src/agent_dlp/dlp/secrets.py" = ["CodeFirstScannerTests", "CredentialCoverageTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests", "LeakCorpusTests"]
+"src/agent_dlp/dlp/pii.py" = ["CodeFirstScannerTests", "CredentialCoverageTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests", "LeakCorpusTests"]
+"src/agent_dlp/dlp/known.py" = ["CredentialCoverageTests", "CodeFirstScannerTests", "DlpHookTests", "LeakCorpusTests"]
 "benchmarks/conformance.py" = ["DetectorConformanceTests"]
 "benchmarks/conformance/" = ["DetectorConformanceTests"]
+"benchmarks/leak_corpus.py" = ["LeakCorpusTests"]
+"benchmarks/leak_corpus.toml" = ["LeakCorpusTests"]
 "src/agent_dlp/proxy/addon.py" = ["ProxyModuleTests", "CrossEventSseTests", "DlpHookTests", "TransportTests", "LifecycleTests"]
 "src/agent_dlp/proxy/events.py" = ["ProxyModuleTests", "DlpHookTests", "TransportTests"]
 "src/agent_dlp/proxy/request_handler.py" = ["ProxyModuleTests", "DlpHookTests", "TransportTests", "LifecycleTests"]
 "src/agent_dlp/proxy/resource_budget.py" = ["ProxyModuleTests", "DlpHookTests", "TransportTests"]
-"src/agent_dlp/proxy/response_handler.py" = ["ProxyModuleTests", "CrossEventSseTests", "DlpHookTests", "TransportTests"]
+"src/agent_dlp/proxy/response_handler.py" = ["ProxyModuleTests", "StreamCoverageTests", "CrossEventSseTests", "DlpHookTests", "TransportTests"]
 "src/agent_dlp/proxy/telemetry.py" = ["ProxyModuleTests", "DlpHookTests", "SessionReportTests"]
 "src/agent_dlp/proxy/transport.py" = ["ProxyModuleTests", "TransportTests", "DlpHookTests", "RouteRegistryTests"]
 "scripts/repo_map.py" = ["RepositoryToolTests"]
@@ -22,12 +25,14 @@
 "scripts/tests-impact.toml" = ["RepositoryToolTests"]
 
 "src/agent_dlp/dlp/sse.py" = [
+    "StreamCoverageTests",
     "CrossEventSseTests",
     "TransportTests",
     "DlpHookTests",
 ]
 
 "src/agent_dlp/dlp/engine.py" = [
+    "CredentialCoverageTests",
     "CodeFirstScannerTests",
     "DlpHookTests",
     "LocalScannerTests",
