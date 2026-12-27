@@ -235,11 +235,17 @@ class IntegrationDLP(DLP):
             self._observe("error", flow, terminal=terminal)
 
 
-addons: list[IntegrationDLP] = []
+addons: list[object] = []
 if os.environ.get("DLP_TEST_ADDON") == "1":
     sys.addaudithook(restrict_network)
     install_privacy_check()
-    addons.append(IntegrationDLP(Path(os.environ["DLP_TEST_FOLDER"])))
+    fixture_folder = Path(os.environ["DLP_TEST_FOLDER"])
+    if codex_spec := os.environ.get("DLP_TEST_CODEX_EVAL"):
+        from tests.docker.codex_observer import observers
+
+        addons.extend(observers(fixture_folder, json.loads(codex_spec), IntegrationDLP))
+    else:
+        addons.append(IntegrationDLP(fixture_folder))
 
 
 @dataclass(frozen=True)
@@ -639,6 +645,7 @@ def running_stack(
     privacy_dir: Path | None = None, privacy_canary: str = "",
     event_log: bool = False, capture_stats: bool = False,
     coding_eval: tuple[int, int] | None = None,
+    codex_eval: tuple[int, int, bool] | None = None,
 ) -> Iterator[RunningStack]:
     quiet = any((protocol_probe, token_fixture, responder is not None))
     with (
@@ -661,6 +668,8 @@ def running_stack(
         with patch.object(stack, "STATE", config.state_dir / "processes.json"):
             processes: list[tuple[str, int, Popen[bytes]]] = []
             try:
+                if codex_eval:
+                    host_map = {"chatgpt.com": provider.server_port}
                 env = child_environment(
                     folder, config, provider.server_port, upstream_timeout_seconds, policy_file=policy_file, host_map=host_map,
                 )
@@ -668,8 +677,7 @@ def running_stack(
                 if privacy_canary:
                     env["DLP_TEST_PRIVACY_CANARY"] = privacy_canary
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
-                if coding_eval is not None:
-                    env["DLP_TEST_CODING_EVAL"] = json.dumps(coding_eval)
+                _configure_observers(env, coding_eval, codex_eval)
                 env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
                 processes = stack.launch_services(
                     commands, env, config, quiet=quiet, cwd=folder if quiet else privacy_dir or stack.ROOT,
@@ -693,6 +701,15 @@ def running_stack(
                     provider.release_stalled_request.set()
                     provider.shutdown()
                     thread.join()
+
+
+def _configure_observers(
+    env: dict[str, str], coding_eval: tuple[int, int] | None, codex_eval: tuple[int, int, bool] | None,
+) -> None:
+    if coding_eval is not None:
+        env["DLP_TEST_CODING_EVAL"] = json.dumps(coding_eval)
+    if codex_eval:
+        env["DLP_TEST_CODEX_EVAL"] = json.dumps(codex_eval)
 
 
 def configure_fixture(env: dict[str, str], *, invalid_policy: bool, protocol_probe: bool, privacy_dir: Path | None) -> None:

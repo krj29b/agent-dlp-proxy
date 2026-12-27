@@ -1,0 +1,31 @@
+# The proxy reuses tests/docker/Dockerfile.test's integration target.
+ARG CODEX_BASE=dlp-pilot:deps
+ARG STACK_BASE=agent-dlp-test:integration
+FROM ${CODEX_BASE} AS client
+WORKDIR /app
+COPY tests/__init__.py tests/__init__.py
+COPY tests/docker/coding_guard.py tests/docker/codex_client.py tests/docker/
+ENV HOME=/tmp PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1
+USER 65534:65534
+ENTRYPOINT ["timeout","-k","3","90","python","-m","tests.docker.codex_client"]
+
+FROM python:3.12-slim-bookworm AS grader
+WORKDIR /app
+COPY tests/__init__.py tests/__init__.py
+COPY tests/docker/coding_guard.py tests/docker/coding_grader.py tests/docker/
+COPY benchmarks/__init__.py benchmarks/__init__.py
+COPY benchmarks/coding_eval/ benchmarks/coding_eval/
+ENV HOME=/tmp PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1
+USER 65534:65534
+ENTRYPOINT ["timeout","-k","3","25","python","-m","tests.docker.coding_grader"]
+
+FROM ${STACK_BASE} AS service
+WORKDIR /workspace
+COPY constraints/dlp.txt constraints/headroom.txt /tmp/check/
+RUN cmp /tmp/check/dlp.txt constraints/dlp.txt && cmp /tmp/check/headroom.txt constraints/headroom.txt
+COPY src/agent_dlp/ src/agent_dlp/
+COPY benchmarks/ benchmarks/
+COPY tests/ tests/
+ENV HOME=/tmp PYTHONPATH=/workspace:/workspace/src PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1
+USER 1000:1000
+ENTRYPOINT ["timeout","-k","3","180","/workspace/.venvs/runtime/bin/python","-u","-m","tests.docker.coding_service"]

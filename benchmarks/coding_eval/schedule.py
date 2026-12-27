@@ -76,7 +76,7 @@ def validate(config: Row) -> None:
     tasks = config["tasks"]
     if config["schema_version"] != 1 or any(TASKS[k].revision != v for k, v in tasks.items()):
         raise ValueError("incompatible revision")
-    if config["profile"] not in {"simulation", "scripted-loopback"} or not set(config["arms"]) <= set(ARMS):
+    if config["profile"] not in {"simulation", "scripted-loopback", "codex-loopback"} or not set(config["arms"]) <= set(ARMS):
         raise ValueError("unsupported profile")
     slots = schedule(config["seed"], tuple(tasks), config["repeats"], tuple(config["arms"]))
     if config["slots"] != [asdict(s) for s in slots]:
