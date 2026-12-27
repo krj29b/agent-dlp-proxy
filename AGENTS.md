@@ -97,6 +97,8 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | Tool | Rule or threshold | Scope | Rationale |
 | --- | --- | --- | --- |
 | ruff | `S603` | `scripts/quality_gate.py`, `run` | Invokes fixed local quality tools and runtime interpreters without a shell. |
+| ruff | `S603` | `benchmarks/coding_eval/tasks/base.py`, `probe` | Executes fixed behavioral checks on repository-authored synthetic fixtures with the current isolated interpreter and no shell. |
+| ruff | `S311` | `benchmarks/coding_eval/tasks/base.py`, `Task.values` | Reproducible synthetic fixture values have no authentication use. |
 | ruff | `S603` | `src/agent_dlp/stack/manager.py`, `launch_services` | Launches fixed local loopback services (`headroom`, `mitmdump`) without a shell. |
 | ruff | `S603` | `src/agent_dlp/stack/ca.py`, `protect_ca_directory` | Runs the fixed Windows PowerShell executable with a static ACL script and passes the CA directory as data. |
 | ruff | `S603` | `src/agent_dlp/stack/report.py`, `_git_output` | Runs fixed read-only Git queries (`rev-parse`, `status`) without a shell to record run provenance. |
