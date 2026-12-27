@@ -3,7 +3,8 @@
 import argparse
 import ast
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 import io
@@ -723,6 +724,28 @@ def _resolve_tools():
     return tools, add_inner_blocks, cc_visit
 
 
+def _run_unref(unref: str) -> bool:
+    print("[unref] Dead code", flush=True)
+    return _passed_proc(run([unref, "--show-transitive"]))
+
+
+def _run_in_process_checks(files: list[str], cc_visit: Any, add_inner_blocks: Any) -> bool:
+    return all((
+        check_complexity(files, cc_visit, add_inner_blocks),
+        check_import_boundaries(),
+        check_doc_links(),
+        check_exception_register(files),
+        check_repo_hygiene(),
+    ))
+
+
+def _run_checks_concurrently(tasks: Sequence[Callable[[], bool]]) -> list[bool]:
+    workers = min(len(tasks), max(2, os.cpu_count() or 2))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(task) for task in tasks]
+        return [future.result() for future in futures]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--audit", action="store_true", help="Also run pip-audit and available Gitleaks/PSScriptAnalyzer checks")
@@ -739,19 +762,14 @@ def main() -> int:
     if not files:
         return 1
 
-    print("[unref] Dead code", flush=True)
-    checks = [
-        _passed_proc(run([tools["unref"], "--show-transitive"])),
-        _run_ruff(tools["ruff"], files),
-        check_complexity(files, cc_visit, add_inner_blocks),
-        _run_pyright(tools["pyright"]),
-        _run_shellcheck(tools["shellcheck"]),
-        _run_branch_coverage(),
-        check_import_boundaries(),
-        check_doc_links(),
-        check_exception_register(files),
-        check_repo_hygiene(),
-    ]
+    checks = _run_checks_concurrently((
+        _run_branch_coverage,
+        lambda: _run_pyright(tools["pyright"]),
+        lambda: _run_unref(tools["unref"]),
+        lambda: _run_ruff(tools["ruff"], files),
+        lambda: _run_shellcheck(tools["shellcheck"]),
+        lambda: _run_in_process_checks(files, cc_visit, add_inner_blocks),
+    ))
     if args.audit:
         checks.extend(_audit_runtime(env) for env in AUDITED_RUNTIMES)
         checks.append(_audit_secrets())
