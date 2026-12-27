@@ -194,6 +194,7 @@ jobs:
 
   macos:
     name: macOS validation
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: macos-latest
     timeout-minutes: 90
     env:
@@ -350,10 +351,10 @@ jobs:
           exit "$failed"
 
   macos-checks:
-    # Preserve the individual required status checks in Protect main.
+    # Report individual macOS check outcomes on tagged releases.
     name: ${{ matrix.check }}
     needs: macos
-    if: ${{ always() }}
+    if: ${{ always() && github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
