@@ -163,8 +163,22 @@ def _scan_ipv6(text: str, *, mask_private: bool) -> list[Span]:
     return spans
 
 
+_URI_SCHEME_TAIL = re.compile(r"(?:^|[^A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{1,15}\Z")
+_URI_USERINFO_BREAK = re.compile(r"[/\s\"'`<>()\[\]{}?#@,;\\]")
+
+
+def _is_uri_password_host(text: str, start: int) -> bool:
+    """Return True when ``text[start:]`` sits right after ``scheme://user:`` in a URI."""
+    prefix = text[max(0, start - 420):start]
+    scheme_sep = prefix.rfind("://")
+    if scheme_sep < 0 or _URI_SCHEME_TAIL.search(prefix[:scheme_sep]) is None:
+        return False
+    userinfo = prefix[scheme_sep + 3:]
+    return ":" in userinfo and _URI_USERINFO_BREAK.search(userinfo) is None
+
+
 def _scan_emails(text: str) -> list[Span]:
-    """Detect email addresses while ignoring example domains and image filenames."""
+    """Detect email addresses while ignoring example domains, image filenames, and URI hosts."""
     if "@" not in text:
         return []
     spans: list[Span] = []
@@ -173,6 +187,8 @@ def _scan_emails(text: str) -> list[Span]:
         domain = email.rsplit("@", 1)[1].lower()
         tld = domain.rsplit(".", 1)[1]
         if domain in IGNORED_EMAIL_DOMAINS or tld in IMAGE_TLDS:
+            continue
+        if _is_uri_password_host(text, match.start(1)):
             continue
         spans.append(Span(match.start(1), match.end(1), "EMAIL_ADDRESS", PRIO_PII, 1.0))
     return spans
@@ -431,7 +447,7 @@ def _scan_phones(text: str) -> list[Span]:
 
 
 def _scan_path_usernames(text: str) -> list[Span]:
-    if "Users" not in text and "users" not in text and "/home/" not in text:
+    if "users" not in text.casefold() and "/home/" not in text:
         return []
     spans: list[Span] = []
     for pattern in PATH_USER_PATTERNS:
@@ -483,6 +499,7 @@ DETECTORS: tuple[Detector[[str, Policy]], ...] = (
         "email", lambda text, _: _scan_emails(text),
         (("email", EMAIL_PATTERN),),
         categories=("EMAIL_ADDRESS",),
+        validator_revision=2,
         constants=("ignored_email_domains", "image_tlds"),
     ),
     Detector(
@@ -560,6 +577,7 @@ DETECTORS: tuple[Detector[[str, Policy]], ...] = (
     Detector(
         "path_user", lambda text, policy: _scan_path_usernames(text) if policy.mask_local_usernames else [], (),
         categories=("USERNAME",),
+        validator_revision=2,
         constants=("path_user_patterns", "ignored_usernames"),
     ),
 )

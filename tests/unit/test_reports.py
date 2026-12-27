@@ -8,7 +8,7 @@ from contextlib import nullcontext, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 from mitmproxy.http import HTTPFlow
@@ -686,12 +686,29 @@ class SessionReportTests(unittest.TestCase):
             self.assertNotIn("RAW_SECRET_SHOULD_NOT_PERSIST", hook_file.read_text(encoding="utf-8"))
 
             hook_state = stack_hook_state.load_agent_hook(hook_file)
+            before_stats = {
+                "headroom": {
+                    "services": {},
+                    "totals": {"requests": 0, "compressed": 0, "tokens_before": 0, "tokens_saved": 0, "saved_usd": 0.0},
+                },
+                "dlp": {
+                    "session_started_at": "2026-12-16T00:00:00Z",
+                    "upstream_usage": {
+                        "total": {
+                            "calls": 0, "uncached_input_tokens": 0, "cache_read_tokens": 0,
+                            "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+                        },
+                        "by_model": {},
+                    },
+                },
+            }
             after_stats = {
                 "headroom": {
                     "services": {},
                     "totals": {"requests": 1, "compressed": 1, "tokens_before": 1000, "tokens_saved": 200, "saved_usd": 0.01},
                 },
                 "dlp": {
+                    "session_started_at": "2026-12-16T00:00:00Z",
                     "upstream_usage": {
                         "total": {
                             "calls": 1, "uncached_input_tokens": 100, "cache_read_tokens": 3000,
@@ -703,7 +720,7 @@ class SessionReportTests(unittest.TestCase):
             }
             report = stack_report.build_session_report(
                 agent="claude", mode="combined", scope_id=None, exit_code=0,
-                started_at=now, ended_at=now, before_stats=None, after_stats=after_stats,
+                started_at=now, ended_at=now, before_stats=before_stats, after_stats=after_stats,
                 home=root, provenance={}, agent_hook=hook_state,
             )
             self.assertEqual(report["agent_hook"]["status"], "captured")
@@ -711,8 +728,69 @@ class SessionReportTests(unittest.TestCase):
             self.assertEqual(report["agent_hook"]["transcript_files"], ["pinned.jsonl"])
             self.assertEqual(report["agent_hook"]["turns_observed"], 1)
             self.assertEqual(report["agent_log"]["total"]["output_tokens"], 120)
+            self.assertEqual(report["proxy"]["headroom"]["scope"], "stack_delta")
+            self.assertEqual(report["proxy"]["headroom"]["window_status"], "complete")
+            self.assertEqual(report["proxy"]["upstream_usage"]["scope"], "stack_delta")
+            self.assertEqual(report["proxy"]["upstream_usage"]["window_status"], "complete")
             self.assertEqual(report["proxy"]["headroom"]["totals"]["mutable_compression_pct"], 50.0)
             self.assertIn("gpt-6.2-astra", report["proxy"]["upstream_usage"]["by_model"])
+
+            # Mixed scope (stack_delta headroom vs session upstream) must yield null.
+            session_after = json.loads(json.dumps(after_stats))
+            session_after["dlp"]["upstream_usage"]["by_session"] = {
+                "a" * 32: {
+                    "total": session_after["dlp"]["upstream_usage"]["total"],
+                    "by_model": session_after["dlp"]["upstream_usage"]["by_model"],
+                },
+            }
+            mixed_report = stack_report.build_session_report(
+                agent="claude", mode="combined", scope_id="a" * 32, exit_code=0,
+                started_at=now, ended_at=now, before_stats=before_stats, after_stats=session_after,
+                home=root, provenance={}, agent_hook=hook_state,
+            )
+            self.assertEqual(mixed_report["proxy"]["headroom"]["scope"], "stack_delta")
+            self.assertEqual(mixed_report["proxy"]["upstream_usage"]["scope"], "session")
+            self.assertIsNone(mixed_report["proxy"]["headroom"]["totals"]["mutable_compression_pct"])
+
+            # Overlapping concurrent session lacking by_session entry must NOT inherit stack savings.
+            overlap_report = stack_report.build_session_report(
+                agent="claude", mode="combined", scope_id="b" * 32, exit_code=0,
+                started_at=now, ended_at=now, before_stats=before_stats, after_stats=session_after,
+                home=root, provenance={}, agent_hook=hook_state,
+            )
+            self.assertIsNone(overlap_report["proxy"]["headroom"]["totals"]["mutable_compression_pct"])
+
+            # Missing before snapshot yields window_status=missing_before and null.
+            missing_before = stack_report.build_session_report(
+                agent="claude", mode="combined", scope_id=None, exit_code=0,
+                started_at=now, ended_at=now, before_stats=None, after_stats=after_stats,
+                home=root, provenance={}, agent_hook=hook_state,
+            )
+            self.assertEqual(missing_before["proxy"]["headroom"]["window_status"], "missing_before")
+            self.assertIsNone(missing_before["proxy"]["headroom"]["totals"]["mutable_compression_pct"])
+
+            # Counter reset (lower after or changed session_started_at) yields reset and null.
+            reset_before = json.loads(json.dumps(after_stats))
+            reset_before["headroom"]["totals"]["tokens_saved"] = 999
+            reset_before["dlp"]["session_started_at"] = "2026-12-15T00:00:00Z"
+            reset_report = stack_report.build_session_report(
+                agent="claude", mode="combined", scope_id=None, exit_code=0,
+                started_at=now, ended_at=now, before_stats=reset_before, after_stats=after_stats,
+                home=root, provenance={}, agent_hook=hook_state,
+            )
+            self.assertEqual(reset_report["proxy"]["headroom"]["window_status"], "reset")
+            self.assertEqual(reset_report["proxy"]["upstream_usage"]["window_status"], "reset")
+            self.assertIsNone(reset_report["proxy"]["headroom"]["totals"]["mutable_compression_pct"])
+
+            # Empty cache_read_tokens yields null.
+            no_cache = json.loads(json.dumps(after_stats))
+            no_cache["dlp"]["upstream_usage"]["total"]["cache_read_tokens"] = 0
+            empty_cache_report = stack_report.build_session_report(
+                agent="claude", mode="combined", scope_id=None, exit_code=0,
+                started_at=now, ended_at=now, before_stats=before_stats, after_stats=no_cache,
+                home=root, provenance={}, agent_hook=hook_state,
+            )
+            self.assertIsNone(empty_cache_report["proxy"]["headroom"]["totals"]["mutable_compression_pct"])
 
             # Codex notify hook pins concurrent session by thread-id.
             codex_dir = root / ".codex" / "sessions" / "2026" / "12" / "16"
@@ -773,21 +851,84 @@ class SessionReportTests(unittest.TestCase):
             self.assertEqual(codex_args[0], "-c")
             self.assertTrue(codex_args[1].startswith("notify="))
 
-            report_path = root / "out" / "sr.json"
-            with (
-                patch("agent_dlp.stack.hook_state.eval_artifacts_dir", return_value=eval_dir),
-                patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
-                patch.object(stack, "stack_lock", return_value=nullcontext()),
-                patch.object(stack, "ensure"),
-                patch.object(stack_stats, "stats_report", return_value={"uses_headroom": True, "headroom": None, "dlp": None}),
-                patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as run_mock,
-                redirect_stderr(StringIO()),
-            ):
-                sr_file = eval_dir / "self_report.md"
-                sr_file.write_text("# Outcome\nOK\n", encoding="utf-8")
-                rc = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=report_path, self_report=True)
-            self.assertEqual(rc, 0)
-            claude_calls = [call for call in run_mock.call_args_list if call.args[0][0] == "claude"]
-            self.assertEqual(len(claude_calls), 2)
-            payload = json.loads(report_path.read_text(encoding="utf-8"))
-            self.assertEqual(payload["agent_hook"]["self_report_path"], str(sr_file))
+            # Compare self-report enabled vs disabled with changing counters, a follow-up log entry, and 1 real callback.
+            from datetime import UTC, datetime
+
+            def stats_seq(tag: str) -> list[dict[str, Any]]:
+                del tag
+                return [
+                    {"uses_headroom": True, "headroom": None, "dlp": {"requests": 0}},
+                    {"uses_headroom": True, "headroom": None, "dlp": {"requests": 1}},
+                    {"uses_headroom": True, "headroom": None, "dlp": {"requests": 2}},
+                ]
+
+            def run_case(name: str, *, with_sr: bool, sr_side_effect: Any = None, main_rc: int = 0) -> dict[str, Any]:
+                case_dir = root / name
+                case_hook = case_dir / "agent_hook.json"
+                case_report = case_dir / "report.json"
+                case_sr = case_dir / "self_report.md"
+                case_home = case_dir / "home"
+                log_dir = case_home / ".claude" / "projects" / "p"
+                log_dir.mkdir(parents=True)
+                transcript = log_dir / "t.jsonl"
+                seq = iter(stats_seq(name))
+                calls = [0]
+
+                def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+                    if cmd[0] != "claude":
+                        return SimpleNamespace(returncode=0, stdout="")
+                    calls[0] += 1
+                    ts_now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+                    if calls[0] == 1:
+                        stack_hook_state.record_agent_hook(
+                            case_hook,
+                            hook_type="claude_session_end",
+                            payload={"session_id": "s1", "transcript_path": str(transcript)},
+                        )
+                        transcript.write_text(
+                            json.dumps({"timestamp": ts_now, "requestId": "r1", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 50, "output_tokens": 10}}}) + "\n",
+                            encoding="utf-8",
+                        )
+                        return SimpleNamespace(returncode=main_rc, stdout="")
+                    # Follow-up self-report turn appends a log entry and (optionally) fails/times out.
+                    with transcript.open("a", encoding="utf-8") as handle:
+                        handle.write(
+                            json.dumps({"timestamp": ts_now, "requestId": "r2", "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 900, "output_tokens": 900}}}) + "\n",
+                        )
+                    if sr_side_effect is not None:
+                        raise sr_side_effect
+                    case_sr.write_text("# Outcome\nOK\n", encoding="utf-8")
+                    return SimpleNamespace(returncode=0, stdout="")
+
+                with (
+                    patch("agent_dlp.stack.hook_state.eval_artifacts_dir", return_value=case_dir),
+                    patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
+                    patch.object(stack, "stack_lock", return_value=nullcontext()),
+                    patch.object(stack, "ensure"),
+                    patch.object(stack_stats, "stats_report", side_effect=lambda **_kw: next(seq)),
+                    patch.object(agent_dlp.subprocess, "run", side_effect=fake_run) as run_mock,
+                    patch.object(Path, "home", return_value=case_home),
+                    redirect_stderr(StringIO()),
+                ):
+                    rc = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=case_report, self_report=with_sr)
+                self.assertEqual(rc, main_rc)
+                self.assertEqual(len([c for c in run_mock.call_args_list if c.args[0][0] == "claude"]), 2 if with_sr else 1)
+                return json.loads(case_report.read_text(encoding="utf-8"))
+
+            import subprocess
+
+            disabled = run_case("disabled", with_sr=False)
+            enabled = run_case("enabled", with_sr=True)
+            timeout_case = run_case(
+                "timeout", with_sr=True, sr_side_effect=subprocess.TimeoutExpired(["claude"], 60), main_rc=5,
+            )
+            self.assertEqual(enabled["proxy"]["dlp"]["requests"], 1)
+            self.assertEqual(disabled["proxy"]["dlp"]["requests"], 1)
+            self.assertEqual(enabled["agent_log"]["total"]["output_tokens"], 10)
+            self.assertEqual(enabled["agent_log"]["total"], disabled["agent_log"]["total"])
+            self.assertEqual(enabled["agent_hook"]["turns_observed"], 1)
+            self.assertEqual(disabled["agent_hook"]["turns_observed"], 1)
+            self.assertEqual(enabled["agent_hook"]["self_report_path"], str(root / "enabled" / "self_report.md"))
+            self.assertIsNone(disabled["agent_hook"]["self_report_path"])
+            self.assertEqual(timeout_case["session"]["exit_code"], 5)
+            self.assertIsNone(timeout_case["agent_hook"]["self_report_path"])

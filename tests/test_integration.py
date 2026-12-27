@@ -40,7 +40,13 @@ from agent_dlp.proxy.addon import DLP
 from agent_dlp.proxy.response_handler import unwrap_stream
 from agent_dlp.proxy.transport import ENDPOINTS, route
 from agent_dlp.proxy.routes import load_route_registry
-from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session, session_exists
+from agent_dlp.proxy.session import (
+    SessionCredentials,
+    create_session,
+    delete_session,
+    prepare_session_registry,
+    session_exists,
+)
 from agent_dlp.stack import dlp_stats as stack_dlp_stats
 from agent_dlp.stack import fs as stack_fs
 from agent_dlp.stack import health as stack_health
@@ -584,6 +590,11 @@ def _default_session(config: RuntimeConfig, *, protocol_probe: bool) -> SessionC
     return create_session(config.state_dir) if config.mode.dlp_enabled and not protocol_probe else None
 
 
+def _session_registry(config: RuntimeConfig, *, protocol_probe: bool) -> dict[str, str]:
+    registry_id = secrets.token_hex(16) if protocol_probe else prepare_session_registry(config.state_dir)[0]
+    return {"state_dir": str(config.state_dir.resolve()), "registry_id": registry_id}
+
+
 def fixture_directory(privacy_dir: Path | None) -> nullcontext[str] | tempfile.TemporaryDirectory[str]:
     if privacy_dir is None:
         return tempfile.TemporaryDirectory(prefix="dlp-integration-")
@@ -638,7 +649,7 @@ def running_stack(
                 env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
                 processes = stack.launch_services(
                     commands, env, config, quiet=quiet, cwd=folder if quiet else privacy_dir or stack.ROOT,
-                    bounded_logs=False,
+                    bounded_logs=False, session_registry=_session_registry(config, protocol_probe=protocol_probe),
                 )
                 wait_for_fixture(processes, config)
                 yield RunningStack(

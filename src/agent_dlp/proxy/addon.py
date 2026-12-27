@@ -7,7 +7,9 @@ restoration, and telemetry to dedicated sibling modules.
 
 import asyncio
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import time
@@ -46,7 +48,8 @@ from agent_dlp.proxy.response_handler import (
     terminal_at_disconnect,
 )
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, RouteMatchError, RoutePathTooLongError, RouteRegistry, RouteSpec
-from agent_dlp.proxy.session import session_exists, verify_proxy_authorization
+from agent_dlp.proxy import session as session_registry
+from agent_dlp.proxy.session import OwnerStatus, SessionRecord, delete_session, session_exists, verify_proxy_authorization
 from agent_dlp.proxy.telemetry import (
     STATS_FILE,
     DLPStats,
@@ -75,6 +78,10 @@ PROTECTED_FLOW = "agent_dlp_protected"
 STREAM_PROTOCOL = "dlp_stream_protocol"
 SNAPSHOT_LIMIT_FLOW = "agent_dlp_snapshot_limit"
 SCOPE_SWEEP_SECONDS = 0.5
+OWNER_CHECK_INTERVAL_SECONDS = 1.0
+MAX_OWNER_CHECKS_PER_SWEEP = 32
+UNVERIFIED_RETRY_LIMIT = 3
+UNVERIFIED_RETIRE_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -128,6 +135,11 @@ class DLP:
         self._sweep_timer: asyncio.TimerHandle | None = None
         self._conn_scopes: dict[str, str] = {}
         self._flow_scopes: dict[str, str | None] = {}
+        self._owner_checked_at: dict[str, float] = {}
+        self._unverified_scopes: dict[str, tuple[float, int]] = {}
+        self._record_cache: dict[str, tuple[int, int, str, SessionRecord]] = {}
+        self._sweep_cursor = 0
+        self._clock: Callable[[], float] = time.monotonic
         self._flow_mapping_bytes: dict[str, int] = {}
         self._stream_snapshot_bytes: dict[str, int] = {}
         self._admission = ScanAdmission(
@@ -165,6 +177,10 @@ class DLP:
         self.scanner = None
         self._conn_scopes.clear()
         self._flow_scopes.clear()
+        self._owner_checked_at.clear()
+        self._unverified_scopes.clear()
+        self._record_cache.clear()
+        self._sweep_cursor = 0
         self._flow_mapping_bytes.clear()
         self._stream_snapshot_bytes.clear()
         self._admission.reset()
@@ -189,6 +205,9 @@ class DLP:
             self.stats.reset(policy=policy, scanner=scanner, resources=self.resource_metrics)
             self.scanner = scanner
         self.config = config
+        if config.mode.dlp_enabled and config.vault_scope == VaultScope.SESSION:
+            with suppress(RuntimeError):
+                self._schedule_sweep()
         _disable_script_reload()
         print(config.mode.proxy_ready_message, flush=True)
 
@@ -347,6 +366,10 @@ class DLP:
         self.mappings.clear()
         self._flow_scopes.clear()
         self._conn_scopes.clear()
+        self._owner_checked_at.clear()
+        self._unverified_scopes.clear()
+        self._record_cache.clear()
+        self._sweep_cursor = 0
         self._flow_mapping_bytes.clear()
         self._stream_snapshot_bytes.clear()
         self._admission.reset()
@@ -369,22 +392,87 @@ class DLP:
         finally:
             self._schedule_sweep()
 
+    def _drop_conn_scopes(self, scope_id: str) -> None:
+        dead_conns = [conn_id for conn_id, bound in self._conn_scopes.items() if bound == scope_id]
+        for conn_id in dead_conns:
+            self._conn_scopes.pop(conn_id, None)
+
     def _evict_dead_scope(self, scope: str | None) -> tuple[bool, bool]:
-        if scope is None or scope == DEFAULT_SCOPE or session_exists(self.config.state_dir, scope):
+        if scope is None or scope == DEFAULT_SCOPE:
+            return True, False
+        if scope in self._unverified_scopes:
+            return False, False
+        if session_exists(self.config.state_dir, scope):
             return True, False
         evicted = self.scanner is not None and self.scanner.delete_scope(scope)
+        self._owner_checked_at.pop(scope, None)
         return False, evicted
 
     def _scope_live(self, scope: str | None) -> bool:
         return self._evict_dead_scope(scope)[0]
 
+    def _check_scope_owner(self, record: SessionRecord, now: float) -> bool:
+        """Verify one session owner and retire or withhold ONLY the affected scope."""
+        scope_id = record.scope_id
+        status = session_registry.check_owner_liveness(record.pid, record.created)
+        self._owner_checked_at[scope_id] = now
+        if status == OwnerStatus.ALIVE:
+            self._unverified_scopes.pop(scope_id, None)
+            return False
+        if status == OwnerStatus.DEAD:
+            delete_session(self.config.state_dir, scope_id)
+            evicted = self.scanner is not None and self.scanner.delete_scope(scope_id)
+            self._drop_conn_scopes(scope_id)
+            self._owner_checked_at.pop(scope_id, None)
+            self._unverified_scopes.pop(scope_id, None)
+            self._record_cache.pop(scope_id, None)
+            return evicted
+        first_ts, failures = self._unverified_scopes.get(scope_id, (now, 0))
+        failures += 1
+        self._unverified_scopes[scope_id] = (first_ts, failures)
+        if failures >= UNVERIFIED_RETRY_LIMIT or (now - first_ts) >= UNVERIFIED_RETIRE_SECONDS:
+            evicted = self.scanner is not None and self.scanner.delete_scope(scope_id)
+            self._drop_conn_scopes(scope_id)
+            return evicted
+        return False
+
+    def _due_owner_records(self, records: list[SessionRecord], now: float) -> list[SessionRecord]:
+        """Select a bounded round-robin batch of session records due for owner verification."""
+        due = [
+            rec for rec in records
+            if rec.scope_id in self._unverified_scopes
+            or (now - self._owner_checked_at.get(rec.scope_id, -math.inf)) >= OWNER_CHECK_INTERVAL_SECONDS
+        ]
+        if len(due) <= MAX_OWNER_CHECKS_PER_SWEEP:
+            self._sweep_cursor = 0
+            return due
+        start = self._sweep_cursor % len(due)
+        batch = [due[(start + idx) % len(due)] for idx in range(MAX_OWNER_CHECKS_PER_SWEEP)]
+        self._sweep_cursor = (start + MAX_OWNER_CHECKS_PER_SWEEP) % len(due)
+        return batch
+
+    def _prune_owner_tracking(self, known_scopes: set[str]) -> None:
+        for table in (self._owner_checked_at, self._unverified_scopes):
+            for stale in [scope for scope in table if scope not in known_scopes]:
+                table.pop(stale, None)
+
     def _sweep_deleted_scopes(self) -> None:
         if self.scanner is None or self.config.vault_scope != VaultScope.SESSION:
             return
+        records = session_registry.scan_owned_sessions(self.config.state_dir, self._record_cache)
+        live_disk = {rec.scope_id for rec in records}
         evicted = False
         for scope_id in self.scanner.active_scopes():
-            _, removed = self._evict_dead_scope(scope_id)
-            evicted = evicted or removed
+            if scope_id in live_disk:
+                continue
+            evicted = self.scanner.delete_scope(scope_id) or evicted
+            self._drop_conn_scopes(scope_id)
+            self._owner_checked_at.pop(scope_id, None)
+            self._unverified_scopes.pop(scope_id, None)
+        now = self._clock()
+        for record in self._due_owner_records(records, now):
+            evicted = self._check_scope_owner(record, now) or evicted
+        self._prune_owner_tracking(live_disk | set(self.scanner.active_scopes()))
         if evicted:
             self.stats.refresh_deferred()
 

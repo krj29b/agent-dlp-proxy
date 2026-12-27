@@ -33,6 +33,33 @@ _PATH_KEYS = frozenset({
     "cwd", "directory", "workdir",
 })
 _SELECTION_OPTIONS = frozenset({"--config-file", "--dlp-policy-file"})
+_COMMAND_TIMEOUT_MAX_SECONDS = 60
+_COMMAND_TIMEOUT_MAX_MS = 60_000
+_OPEN_MATCHERS = frozenset({"", "*"})
+
+
+@dataclass(frozen=True)
+class ParsedHookCommand:
+    """Validated components of a trusted Agent DLP hook command string."""
+
+    prefix: tuple[str, ...]
+    config_file: str | None
+    policy_file: str | None
+    mode: HookMode
+    metrics_file: str | None
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class InstallationReport:
+    """Result of structurally inspecting every required hook registration."""
+
+    installed: bool
+    mode: HookMode | None
+    command: str | None
+    issues: tuple[str, ...]
+    installed_events: tuple[str, ...]
+    observed_events: tuple[str, ...]
 _PROMPT_KEYS = ("prompt", "user_message", "message", "input", "text")
 _TOOL_INPUT_KEYS = ("tool_input", "arguments", "args", "input")
 _TOOL_OUTPUT_KEYS = ("tool_response", "tool_output", "toolResult", "output", "result")
@@ -277,6 +304,322 @@ def _filter_matcher_blocks(blocks: object, runtime: str) -> list[dict[str, Any]]
     return kept
 
 
+def _parse_selection_prefix(prefix: Sequence[str]) -> tuple[tuple[str, ...], str | None, str | None] | None:
+    """Split and validate optional ``--config-file`` / ``--dlp-policy-file`` prefix flags."""
+    tokens = list(prefix)
+    config_file: str | None = None
+    policy_file: str | None = None
+    while len(tokens) > 2 and tokens[-2] in _SELECTION_OPTIONS:
+        flag, value = tokens[-2], tokens[-1]
+        if not value or value.startswith("-"):
+            return None
+        if flag == "--config-file":
+            if config_file is not None:
+                return None
+            config_file = value
+        else:
+            if policy_file is not None:
+                return None
+            policy_file = value
+        tokens = tokens[:-2]
+    if not _is_agent_dlp_prefix(tokens):
+        return None
+    return tuple(tokens), config_file, policy_file
+
+
+def _valid_flag_value(value: str) -> bool:
+    return bool(value) and not value.startswith("-")
+
+
+def _parse_mode_token(args: Sequence[str], index: int) -> tuple[HookMode, int] | None:
+    """Parse ``--mode <value>`` or ``--mode=<value>`` starting at ``index``."""
+    item = args[index]
+    if item == "--mode" and index + 1 < len(args):
+        value, next_index = args[index + 1], index + 2
+    elif item.startswith("--mode="):
+        value, next_index = item.partition("=")[2], index + 1
+    else:
+        return None
+    if value not in (HookMode.MONITOR, HookMode.ENFORCE, HookMode.STRICT):
+        return None
+    return HookMode(value), next_index
+
+
+def _parse_hook_tail_args(args: Sequence[str]) -> tuple[HookMode, str | None] | None:
+    """Strictly parse ``--mode`` and optional ``--metrics-file`` after ``hook <runtime>``."""
+    mode: HookMode | None = None
+    metrics_file: str | None = None
+    index = 0
+    while index < len(args):
+        parsed_mode = _parse_mode_token(args, index)
+        if parsed_mode is not None:
+            if mode is not None:
+                return None
+            mode, index = parsed_mode
+        elif args[index] == "--metrics-file" and index + 1 < len(args):
+            value = args[index + 1]
+            if metrics_file is not None or not _valid_flag_value(value):
+                return None
+            metrics_file, index = value, index + 2
+        else:
+            return None
+    return (mode, metrics_file) if mode is not None else None
+
+
+def _canonical_hook_argv(
+    prefix: tuple[str, ...],
+    config_file: str | None,
+    policy_file: str | None,
+    runtime: str,
+    mode: HookMode,
+    metrics_file: str | None,
+) -> list[str]:
+    argv = list(prefix)
+    for flag, value in (("--config-file", config_file), ("--dlp-policy-file", policy_file)):
+        if value is not None:
+            argv.extend((flag, value))
+    argv.extend(("hook", runtime, "--mode", mode.value))
+    if metrics_file is not None:
+        argv.extend(("--metrics-file", metrics_file))
+    return argv
+
+
+def parse_trusted_hook_command(command: str, runtime: str) -> ParsedHookCommand | None:
+    """Parse and strictly validate an installed Agent DLP hook command for ``runtime``."""
+    tokens = split_hook_command(command)
+    if "hook" not in tokens:
+        return None
+    hook_idx = tokens.index("hook")
+    if hook_idx + 1 >= len(tokens) or tokens[hook_idx + 1] != runtime:
+        return None
+    prefix_info = _parse_selection_prefix(tokens[:hook_idx])
+    tail = _parse_hook_tail_args(tokens[hook_idx + 2 :])
+    if prefix_info is None or tail is None:
+        return None
+    prefix, config_file, policy_file = prefix_info
+    mode, metrics_file = tail
+    if tokens != _canonical_hook_argv(prefix, config_file, policy_file, runtime, mode, metrics_file):
+        return None
+    return ParsedHookCommand(prefix, config_file, policy_file, mode, metrics_file, tuple(tokens))
+
+
+def _valid_timeout(entry: Mapping[str, Any], *, millis: bool) -> bool:
+    """Validate that an entry timeout is a strict positive integer within safe bounds."""
+    timeout = entry.get("timeout")
+    upper = _COMMAND_TIMEOUT_MAX_MS if millis else _COMMAND_TIMEOUT_MAX_SECONDS
+    lower = 1000 if millis else 1
+    return type(timeout) is int and lower <= timeout <= upper
+
+
+def _entry_mode(entry: Mapping[str, Any], runtime: str, parsed: ParsedHookCommand | None) -> HookMode | None:
+    if parsed is not None:
+        return parsed.mode
+    owned = _is_owned_entry(entry, runtime)
+    return owned[1] if owned is not None else None
+
+
+def _entry_identity_invalid(
+    entry: Mapping[str, Any], *, require_type: bool, require_name: str | None,
+) -> bool:
+    if require_type and entry.get("type") != "command":
+        return True
+    return require_name is not None and entry.get("name") != require_name
+
+
+def _check_entry_fields(
+    entry: Mapping[str, Any],
+    runtime: str,
+    *,
+    require_type: bool,
+    require_name: str | None,
+    millis_timeout: bool,
+    require_fail_closed: bool,
+) -> tuple[ParsedHookCommand | None, HookMode | None, list[str]]:
+    """Validate one owned hook entry's fields and command string."""
+    issues: list[str] = []
+    raw_command = entry.get("command")
+    parsed = parse_trusted_hook_command(raw_command, runtime) if isinstance(raw_command, str) else None
+    mode = _entry_mode(entry, runtime, parsed)
+    if parsed is None:
+        issues.append("invalid_command")
+    if _entry_identity_invalid(entry, require_type=require_type, require_name=require_name):
+        issues.append("invalid_entry")
+    if not _valid_timeout(entry, millis=millis_timeout):
+        issues.append("invalid_timeout")
+    if require_fail_closed and mode != HookMode.MONITOR and entry.get("onFailure") != "block":
+        issues.append("missing_fail_closed")
+    return parsed, mode, issues
+
+
+def _owned_mapping_items(items: list[Any], runtime: str) -> list[Mapping[str, Any]]:
+    return [item for item in items if isinstance(item, Mapping) and _is_owned_entry(item, runtime) is not None]
+
+
+def _event_matches(container: object, runtime: str, *, grouped: bool) -> list[tuple[Mapping[str, Any], object]]:
+    """Extract owned hook entries (and optional matcher) from one event container list."""
+    if not isinstance(container, list):
+        return []
+    if not grouped:
+        return [(item, None) for item in _owned_mapping_items(container, runtime)]
+    matches: list[tuple[Mapping[str, Any], object]] = []
+    for block in container:
+        inner = block.get("hooks") if isinstance(block, Mapping) else None
+        if not isinstance(inner, list):
+            continue
+        matcher = block.get("matcher")
+        matches.extend((item, matcher) for item in _owned_mapping_items(inner, runtime))
+    return matches
+
+
+def _collect_event_entries(
+    settings: Mapping[str, Any],
+    events: tuple[str, ...],
+    runtime: str,
+    *,
+    grouped: bool,
+) -> dict[str, list[tuple[Mapping[str, Any], object]]]:
+    """Gather all owned entries per required event."""
+    raw_hooks = settings.get("hooks")
+    if not isinstance(raw_hooks, Mapping):
+        return {event: [] for event in events}
+    return {event: _event_matches(raw_hooks.get(event), runtime, grouped=grouped) for event in events}
+
+
+def _check_cross_event_consistency(
+    parsed_entries: list[ParsedHookCommand],
+    modes: list[HookMode],
+    commands: list[str],
+) -> list[str]:
+    """Flag inconsistent modes, policy selections, or command strings across events."""
+    issues: list[str] = []
+    if len(set(modes)) > 1:
+        issues.append("inconsistent_mode")
+    policies = {(p.config_file, p.policy_file) for p in parsed_entries}
+    if len(policies) > 1:
+        issues.append("inconsistent_policy")
+    if len(set(commands)) > 1:
+        issues.append("inconsistent_command")
+    return issues
+
+
+def _matcher_invalid(matcher: object) -> bool:
+    return matcher is not None and (not isinstance(matcher, str) or matcher not in _OPEN_MATCHERS)
+
+
+def _inspect_event_group(
+    matches: list[tuple[Mapping[str, Any], object]],
+    runtime: str,
+    *,
+    grouped: bool,
+    require_type: bool,
+    require_name: str | None,
+    millis_timeout: bool,
+    require_fail_closed: bool,
+) -> tuple[list[ParsedHookCommand], list[HookMode], list[str], list[str]]:
+    """Validate all owned entries registered for one required event."""
+    if not matches:
+        return [], [], [], ["missing_hook_event"]
+    issues = ["duplicate_hook_event"] if len(matches) > 1 else []
+    parsed_list: list[ParsedHookCommand] = []
+    modes: list[HookMode] = []
+    commands: list[str] = []
+    for entry, matcher in matches:
+        if grouped and _matcher_invalid(matcher):
+            issues.append("invalid_matcher")
+        parsed, mode, entry_issues = _check_entry_fields(
+            entry, runtime,
+            require_type=require_type, require_name=require_name,
+            millis_timeout=millis_timeout, require_fail_closed=require_fail_closed,
+        )
+        issues.extend(entry_issues)
+        if parsed is not None:
+            parsed_list.append(parsed)
+        if mode is not None:
+            modes.append(mode)
+        if isinstance(entry.get("command"), str):
+            commands.append(str(entry["command"]))
+    return parsed_list, modes, commands, issues
+
+
+def _inspect_installation_common(
+    settings: Mapping[str, Any],
+    events: tuple[str, ...],
+    runtime: str,
+    *,
+    grouped: bool,
+    require_type: bool,
+    require_name: str | None = None,
+    millis_timeout: bool = False,
+    require_fail_closed: bool = False,
+    top_issues: tuple[str, ...] = (),
+) -> InstallationReport:
+    """Validate every required registration for a grouped or flat hook adapter."""
+    by_event = _collect_event_entries(settings, events, runtime, grouped=grouped)
+    observed = tuple(event for event in events if by_event[event])
+    if not observed:
+        return InstallationReport(False, None, None, (), events, ())
+    issues = list(top_issues)
+    parsed_list: list[ParsedHookCommand] = []
+    modes: list[HookMode] = []
+    commands: list[str] = []
+    for event_name in events:
+        ev_parsed, ev_modes, ev_cmds, ev_issues = _inspect_event_group(
+            by_event[event_name], runtime,
+            grouped=grouped, require_type=require_type, require_name=require_name,
+            millis_timeout=millis_timeout, require_fail_closed=require_fail_closed,
+        )
+        parsed_list.extend(ev_parsed)
+        modes.extend(ev_modes)
+        commands.extend(ev_cmds)
+        issues.extend(ev_issues)
+    issues.extend(_check_cross_event_consistency(parsed_list, modes, commands))
+    unique_issues = tuple(sorted(set(issues)))
+    return InstallationReport(
+        True, modes[0] if modes else None, commands[0] if commands else None, unique_issues, events, observed,
+    )
+
+
+def _probe_case_for_event(
+    runtime: str, event_name: str, canary: str,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Build synthetic benign and sensitive probe payloads for one installed event."""
+    if event_name in ("UserPromptSubmit", "BeforeAgent", "beforeSubmitPrompt"):
+        return (
+            event_name,
+            {"hook_event_name": event_name, "prompt": "Explain merge sort."},
+            {"hook_event_name": event_name, "prompt": f"Auth {canary}"},
+        )
+    if event_name == "beforeShellExecution":
+        return (
+            event_name,
+            {"hook_event_name": event_name, "command": "git status"},
+            {"hook_event_name": event_name, "command": f"echo {canary}"},
+        )
+    if event_name == "beforeReadFile":
+        return (
+            event_name,
+            {"hook_event_name": event_name, "file_path": "/workspace/src/app.py"},
+            {"hook_event_name": event_name, "file_path": "/workspace/.env"},
+        )
+    if event_name == "beforeMCPExecution":
+        return (
+            event_name,
+            {"hook_event_name": event_name, "tool_name": "mcp", "tool_input": {"query": "list items"}},
+            {"hook_event_name": event_name, "tool_name": "mcp", "tool_input": {"query": f"Auth {canary}"}},
+        )
+    if runtime == "opencode" and event_name == "tool.execute.before":
+        return (
+            event_name,
+            {"hook_event_name": event_name, "tool": "bash", "args": {"command": "git status"}},
+            {"hook_event_name": event_name, "tool": "bash", "args": {"command": f"echo {canary}"}},
+        )
+    return (
+        event_name,
+        {"hook_event_name": event_name, "tool_name": "Bash", "tool_input": {"command": "git status"}},
+        {"hook_event_name": event_name, "tool_name": "Bash", "tool_input": {"command": f"echo {canary}"}},
+    )
+
+
 def _merge_matcher_hooks(
     existing: Mapping[str, Any],
     events: tuple[str, ...],
@@ -481,6 +824,18 @@ class ClaudeCodeAdapter:
     def remove_install_settings(self, existing: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         return _remove_matcher_hooks(existing, self._INSTALL_EVENTS, self.runtime)
 
+    def installed_events(self) -> tuple[str, ...]:
+        return self._INSTALL_EVENTS
+
+    def probe_cases(self, canary: str) -> tuple[tuple[str, dict[str, Any], dict[str, Any]], ...]:
+        return tuple(_probe_case_for_event(self.runtime, ev, canary) for ev in self._INSTALL_EVENTS)
+
+    def inspect_installation(self, settings: Mapping[str, Any]) -> InstallationReport:
+        return _inspect_installation_common(
+            settings, self._INSTALL_EVENTS, self.runtime,
+            grouped=True, require_type=True, require_fail_closed=True,
+        )
+
     def inspect_installed(self, settings: Mapping[str, Any]) -> tuple[bool, HookMode | None, str | None]:
         return _inspect_matcher_hooks(settings, self._INSTALL_EVENTS, self.runtime)
 
@@ -529,6 +884,18 @@ class CodexAdapter:
 
     def remove_install_settings(self, existing: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         return _remove_matcher_hooks(existing, self._INSTALL_EVENTS, self.runtime)
+
+    def installed_events(self) -> tuple[str, ...]:
+        return self._INSTALL_EVENTS
+
+    def probe_cases(self, canary: str) -> tuple[tuple[str, dict[str, Any], dict[str, Any]], ...]:
+        return tuple(_probe_case_for_event(self.runtime, ev, canary) for ev in self._INSTALL_EVENTS)
+
+    def inspect_installation(self, settings: Mapping[str, Any]) -> InstallationReport:
+        return _inspect_installation_common(
+            settings, self._INSTALL_EVENTS, self.runtime,
+            grouped=True, require_type=True,
+        )
 
     def inspect_installed(self, settings: Mapping[str, Any]) -> tuple[bool, HookMode | None, str | None]:
         return _inspect_matcher_hooks(settings, self._INSTALL_EVENTS, self.runtime)
@@ -583,6 +950,18 @@ class GeminiCliAdapter:
     def remove_install_settings(self, existing: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         return _remove_matcher_hooks(existing, self._INSTALL_EVENTS, self.runtime)
 
+    def installed_events(self) -> tuple[str, ...]:
+        return self._INSTALL_EVENTS
+
+    def probe_cases(self, canary: str) -> tuple[tuple[str, dict[str, Any], dict[str, Any]], ...]:
+        return tuple(_probe_case_for_event(self.runtime, ev, canary) for ev in self._INSTALL_EVENTS)
+
+    def inspect_installation(self, settings: Mapping[str, Any]) -> InstallationReport:
+        return _inspect_installation_common(
+            settings, self._INSTALL_EVENTS, self.runtime,
+            grouped=True, require_type=True, require_name="agent-dlp", millis_timeout=True,
+        )
+
     def inspect_installed(self, settings: Mapping[str, Any]) -> tuple[bool, HookMode | None, str | None]:
         return _inspect_matcher_hooks(settings, self._INSTALL_EVENTS, self.runtime)
 
@@ -634,6 +1013,21 @@ class CursorAdapter:
 
     def remove_install_settings(self, existing: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         return _remove_flat_hooks(existing, self._INSTALL_EVENTS, self.runtime)
+
+    def installed_events(self) -> tuple[str, ...]:
+        return self._INSTALL_EVENTS
+
+    def probe_cases(self, canary: str) -> tuple[tuple[str, dict[str, Any], dict[str, Any]], ...]:
+        return tuple(_probe_case_for_event(self.runtime, ev, canary) for ev in self._INSTALL_EVENTS)
+
+    def inspect_installation(self, settings: Mapping[str, Any]) -> InstallationReport:
+        top_issues: tuple[str, ...] = ()
+        if "version" in settings and type(settings.get("version")) is not int:
+            top_issues = ("invalid_entry",)
+        return _inspect_installation_common(
+            settings, self._INSTALL_EVENTS, self.runtime,
+            grouped=False, require_type=False, top_issues=top_issues,
+        )
 
     def inspect_installed(self, settings: Mapping[str, Any]) -> tuple[bool, HookMode | None, str | None]:
         return _inspect_flat_hooks(settings, self._INSTALL_EVENTS, self.runtime)
@@ -693,6 +1087,23 @@ class OpenCodeAdapter:
 
     def remove_install_settings(self, existing: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         return _remove_flat_hooks(existing, self._INSTALL_EVENTS, self.runtime)
+
+    def installed_events(self) -> tuple[str, ...]:
+        return self._INSTALL_EVENTS
+
+    def probe_cases(self, canary: str) -> tuple[tuple[str, dict[str, Any], dict[str, Any]], ...]:
+        return tuple(_probe_case_for_event(self.runtime, ev, canary) for ev in self._INSTALL_EVENTS)
+
+    def inspect_installation(self, settings: Mapping[str, Any]) -> InstallationReport:
+        top_issues: tuple[str, ...] = ()
+        if "schema_version" in settings and (
+            type(settings.get("schema_version")) is not int or settings.get("schema_version") != HOOK_SCHEMA_VERSION
+        ):
+            top_issues = ("invalid_entry",)
+        return _inspect_installation_common(
+            settings, self._INSTALL_EVENTS, self.runtime,
+            grouped=False, require_type=True, top_issues=top_issues,
+        )
 
     def inspect_installed(self, settings: Mapping[str, Any]) -> tuple[bool, HookMode | None, str | None]:
         return _inspect_flat_hooks(settings, self._INSTALL_EVENTS, self.runtime)

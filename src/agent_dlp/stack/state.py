@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_dlp.config import Mode
+from agent_dlp.proxy.session import SCOPE_ID_RE
 from agent_dlp.stack.fs import replace_atomic
 
 SERVICE_NAMES = {"mitmdump", "anthropic", "openai", "google"}
@@ -42,6 +43,7 @@ class StackState:
     mode: Mode | None = None
     operator: dict[str, Any] | None = None
     failure: str | None = None
+    session_registry: dict[str, str] | None = None
 
 
 def _valid_identity(record: object) -> bool:
@@ -119,6 +121,26 @@ def _decode_operator(value: dict[str, Any]) -> dict[str, Any] | None:
     return operator
 
 
+def _decode_session_registry(value: dict[str, Any]) -> dict[str, str] | None:
+    """Extract and validate the optional bound session registry metadata."""
+    raw = value.get("session_registry")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"state_dir", "registry_id"}:
+        raise StateError("Invalid stack session registry.")
+    state_dir = raw.get("state_dir")
+    registry_id = raw.get("registry_id")
+    if (
+        not isinstance(state_dir, str)
+        or not state_dir
+        or not Path(state_dir).is_absolute()
+        or not isinstance(registry_id, str)
+        or not SCOPE_ID_RE.fullmatch(registry_id)
+    ):
+        raise StateError("Invalid stack session registry.")
+    return {"state_dir": state_dir, "registry_id": registry_id}
+
+
 def _decode(value: object) -> StackState:
     """Decode legacy list or current dict JSON payloads into a validated StackState."""
     if isinstance(value, list):
@@ -133,6 +155,7 @@ def _decode(value: object) -> StackState:
         mode=None if value.get("mode") is None else Mode(value["mode"]),
         operator=_decode_operator(value),
         failure=_decode_failure(value),
+        session_registry=_decode_session_registry(value),
     )
 
 
@@ -144,6 +167,7 @@ def write_state(path: Path, state: StackState) -> None:
         temporary.write_text(json.dumps({
             "processes": state.processes, "config": state.config, "policy": state.policy,
             "phase": state.phase, "mode": state.mode, "operator": state.operator, "failure": state.failure,
+            "session_registry": state.session_registry,
         }), encoding="utf-8")
         replace_atomic(temporary, path)
     finally:

@@ -14,6 +14,12 @@ from threading import BoundedSemaphore
 from time import monotonic
 from typing import Any
 
+from agent_dlp.dlp.embedded import (
+    EmbeddedJsonBudget,
+    looks_like_json_container,
+    restore_embedded_json,
+    restore_fenced_json,
+)
 from agent_dlp.dlp.types import TOKEN
 from agent_dlp.dlp.usage import UsageSnapshot, UsageTracker
 
@@ -298,6 +304,14 @@ def _walk_all(
     return value
 
 
+def _encode_json_token(value: str) -> str:
+    """Serialize one restored JSON string token while honoring any active OutputBudget."""
+    encoded = json.dumps(value, ensure_ascii=False)
+    if (budget := _ACTIVE.get()) is not None and len(encoded.encode("utf-8")) > budget.limit:
+        raise OutputLimit("restored JSON token exceeds output limit")
+    return encoded
+
+
 def restore_json(
     payload: Any,
     mapping: dict[str, str],
@@ -305,23 +319,35 @@ def restore_json(
     skip_fields: frozenset[tuple[int, str]] = frozenset(),
     count: ReplacementCount | None = None,
 ) -> Any:
-    """Recursively restore placeholders across JSON strings, including embedded tool arguments."""
+    """Recursively restore placeholders across JSON strings, including embedded/fenced JSON."""
     if not mapping and not (count and count.expected_missing):
         return payload
+    budget = EmbeddedJsonBudget()
 
-    def transform(text: str, key: str) -> str:
+    def restore_plain(part: str) -> str:
+        return restore(part, mapping, count=count)
+
+    def restore_string(text: str, depth: int = 0) -> str:
         if _MASK_PREFIX not in text or TOKEN.search(text) is None:
             return text
-        if key in {"arguments", "input"} and text.lstrip().startswith(("{", "[")):
-            try:
-                decoded = json.loads(text)
-            except ValueError:
-                return restore(text, mapping, count=count)
-            restored = restore_json(decoded, mapping, count=count)
-            return text if restored == decoded else dump(restored).decode()
-        return restore(text, mapping, count=count)
+        if depth < budget.max_depth:
+            if looks_like_json_container(text):
+                embedded = restore_embedded_json(
+                    text, depth=depth, budget=budget,
+                    restore_value=restore_string, encode_token=_encode_json_token,
+                )
+                if embedded is not None:
+                    return embedded
+            if "```" in text:
+                fenced = restore_fenced_json(
+                    text, depth=depth, budget=budget,
+                    restore_value=restore_string, fallback_text=restore_plain, encode_token=_encode_json_token,
+                )
+                if fenced is not None:
+                    return fenced
+        return restore_plain(text)
 
-    return _walk_all(payload, transform, skip_fields)
+    return _walk_all(payload, lambda text, _key: restore_string(text), skip_fields)
 
 
 def _restore_non_slot_payload(

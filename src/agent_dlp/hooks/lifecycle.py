@@ -8,11 +8,20 @@ import stat
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, cast
 
+from agent_dlp.config import ConfigError, local_policy_path
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.dlp.policy import PolicyError, load_policy
-from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY, HookRegistry, build_hook_command, split_hook_command
+from agent_dlp.hooks.adapters import (
+    DEFAULT_HOOK_REGISTRY,
+    HookRegistry,
+    InstallationReport,
+    ParsedHookCommand,
+    build_hook_command,
+    parse_trusted_hook_command,
+    split_hook_command,
+)
 from agent_dlp.hooks.engine import evaluate_event
 from agent_dlp.hooks.types import (
     DEFAULT_HOOK_TIMEOUT_SECONDS,
@@ -110,52 +119,90 @@ def _update_rollback_state(
     _write_json_atomic(state_path, state)
 
 
-def _sensitive_probe(adapter: HookAdapter) -> tuple[str, dict[str, Any]]:
-    """Return a synthetic credential and a prompt payload that contains it."""
-    canary = "ghp_" + ("A1b2C3d4E5f6" * 3)
-    return canary, adapter.sample_prompt_payload(f"Auth {canary}")
+def _adapter_probe_cases(
+    adapter: HookAdapter, canary: str,
+) -> tuple[tuple[str, dict[str, Any], dict[str, Any]], ...]:
+    """Return benign/sensitive probe pairs for every installed event on ``adapter``."""
+    builder = getattr(adapter, "probe_cases", None)
+    if callable(builder):
+        return cast(tuple[tuple[str, dict[str, Any], dict[str, Any]], ...], builder(canary))
+    return (
+        ("prompt", adapter.sample_prompt_payload("Explain merge sort."), adapter.sample_prompt_payload(f"Auth {canary}")),
+    )
+
+
+def _adapter_installed_events(adapter: HookAdapter) -> tuple[str, ...]:
+    """Return the default-installed event list when provided by ``adapter``."""
+    getter = getattr(adapter, "installed_events", None)
+    return tuple(cast(Any, getter())) if callable(getter) else ()
+
+
+def _adapter_installation_report(adapter: HookAdapter, settings: Mapping[str, Any]) -> InstallationReport:
+    """Inspect all required registrations when supported, else fall back to custom adapters."""
+    inspector = getattr(adapter, "inspect_installation", None)
+    if callable(inspector):
+        return cast(InstallationReport, inspector(settings))
+    installed, mode, command = adapter.inspect_installed(settings)
+    return InstallationReport(installed, mode, command, (), (), ())
+
+
+def _command_probe_matches(
+    result: subprocess.CompletedProcess[bytes], expected_exit: int, expected_stdout: str, canary: str,
+) -> bool:
+    """Verify exit code, normalized stdout, and absence of canary in subprocess output."""
+    output = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    return (result.returncode, output) == (expected_exit, expected_stdout) and canary not in output and canary not in stderr
 
 
 def run_command_probe(
     adapter: HookAdapter, scanner: Scanner, argv: Sequence[str], *, mode: HookMode, cwd: Path,
 ) -> str | None:
-    """Run the installed hook command on a synthetic prompt and return an issue code on failure."""
+    """Run the installed hook command across all required registrations."""
     if adapter.runtime not in DEFAULT_HOOK_REGISTRY.runtimes():
         return None  # The command line serves only the built-in runtimes.
-    _, payload = _sensitive_probe(adapter)
-    event = adapter.parse_event(payload)
-    expected = adapter.format_response(event, evaluate_event(scanner, adapter, event, mode=mode))
-    try:
-        result = subprocess.run(  # noqa: S603
-            list(argv), input=json.dumps(payload).encode(), capture_output=True, check=False,
-            timeout=DEFAULT_HOOK_TIMEOUT_SECONDS, cwd=cwd,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "command_failed"
-    output = result.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    return None if (result.returncode, output) == (expected.exit_code, expected.stdout) else "command_failed"
+    canary = "ghp_" + ("A1b2C3d4E5f6" * 3)
+    payloads = [p for _, benign, sensitive in _adapter_probe_cases(adapter, canary) for p in (benign, sensitive)]
+    for payload in payloads:
+        event = adapter.parse_event(payload)
+        expected = adapter.format_response(event, evaluate_event(scanner, adapter, event, mode=mode))
+        try:
+            result = subprocess.run(  # noqa: S603
+                list(argv), input=json.dumps(payload).encode(), capture_output=True, check=False,
+                timeout=DEFAULT_HOOK_TIMEOUT_SECONDS, cwd=cwd,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "command_failed"
+        if not _command_probe_matches(result, expected.exit_code, expected.stdout, canary):
+            return "command_failed"
+    return None
 
 
 def run_readiness_probe(adapter: HookAdapter, scanner: Scanner, *, mode: HookMode) -> tuple[bool, str | None]:
-    """Run synthetic benign and sensitive prompt probes without leaking the test value."""
-    canary, sensitive_payload = _sensitive_probe(adapter)
-    benign_event = adapter.parse_event(adapter.sample_prompt_payload("Explain merge sort."))
-    benign_decision = evaluate_event(scanner, adapter, benign_event, mode=mode)
-    benign_wire = adapter.format_response(benign_event, benign_decision)
-    if benign_decision.decision != DecisionKind.ALLOW or benign_decision.enforced_action != "allow" or benign_wire.exit_code != 0:
-        return False, "readiness_probe_failed"
-
-    sensitive_event = adapter.parse_event(sensitive_payload)
-    sensitive_decision = evaluate_event(scanner, adapter, sensitive_event, mode=mode)
-    sensitive_wire = adapter.format_response(sensitive_event, sensitive_decision)
+    """Run synthetic benign and sensitive probes for every required registration."""
+    canary = "ghp_" + ("A1b2C3d4E5f6" * 3)
     expected_action = "allow" if mode == HookMode.MONITOR else "deny"
-    if (
-        sensitive_decision.decision != DecisionKind.REDACT
-        or sensitive_decision.enforced_action != expected_action
-        or canary in sensitive_wire.stdout
-        or canary in sensitive_wire.stderr
-    ):
-        return False, "readiness_probe_failed"
+    for _, benign_payload, sensitive_payload in _adapter_probe_cases(adapter, canary):
+        benign_event = adapter.parse_event(benign_payload)
+        benign_decision = evaluate_event(scanner, adapter, benign_event, mode=mode)
+        benign_wire = adapter.format_response(benign_event, benign_decision)
+        if (
+            benign_decision.decision != DecisionKind.ALLOW
+            or benign_decision.enforced_action != "allow"
+            or benign_wire.exit_code != 0
+        ):
+            return False, "readiness_probe_failed"
+
+        sensitive_event = adapter.parse_event(sensitive_payload)
+        sensitive_decision = evaluate_event(scanner, adapter, sensitive_event, mode=mode)
+        sensitive_wire = adapter.format_response(sensitive_event, sensitive_decision)
+        if (
+            sensitive_decision.decision not in (DecisionKind.REDACT, DecisionKind.DENY)
+            or sensitive_decision.enforced_action != expected_action
+            or canary in sensitive_wire.stdout
+            or canary in sensitive_wire.stderr
+        ):
+            return False, "readiness_probe_failed"
     return True, None
 
 
@@ -266,43 +313,106 @@ def _probe_installed(
     return [] if issue is None else [issue]
 
 
+def _has_policy_drift(
+    installed_policy: Path | None,
+    requested_policy_path: Path | None,
+    *,
+    explicit_policy: bool,
+) -> bool:
+    """Return True when an explicit caller policy differs from the installed command policy."""
+    if not explicit_policy or requested_policy_path is None:
+        return False
+    return installed_policy is None or installed_policy.resolve() != requested_policy_path.resolve()
+
+
+def _resolve_installed_policy(
+    parsed: ParsedHookCommand | None,
+    *,
+    requested_policy_path: Path | None,
+    explicit_policy: bool,
+    fallback_scanner: Scanner | None,
+) -> tuple[Scanner | None, list[str]]:
+    """Resolve the installed command's policy scanner and detect drift from explicit flags."""
+    if parsed is None or (parsed.config_file is None and parsed.policy_file is None):
+        return fallback_scanner, []
+    try:
+        installed_policy = local_policy_path(parsed.config_file, parsed.policy_file)
+    except ConfigError:
+        return None, ["invalid_policy"]
+    issues = ["policy_drift"] if _has_policy_drift(
+        installed_policy, requested_policy_path, explicit_policy=explicit_policy,
+    ) else []
+    if installed_policy is None:
+        return fallback_scanner, issues
+    installed_scanner = _load_local_scanner(installed_policy)
+    if installed_scanner is None:
+        issues.append("invalid_policy")
+    return installed_scanner, issues
+
+
+def _base_installed_issues(
+    adapter: HookAdapter,
+    report: InstallationReport,
+    parsed: ParsedHookCommand | None,
+    argv: list[str],
+) -> list[str]:
+    """Collect structural, executable, and strict-mode issues before policy lookup."""
+    issues = list(report.issues)
+    if not argv or not Path(argv[0]).is_file():
+        issues.append("missing_executable")
+    if report.mode == HookMode.STRICT and not adapter.capabilities().supports_strict():
+        issues.append("strict_unsupported")
+    if parsed is None and "invalid_command" not in issues and report.command:
+        issues.append("invalid_command")
+    return issues
+
+
 def _collect_installed_issues(
     adapter: HookAdapter,
-    inst_mode: HookMode | None,
-    inst_command: str | None,
+    report: InstallationReport,
     *,
     scanner: Scanner | None,
+    requested_policy_path: Path | None,
+    explicit_policy: bool,
     probe: bool,
     base_home: Path,
 ) -> list[str]:
-    """Check an installed hook entry for missing executables, policy errors, or failed probes."""
-    issues: list[str] = []
-    manifest = adapter.capabilities()
-    argv = split_hook_command(inst_command or "")
-    if not argv or not Path(argv[0]).is_file():
-        issues.append("missing_executable")
-    if inst_mode == HookMode.STRICT and not manifest.supports_strict():
-        issues.append("strict_unsupported")
-    if scanner is None:
+    """Check every installed registration structurally before probing the command."""
+    inst_command = report.command or ""
+    parsed = parse_trusted_hook_command(inst_command, adapter.runtime) if inst_command else None
+    argv = list(parsed.argv) if parsed is not None else split_hook_command(inst_command)
+    issues = _base_installed_issues(adapter, report, parsed, argv)
+    effective_scanner, policy_issues = _resolve_installed_policy(
+        parsed, requested_policy_path=requested_policy_path,
+        explicit_policy=explicit_policy, fallback_scanner=scanner,
+    )
+    issues.extend(policy_issues)
+    if effective_scanner is None and "invalid_policy" not in issues:
         issues.append("invalid_policy")
-    elif probe:
-        mode = inst_mode or HookMode.ENFORCE
-        issues += _probe_installed(adapter, scanner, [] if issues else argv, mode=mode, cwd=base_home)
-    return issues
+    unique = sorted(set(issues))
+    if unique or not probe or effective_scanner is None:
+        return unique
+    return _probe_installed(adapter, effective_scanner, argv, mode=report.mode or HookMode.ENFORCE, cwd=base_home)
 
 
 def _inspect_installed_entry(
     adapter: HookAdapter,
-    inst_mode: HookMode | None,
-    inst_command: str | None,
+    report: InstallationReport,
     *,
     scanner: Scanner | None,
+    requested_policy_path: Path | None,
+    explicit_policy: bool,
     probe: bool,
     base_home: Path,
 ) -> tuple[str, list[str]]:
     """Classify an installed runtime hook as ``verified``, ``configured``, or ``degraded``."""
     issues = _collect_installed_issues(
-        adapter, inst_mode, inst_command, scanner=scanner, probe=probe, base_home=base_home,
+        adapter, report,
+        scanner=scanner,
+        requested_policy_path=requested_policy_path,
+        explicit_policy=explicit_policy,
+        probe=probe,
+        base_home=base_home,
     )
     if issues:
         return "degraded", issues
@@ -314,6 +424,8 @@ def _inspect_one_runtime(
     *,
     base_home: Path,
     scanner: Scanner | None,
+    requested_policy_path: Path | None,
+    explicit_policy: bool,
     probe: bool,
 ) -> dict[str, Any]:
     """Inspect a single runtime's settings file, installation state, and optional probe."""
@@ -326,10 +438,16 @@ def _inspect_one_runtime(
     except HookLifecycleError:
         state, issues = "degraded", ["invalid_settings"]
     else:
-        installed, inst_mode, inst_command = adapter.inspect_installed(settings)
-        if installed:
+        report = _adapter_installation_report(adapter, settings)
+        inst_mode = report.mode
+        if report.installed:
             state, issues = _inspect_installed_entry(
-                adapter, inst_mode, inst_command, scanner=scanner, probe=probe, base_home=base_home,
+                adapter, report,
+                scanner=scanner,
+                requested_policy_path=requested_policy_path,
+                explicit_policy=explicit_policy,
+                probe=probe,
+                base_home=base_home,
             )
         elif probe:
             state, issues = _probe_unconfigured(adapter, scanner)
@@ -341,6 +459,9 @@ def _inspect_one_runtime(
         "state": state,
         "mode": inst_mode.value if inst_mode is not None else None,
         "settings_path": str(settings_path),
+        "installed_events": list(_adapter_installed_events(adapter)),
+        "probe_kind": "direct_synthetic" if probe else None,
+        "runtime_invocation_verified": False,
         "qualification_tier": manifest.qualification_tier,
         "crash_fail_closed": manifest.crash_fail_closed,
         "supports_strict": manifest.supports_strict(),
@@ -364,6 +485,7 @@ def inspect_hooks(
     runtime: str | None = None,
     home: Path | None = None,
     policy_path: Path | None = None,
+    explicit_policy: bool = False,
     probe: bool = False,
 ) -> dict[str, Any]:
     """Inspect configuration, capability tier, and optional readiness probes for hooks."""
@@ -371,7 +493,14 @@ def inspect_hooks(
     base_home = home if home is not None else Path.home()
     scanner = _load_local_scanner(policy_path)
     runtimes = [
-        _inspect_one_runtime(adapter, base_home=base_home, scanner=scanner, probe=probe)
+        _inspect_one_runtime(
+            adapter,
+            base_home=base_home,
+            scanner=scanner,
+            requested_policy_path=policy_path,
+            explicit_policy=explicit_policy,
+            probe=probe,
+        )
         for adapter in adapters
     ]
     return {

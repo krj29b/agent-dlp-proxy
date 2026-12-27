@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from shutil import which
@@ -62,6 +63,26 @@ class RepositoryToolTests(unittest.TestCase):
         ):
             self.assertEqual(main(["--case", "RepositoryToolTests.test_selected_runner_keeps_configuration_isolated"]), 0)
             self.assertEqual(os.environ["DLP_POLICY_FILE"], "fixture-policy.toml")
+
+    def test_runner_rejects_default_ca_directory_mutation(self) -> None:
+        from tests.test_dlp import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            isolated = replace(runtime_config.DEFAULT_CONFIG, ca_dir=Path(folder) / ".mitmproxy")
+
+            def mutate_ca(_suite: unittest.TestSuite) -> unittest.TestResult:
+                isolated.ca_dir.mkdir(parents=True, exist_ok=True)
+                (isolated.ca_dir / "mitmproxy-ca-cert.pem").write_text("cert", encoding="utf-8")
+                return unittest.TestResult()
+
+            with (
+                patch.object(runtime_config, "DEFAULT_CONFIG", isolated),
+                patch.object(unittest.TextTestRunner, "run", side_effect=mutate_ca),
+                redirect_stderr(stderr := StringIO()),
+            ):
+                code = main(["--case", "RepositoryToolTests.test_runner_rejects_default_ca_directory_mutation"])
+            self.assertEqual(code, 1)
+            self.assertIn("default CA directory", stderr.getvalue())
 
     def test_mapping_validates_selectors_and_syntax(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

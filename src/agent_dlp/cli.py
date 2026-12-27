@@ -457,26 +457,7 @@ def _eval_context(
     return updated_args, eval_dir, hook_file
 
 
-def _self_report_command(
-    agent: str,
-    command: list[str],
-    hook_file: Path | None,
-    eval_dir: Path | None,
-    *,
-    self_report: bool,
-) -> list[str] | None:
-    if not self_report or hook_file is None or eval_dir is None:
-        return None
-    from agent_dlp.stack.hook_state import load_agent_hook
-
-    sr_args = _self_report_args(agent, load_agent_hook(hook_file), eval_dir / "self_report.md")
-    return [*command, *sr_args] if sr_args else None
-
-
-def _finalize_eval_report(
-    save_report: Path | None,
-    hook_file: Path | None,
-    eval_dir: Path | None,
+def _build_frozen_report(
     *,
     agent: str,
     config: RuntimeConfig,
@@ -484,25 +465,81 @@ def _finalize_eval_report(
     exit_code: int,
     started_at: datetime,
     before_stats: Mapping[str, Any] | None,
-    self_report: bool,
-) -> None:
-    if save_report is None or hook_file is None or eval_dir is None:
-        return
+    hook_file: Path,
+) -> tuple[dict[str, Any], datetime, dict[str, Any]]:
+    """Capture ending counters, logs, and hook state immediately after the main child exits."""
     from agent_dlp.stack.hook_state import load_agent_hook, record_agent_hook
+    from agent_dlp.stack.report import build_session_report, collect_provenance, route_profile_for
 
+    ended_at = datetime.now(UTC)
+    after_stats = _capture_stats_safe(config)
     hook_state = load_agent_hook(hook_file) or record_agent_hook(hook_file, hook_type="process_exit")
-    sr_file = eval_dir / "self_report.md"
-    if self_report and sr_file.is_file():
-        hook_state = record_agent_hook(
-            hook_file,
-            hook_type=str(hook_state.get("hook_type") or "process_exit"),
-            self_report_path=str(sr_file),
-        )
-    _persist_session_report(
-        save_report,
-        agent=agent, config=config, scope_id=scope_id, exit_code=exit_code,
-        started_at=started_at, before_stats=before_stats, agent_hook=hook_state,
+    report = build_session_report(
+        agent=agent,
+        mode=str(config.mode),
+        scope_id=scope_id,
+        exit_code=exit_code,
+        started_at=started_at,
+        ended_at=ended_at,
+        before_stats=before_stats,
+        after_stats=after_stats,
+        provenance=collect_provenance(route_profile=route_profile_for(config.routes_files)),
+        agent_hook=hook_state,
     )
+    return report, ended_at, hook_state
+
+
+def _self_report_command(
+    agent: str,
+    command: list[str],
+    hook_state: Mapping[str, Any],
+    eval_dir: Path | None,
+    *,
+    self_report: bool,
+) -> list[str] | None:
+    if not self_report or eval_dir is None:
+        return None
+    sr_args = _self_report_args(agent, hook_state, eval_dir / "self_report.md")
+    return [*command, *sr_args] if sr_args else None
+
+
+def _run_self_report_turn(
+    sr_cmd: list[str] | None,
+    env: Mapping[str, str],
+    hook_file: Path,
+    eval_dir: Path,
+    report: dict[str, Any],
+) -> None:
+    """Run the optional reporting child without mutating the task's frozen numeric report."""
+    from agent_dlp.stack.hook_state import attach_self_report_path
+
+    if sr_cmd is None:
+        return
+    sr_env = {key: value for key, value in env.items() if key != "AGENT_DLP_HOOK_FILE"}
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(sr_cmd, env=sr_env, timeout=60, check=False)  # noqa: S603
+    sr_file = eval_dir / "self_report.md"
+    if sr_file.is_file():
+        attach_self_report_path(hook_file, str(sr_file))
+        report["agent_hook"]["self_report_path"] = str(sr_file)
+
+
+def _write_frozen_report(
+    target: Path | None,
+    frozen: tuple[dict[str, Any], datetime, dict[str, Any]] | None,
+    *,
+    agent: str,
+) -> None:
+    """Atomically persist a frozen session report without altering the child exit status."""
+    if target is None or frozen is None:
+        return
+    from agent_dlp.stack.report import write_session_report
+
+    try:
+        written = write_session_report(target, frozen[0], agent=agent, ended_at=frozen[1])
+        print(f"agent-dlp: saved session report to {written}", file=sys.stderr)
+    except Exception as exc:
+        print(f"agent-dlp: could not save session report: {exc}", file=sys.stderr)
 
 
 def _emit_legacy_stats(config: RuntimeConfig, *, legacy_wrapper: bool) -> None:
@@ -513,6 +550,33 @@ def _emit_legacy_stats(config: RuntimeConfig, *, legacy_wrapper: bool) -> None:
     # A statistics failure must preserve the agent's exit status.
     with suppress(Exception):
         print(f"\n{stack_stats.format_stats_snapshot(config=config)}", file=sys.stderr)
+
+
+def _capture_and_self_report(
+    *,
+    agent: str,
+    command: list[str],
+    config: RuntimeConfig,
+    scope_id: str | None,
+    exit_code: int,
+    started_at: datetime,
+    before_stats: Mapping[str, Any] | None,
+    save_report: Path | None,
+    hook_file: Path | None,
+    eval_dir: Path | None,
+    self_report: bool,
+    env: Mapping[str, str],
+) -> tuple[dict[str, Any], datetime, dict[str, Any]] | None:
+    """Freeze task metrics immediately after exit, then run the optional self-report turn."""
+    if save_report is None or hook_file is None or eval_dir is None:
+        return None
+    frozen = _build_frozen_report(
+        agent=agent, config=config, scope_id=scope_id, exit_code=exit_code,
+        started_at=started_at, before_stats=before_stats, hook_file=hook_file,
+    )
+    sr_cmd = _self_report_command(agent, command, frozen[2], eval_dir, self_report=self_report)
+    _run_self_report_turn(sr_cmd, env, hook_file, eval_dir, frozen[0])
+    return frozen
 
 
 def _run_agent(
@@ -544,15 +608,13 @@ def _run_agent(
             child = subprocess.run([*command, *launch_args], env=env, check=False)  # noqa: S603
         except OSError as exc:
             raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
-        if sr_cmd := _self_report_command(agent, command, hook_file, eval_dir, self_report=self_report):
-            with suppress(OSError, subprocess.SubprocessError):
-                subprocess.run(sr_cmd, env=env, timeout=60, check=False)  # noqa: S603
-    exit_code = _child_exit_status(child.returncode)
-    _finalize_eval_report(
-        save_report, hook_file, eval_dir,
-        agent=agent, config=config, scope_id=scope_id, exit_code=exit_code,
-        started_at=started_at, before_stats=before_stats, self_report=self_report,
-    )
+        exit_code = _child_exit_status(child.returncode)
+        frozen = _capture_and_self_report(
+            agent=agent, command=command, config=config, scope_id=scope_id, exit_code=exit_code,
+            started_at=started_at, before_stats=before_stats, save_report=save_report,
+            hook_file=hook_file, eval_dir=eval_dir, self_report=self_report, env=env,
+        )
+    _write_frozen_report(save_report, frozen, agent=agent)
     _emit_legacy_stats(config, legacy_wrapper=legacy_wrapper)
     return exit_code
 
@@ -899,7 +961,12 @@ def _execute_hooks_lifecycle(args: argparse.Namespace) -> int:
             return 0
         probe = args.hooks_action == "doctor" or bool(getattr(args, "probe", False))
         report = inspect_hooks(
-            DEFAULT_HOOK_REGISTRY, runtime=args.runtime, home=args.home, policy_path=policy_path, probe=probe,
+            DEFAULT_HOOK_REGISTRY,
+            runtime=args.runtime,
+            home=args.home,
+            policy_path=policy_path,
+            explicit_policy=bool(args.config_file or args.dlp_policy_file),
+            probe=probe,
         )
         _emit_hooks_payload(report, format_hooks_inspection(report), as_json=as_json)
         return 0 if (not probe or report["overall_ok"]) else 1

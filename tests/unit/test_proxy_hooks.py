@@ -1649,10 +1649,105 @@ class DlpHookTests(unittest.TestCase):
             delete_session(state_dir, creds.scope_id)
             self.assertFalse(session_exists(state_dir, creds.scope_id))
             self.assertIsNone(verify_proxy_authorization(state_dir, creds.proxy_auth_header()))
+            # The corrupt non-owned record is preserved while owned records are removed.
+            clear_sessions(state_dir)
+            self.assertTrue((sessions_dir(state_dir) / f"{corrupt_id}.json").exists())
+            (sessions_dir(state_dir) / f"{corrupt_id}.json").unlink()
             create_session(state_dir)
             clear_sessions(state_dir)
             self.assertFalse(sessions_dir(state_dir).exists())
             clear_sessions(state_dir)
+
+    def test_session_cleanup_preserves_unowned_entries_and_rejects_links(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            state_dir = Path(folder)
+            directory = sessions_dir(state_dir)
+            creds = create_session(state_dir)
+            valid_path = directory / f"{creds.scope_id}.json"
+            unrelated = directory / "notes.json"
+            unrelated_bytes = b'{"keep":"unrelated"}'
+            unrelated.write_bytes(unrelated_bytes)
+            malformed = directory / f"{'b' * 32}.json"
+            malformed_bytes = b"{not-json"
+            malformed.write_bytes(malformed_bytes)
+            mismatch_id = "c" * 32
+            mismatch = directory / f"{mismatch_id}.json"
+            mismatch_data = json.loads(valid_path.read_text(encoding="utf-8"))
+            mismatch_data["scope_id"] = "d" * 32
+            mismatch_bytes = json.dumps(mismatch_data).encode("utf-8")
+            mismatch.write_bytes(mismatch_bytes)
+            legacy_id = "e" * 32
+            legacy = directory / f"{legacy_id}.json"
+            legacy_bytes = json.dumps({"scope_id": legacy_id, "token_hash": "0" * 64, "pid": os.getpid()}).encode("utf-8")
+            legacy.write_bytes(legacy_bytes)
+            reparse_id = "f" * 32
+            reparse = directory / f"{reparse_id}.json"
+            reparse_data = json.loads(valid_path.read_text(encoding="utf-8"))
+            reparse_data["scope_id"] = reparse_id
+            reparse_bytes = json.dumps(reparse_data).encode("utf-8")
+            reparse.write_bytes(reparse_bytes)
+
+            # Authentication must reject mismatched and legacy records.
+            self.assertIsNone(verify_proxy_authorization(
+                state_dir, replace(creds, scope_id=mismatch_id).proxy_auth_header(),
+            ))
+            self.assertFalse(session_exists(state_dir, mismatch_id))
+            self.assertFalse(session_exists(state_dir, legacy_id))
+
+            # Mock Path.unlink to verify exact selection including reparse-point rejection.
+            selected: list[Path] = []
+            real_lstat = Path.lstat
+
+            def fake_lstat(path_self: Path) -> os.stat_result:
+                info = real_lstat(path_self)
+                if path_self == reparse:
+                    return cast(os.stat_result, SimpleNamespace(
+                        st_mode=info.st_mode,
+                        st_uid=info.st_uid,
+                        st_size=info.st_size,
+                        st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400),
+                    ))
+                return info
+
+            def fake_unlink(path_self: Path, missing_ok: bool = False) -> None:
+                del missing_ok
+                selected.append(path_self)
+
+            with (
+                patch.object(Path, "lstat", autospec=True, side_effect=fake_lstat),
+                patch.object(Path, "unlink", autospec=True, side_effect=fake_unlink),
+            ):
+                result = clear_sessions(state_dir)
+            self.assertEqual(selected, [valid_path, directory / ".agent-dlp-sessions.json"])
+            self.assertEqual((result.removed, result.preserved, result.trusted), (1, 5, True))
+
+            # Real deletion preserves unrelated/malformed/mismatched/legacy files byte-for-byte.
+            with patch.object(Path, "lstat", autospec=True, side_effect=fake_lstat):
+                clear_sessions(state_dir)
+            self.assertFalse(valid_path.exists())
+            self.assertEqual(unrelated.read_bytes(), unrelated_bytes)
+            self.assertEqual(malformed.read_bytes(), malformed_bytes)
+            self.assertEqual(mismatch.read_bytes(), mismatch_bytes)
+            self.assertEqual(legacy.read_bytes(), legacy_bytes)
+            self.assertEqual(reparse.read_bytes(), reparse_bytes)
+            # Repeated cleanup is idempotent and leaves unowned files untouched.
+            second = clear_sessions(state_dir)
+            self.assertEqual((second.removed, second.trusted), (0, False))
+            self.assertEqual(unrelated.read_bytes(), unrelated_bytes)
+
+            # Symlink rejection where the platform allows creating symlinks.
+            link_id = "1" * 32
+            target = Path(folder) / "outside.json"
+            target.write_text(json.dumps(reparse_data | {"scope_id": link_id}), encoding="utf-8")
+            link = directory / f"{link_id}.json"
+            try:
+                link.symlink_to(target)
+            except (OSError, NotImplementedError):
+                return
+            self.assertFalse(session_exists(state_dir, link_id))
+            delete_session(state_dir, link_id)
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(target.exists())
 
     def test_scanner_scoped_vaults_isolate_keys_restoration_eviction_and_deletion(self) -> None:
         scanner = Scanner(Policy())
@@ -1842,6 +1937,105 @@ class DlpHookTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(exercise(Path(folder)))
+
+    def test_orphaned_launcher_sessions_and_unverifiable_owner_policy(self) -> None:
+        from agent_dlp.proxy import session as session_mod
+
+        now = [100.0]
+        statuses: dict[tuple[int, float], session_mod.OwnerStatus] = {}
+        liveness_calls: list[tuple[int, float]] = []
+
+        def fake_liveness(pid: int, created: float) -> session_mod.OwnerStatus:
+            liveness_calls.append((pid, created))
+            return statuses.get((pid, created), session_mod.OwnerStatus.DEAD)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            addon = DLP(root / "stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=root)
+            addon._clock = lambda: now[0]
+            scanner = Scanner(Policy())
+            addon.scanner = scanner
+
+            with patch.object(session_mod, "check_owner_liveness", side_effect=fake_liveness):
+                healthy = create_session(root, pid=101, created=10.0)
+                dead_vault = create_session(root, pid=102, created=20.0)
+                dead_no_vault = create_session(root, pid=103, created=30.0)
+                reused_pid = create_session(root, pid=104, created=40.0)
+                unverifiable = create_session(root, pid=105, created=50.0)
+                statuses[(101, 10.0)] = session_mod.OwnerStatus.ALIVE
+                statuses[(102, 20.0)] = session_mod.OwnerStatus.DEAD
+                statuses[(103, 30.0)] = session_mod.OwnerStatus.DEAD
+                statuses[(104, 40.0)] = session_mod.OwnerStatus.DEAD  # simulates PID reuse
+                statuses[(105, 50.0)] = session_mod.OwnerStatus.UNVERIFIABLE
+
+                for creds in (healthy, dead_vault, reused_pid, unverifiable):
+                    scanner.commit_mappings({f"[REDACTED_SECRET_{creds.scope_id[:4]}]": "synthetic"}, scope=creds.scope_id)
+
+                # Admission rejects dead and unverifiable; dead record is deleted, unverifiable is preserved.
+                self.assertEqual(verify_proxy_authorization(root, healthy.proxy_auth_header()), healthy.scope_id)
+                self.assertIsNone(verify_proxy_authorization(root, dead_no_vault.proxy_auth_header()))
+                self.assertFalse(session_exists(root, dead_no_vault.scope_id))
+                self.assertIsNone(verify_proxy_authorization(root, unverifiable.proxy_auth_header()))
+                self.assertTrue(session_exists(root, unverifiable.scope_id))
+
+                # Recreate no-vault orphan so the sweep itself retires it.
+                orphan_only = create_session(root, pid=106, created=60.0)
+                statuses[(106, 60.0)] = session_mod.OwnerStatus.DEAD
+
+                addon._sweep_deleted_scopes()
+                self.assertIn(healthy.scope_id, scanner.active_scopes())
+                self.assertTrue(session_exists(root, healthy.scope_id))
+                self.assertNotIn(dead_vault.scope_id, scanner.active_scopes())
+                self.assertFalse(session_exists(root, dead_vault.scope_id))
+                self.assertNotIn(reused_pid.scope_id, scanner.active_scopes())
+                self.assertFalse(session_exists(root, reused_pid.scope_id))
+                self.assertFalse(session_exists(root, orphan_only.scope_id))
+
+                # Unverifiable owner: withheld immediately, disk file preserved.
+                self.assertFalse(addon._scope_live(unverifiable.scope_id))
+                self.assertTrue(session_exists(root, unverifiable.scope_id))
+
+                # Temporary lookup failure can recover if ALIVE returns before retry limit.
+                statuses[(105, 50.0)] = session_mod.OwnerStatus.ALIVE
+                now[0] += 2.0
+                addon._sweep_deleted_scopes()
+                self.assertTrue(addon._scope_live(unverifiable.scope_id))
+
+                # Persistent UNVERIFIABLE retires in-memory vault after bounded retries while keeping disk file.
+                statuses[(105, 50.0)] = session_mod.OwnerStatus.UNVERIFIABLE
+                for _ in range(3):
+                    now[0] += 2.0
+                    addon._sweep_deleted_scopes()
+                self.assertNotIn(unverifiable.scope_id, scanner.active_scopes())
+                self.assertTrue(session_exists(root, unverifiable.scope_id))
+                self.assertTrue(addon._scope_live(healthy.scope_id))
+
+                # Per-chunk _scope_live checks must NOT invoke check_owner_liveness.
+                before_calls = len(liveness_calls)
+                for _ in range(10):
+                    self.assertTrue(addon._scope_live(healthy.scope_id))
+                self.assertEqual(len(liveness_calls), before_calls)
+
+                # Long healthy run across many intervals keeps healthy session alive.
+                for _ in range(5):
+                    now[0] += 10.0
+                    addon._sweep_deleted_scopes()
+                self.assertIn(healthy.scope_id, scanner.active_scopes())
+                self.assertTrue(session_exists(root, healthy.scope_id))
+
+            # Direct check_owner_liveness coverage with mocked psutil.Process.
+            import psutil
+
+            with patch.object(psutil, "Process", return_value=SimpleNamespace(create_time=lambda: 12.0, status=lambda: psutil.STATUS_RUNNING)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.ALIVE)
+                self.assertEqual(session_mod.check_owner_liveness(1, 99.0), session_mod.OwnerStatus.DEAD)
+            with patch.object(psutil, "Process", return_value=SimpleNamespace(create_time=lambda: 12.0, status=lambda: psutil.STATUS_ZOMBIE)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.DEAD)
+            with patch.object(psutil, "Process", side_effect=psutil.NoSuchProcess(1)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.DEAD)
+            with patch.object(psutil, "Process", side_effect=psutil.AccessDenied(1)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.UNVERIFIABLE)
 
     def test_scope_eviction_refreshes_stats_snapshot(self) -> None:
         async def flush(stats: DLPStats) -> None:

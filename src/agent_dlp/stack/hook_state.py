@@ -101,6 +101,28 @@ def record_agent_hook(
     return updated
 
 
+def attach_self_report_path(hook_file: Path, self_report_path: str) -> dict[str, Any]:
+    """Attach ``self_report_path`` without altering status, hook_type, or ``turns_observed``."""
+    state = _read_hook_state(hook_file)
+    if not state:
+        state = {
+            "status": "unavailable",
+            "hook_type": "process_exit",
+            "session_id": None,
+            "transcript_files": [],
+            "transcript_paths": [],
+            "stop_reason": None,
+            "turns_observed": 0,
+        }
+    updated = {
+        **state,
+        "self_report_path": self_report_path,
+        "recorded_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+    write_json_atomic(hook_file, updated)
+    return updated
+
+
 def load_agent_hook(hook_file: Path) -> dict[str, Any]:
     """Load recorded agent hook state from disk, returning an empty dict if absent."""
     return _read_hook_state(hook_file)

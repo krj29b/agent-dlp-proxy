@@ -23,7 +23,7 @@ from agent_dlp.dlp.types import TOKEN
 
 
 SCHEMA_VERSION = 1
-CORPUS_REVISIONS = {"evaluation": 3, "regression": 5}
+CORPUS_REVISIONS = {"evaluation": 3, "regression": 6}
 ANNOTATION = re.compile(r"⟦([A-Z][A-Z0-9_]*):([^⟦⟧]+)⟧")
 DEFAULT_CATEGORIES = frozenset({
     "SECRET", "IP_ADDRESS", "EMAIL_ADDRESS", "IBAN_CODE", "CREDIT_CARD", "PESEL",
@@ -212,6 +212,14 @@ def _regression_cases() -> tuple[Fixture, ...]:
         fixture("unicode-offset-repeat", "text", "Żółć: ⟦EMAIL_ADDRESS:test@local.fixture.invalid⟧, "
                 "then <⟦EMAIL_ADDRESS:test@local.fixture.invalid⟧>."),
         fixture("windows-separators", "log", r"Opened D:\Users\⟦USERNAME:dev_fixture⟧\src"),
+        fixture("windows-users-uppercase", "log", r"Opened C:\USERS\⟦USERNAME:fixture_ops⟧\repo\main.py"),
+        fixture("windows-users-mixed-case", "log", r"Opened C:\UsErS\⟦USERNAME:fixture_ops⟧\repo\main.py"),
+        fixture("connection-uri-domain", "toml", 'dsn = "postgres://app:⟦SECRET:fixture-dsn-42⟧@db.invalid/store"'),
+        fixture(
+            "connection-uri-nearby-email", "log",
+            'dsn="postgres://app:⟦SECRET:fixture-dsn-42⟧@db.invalid/store" mail=⟦EMAIL_ADDRESS:ops@corp.invalid⟧',
+        ),
+        fixture("mailto-uri-email", "text", "mailto:⟦EMAIL_ADDRESS:ops@corp.invalid⟧"),
         fixture("clean-tool-input", "json", '{"command":"git status","args":["--short"]}', field="arguments"),
         fixture("secret-pii-overlap", "python", 'password = "⟦SECRET:mail@canary.invalid⟧"'),
     )

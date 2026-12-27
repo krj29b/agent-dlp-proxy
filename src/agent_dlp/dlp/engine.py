@@ -5,8 +5,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import hmac
-import json
-import re
 import secrets
 from threading import Lock
 from time import monotonic
@@ -103,7 +101,6 @@ MAX_LOST_TOKEN_BYTES = 128
 LOST_MAPPING_TTL_SECONDS = 3600
 DEFAULT_SCOPE = "default"
 _HMAC_BYTES = 12
-_JSON_ESCAPABLE = re.compile(r'[\x00-\x1f"\\]')
 
 
 class BudgetExceeded(ValueError):
@@ -671,21 +668,6 @@ def walk(
     return _walk(value, transform, "root", check_preserved)
 
 
-def _json_escape(text: str, levels: int) -> str:
-    """Return ``text`` as it appears inside ``levels`` nested JSON string literals."""
-    if _JSON_ESCAPABLE.search(text) is None:
-        return text
-    for _ in range(levels):
-        text = json.dumps(text, ensure_ascii=False)[1:-1]
-    return text
-
-
-def _value_escape_level(key: str, depth: int, level: int) -> int:
-    """Return the escape level of values inside JSON text found under ``key``."""
-    # Restoration escapes tool arguments itself. Other JSON text has to store its values escaped.
-    return 0 if depth == 0 and key == "arguments" else level + 1
-
-
 class _RequestMasker:
     """Per-request placeholder mapping, byte budgets, and known-secret matching."""
 
@@ -701,9 +683,9 @@ class _RequestMasker:
         self._bytes = 0
         self._known = KnownSecrets(vault.secret_values())
 
-    def mask(self, kind: str, value: str, level: int = 0) -> str:
-        """Return the placeholder for ``value``, stored as written ``level`` JSON strings deep."""
-        original = _json_escape(value, level)
+    def mask(self, kind: str, value: str) -> str:
+        """Return the placeholder for ``value``, always storing the raw unescaped logical value."""
+        original = value
         key = (kind, original)
         existing = self._by_value.get(key)
         if existing is not None:
@@ -730,16 +712,16 @@ class _RequestMasker:
         known = self._known.find(text)
         return merge_known(spans, known) if known else spans
 
-    def mask_span(self, text: str, span: Span, level: int = 0) -> str:
+    def mask_span(self, text: str, span: Span) -> str:
         """Mask one detected span and record how it was found."""
-        placeholder = self.mask(span.kind, text[span.start:span.end], level)
+        placeholder = self.mask(span.kind, text[span.start:span.end])
         if span.normalized:
             self.normalized.add(placeholder)
         if span.encoded:
             self.encoded.add(placeholder)
         return placeholder
 
-    def apply(self, text: str, spans: Sequence[Span], level: int = 0) -> str:
+    def apply(self, text: str, spans: Sequence[Span]) -> str:
         """Replace ``spans`` in ``text`` with placeholders."""
         if not spans:
             return text
@@ -747,7 +729,7 @@ class _RequestMasker:
         cursor = 0
         for span in spans:
             parts.append(text[cursor:span.start])
-            parts.append(self.mask_span(text, span, level))
+            parts.append(self.mask_span(text, span))
             cursor = span.end
         parts.append(text[cursor:])
         return "".join(parts)
@@ -1397,7 +1379,6 @@ class Scanner:
             skip_encoded: bool = False,
             precomputed_digest: bytes | None = None,
             plain_only: bool = False,
-            level: int = 0,
         ) -> str:
             if not text.strip():
                 return text
@@ -1410,7 +1391,7 @@ class Scanner:
                 plain_only=plain_only,
             )
             self._raise_if_blocked(spans)
-            return masker.apply(text, spans if skip_encoded else masker.add_known(text, spans), level)
+            return masker.apply(text, spans if skip_encoded else masker.add_known(text, spans))
 
         def scan_raw(raw_json: str) -> list[Span]:
             spans = self._resolve_cached(
@@ -1429,11 +1410,11 @@ class Scanner:
             return masker.apply(text, secrets_only)
 
         def sanitize_text(
-            text: str, key: str, *, skip_encoded: bool = False, depth: int = 0, level: int = 0,
+            text: str, key: str, *, skip_encoded: bool = False, depth: int = 0,
         ) -> str:
             if text and is_secret_value(key, text):
                 check_secret_key_blocks(text, skip_encoded=skip_encoded)
-                return masker.mask("SECRET", text, level)
+                return masker.mask("SECRET", text)
             if not text.strip():
                 return text
             digest: bytes | None = None
@@ -1442,23 +1423,22 @@ class Scanner:
                 cached_spans = self._lookup_plain_cached(digest)
                 if cached_spans is not None:
                     self._raise_if_blocked(cached_spans)
-                    return masker.apply(text, masker.add_known(text, cached_spans), level)
+                    return masker.apply(text, masker.add_known(text, cached_spans))
             plain_only = False
-            value_level = _value_escape_level(key, depth, level)
             if not skip_encoded:
                 nested, plain_only = self._sanitize_embedded_text(
                     text,
                     depth=depth,
                     embedded_budget=embedded_budget,
-                    sanitize_value=lambda val, k, d: sanitize_text(val, k, depth=d, level=value_level),
-                    sanitize_plain=lambda part: sanitize_plain(part, level=level),
+                    sanitize_value=lambda val, k, d: sanitize_text(val, k, depth=d),
+                    sanitize_plain=sanitize_plain,
                     scan_raw=scan_raw,
-                    mask_span=lambda raw, span: masker.mask_span(raw, span, level),
+                    mask_span=masker.mask_span,
                 )
                 if nested is not None:
                     return nested
             return sanitize_plain(
-                text, skip_encoded=skip_encoded, precomputed_digest=digest, plain_only=plain_only, level=level,
+                text, skip_encoded=skip_encoded, precomputed_digest=digest, plain_only=plain_only,
             )
 
         on_dict = self._check_media_dict if self.policy.media_images == "block" else None

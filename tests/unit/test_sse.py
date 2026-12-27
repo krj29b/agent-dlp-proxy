@@ -637,3 +637,39 @@ class StreamCoverageTests(unittest.TestCase):
         self.assertEqual(("".join(texts), result.placeholders), ("use synthetic ok", 1))
         with (patch("agent_dlp.dlp.sse.MAX_RESTORED_BYTES", 40), self.assertRaises(sse_module.OutputLimit)):
             proxy_response_handler.restore_response_body(body, "identity", "application/json", {self.TOKEN: "x" * 80})
+
+    def test_cross_field_embedded_json_placeholder_in_split_sse_arguments(self) -> None:
+        from agent_dlp.dlp.engine import Scanner
+        from agent_dlp.dlp.policy import Policy
+
+        secret = 'zażółć "quoted" \\ path\nline2'
+        _, mapping = Scanner(Policy()).sanitize({"input": json.dumps({"api_key": secret})}, commit=False)
+        (token,) = mapping.keys()
+        payload = json.dumps({"api_key": token})
+        midpoint = payload.index(token) + 10
+
+        # Anthropic input_json_delta split mid-placeholder.
+        ant = SSE(dict(mapping), protocol=sse_module.StreamProtocol.ANTHROPIC)
+        ant_wire = (
+            b'event: content_block_delta\ndata: '
+            + json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": payload[:midpoint]}}).encode()
+            + b"\n\nevent: content_block_delta\ndata: "
+            + json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": payload[midpoint:]}}).encode()
+            + b'\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        ant_events = [json.loads(line[6:]) for line in ant.transform(ant_wire, final=True).splitlines() if line.startswith(b"data: ")]
+        ant_json = "".join(ev.get("delta", {}).get("partial_json", "") for ev in ant_events)
+        self.assertEqual(json.loads(ant_json), {"api_key": secret})
+
+        # OpenAI Responses function_call_arguments.delta split mid-placeholder.
+        oai = SSE(dict(mapping), protocol=sse_module.StreamProtocol.RESPONSES)
+        oai_wire = (
+            b"data: "
+            + json.dumps({"type": "response.function_call_arguments.delta", "item_id": "i1", "output_index": 0, "delta": payload[:midpoint]}).encode()
+            + b"\n\ndata: "
+            + json.dumps({"type": "response.function_call_arguments.delta", "item_id": "i1", "output_index": 0, "delta": payload[midpoint:]}).encode()
+            + b'\n\ndata: {"type":"response.completed","response":{}}\n\n'
+        )
+        oai_events = [json.loads(line[6:]) for line in oai.transform(oai_wire, final=True).splitlines() if line.startswith(b"data: ")]
+        oai_json = "".join(ev.get("delta", "") for ev in oai_events)
+        self.assertEqual(json.loads(oai_json), {"api_key": secret})

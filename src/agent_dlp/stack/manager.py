@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, ROOT, SNAPSHOT_ENV, ConfigError, RuntimeConfig, load_runtime_config
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
-from agent_dlp.proxy.session import clear_sessions
+from agent_dlp.proxy.session import clear_sessions, prepare_session_registry
 from agent_dlp.stack import health, stats as stack_stats
 from agent_dlp.stack.ca import protect_ca_directory
 from agent_dlp.stack.state import Phase, StackState, read_state, write_state
@@ -97,8 +97,23 @@ def _capture_pre_stop_stats(config: RuntimeConfig, target: Path | None) -> None:
         stack_stats.write_stats_export(destination, stack_stats.collect_stats(8, config))
 
 
+def _retire_stack_sessions(state: StackState) -> None:
+    """Retire sessions bound to ``state`` without touching unrelated registries."""
+    registry = state.session_registry
+    if registry is None:
+        if state.processes:
+            print(
+                "agent-dlp: preserved session files because the process record lacks session registry ownership metadata.",
+                file=sys.stderr,
+            )
+        return
+    result = clear_sessions(Path(registry["state_dir"]), expected_registry_id=registry["registry_id"])
+    if not result.trusted or result.preserved > 0:
+        print("agent-dlp: skipped unverified or unowned entries during session cleanup.", file=sys.stderr)
+
+
 def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False, save_stats: Path | None = None) -> None:
-    """Stop all recorded stack services, optionally export stats, and clear state."""
+    """Stop all recorded stack services, optionally export stats, and clear owned sessions."""
     state = read_state(STATE)
     owners = list(health.owned_processes(state).values())
     if (owners and state.phase != Phase.STARTING) or save_stats is not None:
@@ -114,7 +129,7 @@ def stop(config: RuntimeConfig = DEFAULT_CONFIG, *, warn: bool = False, save_sta
             write_state(STATE, replace(stopping, phase=Phase.FAILED, operator=None, failure="STOP_FAILED"))
             raise
     STATE.unlink(missing_ok=True)
-    clear_sessions(config.state_dir)
+    _retire_stack_sessions(state)
 
 
 def _prepare_service_launch(
@@ -137,6 +152,7 @@ def _prepare_service_launch(
 def launch_services(
     services: Sequence[tuple[str, int, list[str]]], env: dict[str, str], config: RuntimeConfig = DEFAULT_CONFIG,
     *, quiet: bool = False, cwd: Path = ROOT, bounded_logs: bool = True, policy_fingerprint: str | None = None,
+    session_registry: dict[str, str] | None = None,
 ) -> list[tuple[str, int, subprocess.Popen[bytes]]]:
     """Spawn configured stack subprocesses and record their identities in state."""
     creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
@@ -148,6 +164,7 @@ def launch_services(
         phase=Phase.STARTING,
         mode=config.mode,
         operator=health.process_identity(os.getpid()),
+        session_registry=session_registry,
     )
     write_state(STATE, state)
     for name, port, command in services:
@@ -329,9 +346,21 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
     _ensure_ports_free(config, STATE, policy_fp)
     try:
         protect_ca_directory(config.ca_dir)
-        clear_sessions(config.state_dir)
+        registry_id, preserved = prepare_session_registry(config.state_dir)
+        if preserved:
+            print(
+                "agent-dlp: preserved unowned entries in the session directory during startup.",
+                file=sys.stderr,
+            )
+        registry_meta = {"state_dir": str(config.state_dir.resolve()), "registry_id": registry_id}
         env = service_environment(config, policy_fingerprint=policy_fp)
-        wait_until_ready(launch_services(service_commands(config), env, config, policy_fingerprint=policy_fp), config)
+        wait_until_ready(
+            launch_services(
+                service_commands(config), env, config,
+                policy_fingerprint=policy_fp, session_registry=registry_meta,
+            ),
+            config,
+        )
         ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()
         config.ca_bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
         write_state(STATE, replace(read_state(STATE), phase=Phase.READY, operator=None))
@@ -341,7 +370,7 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
         stop(config)
         write_state(STATE, StackState(
             config=config.fingerprint(), policy=policy_fp, mode=config.mode,
-            phase=Phase.FAILED, failure="START_FAILED",
+            phase=Phase.FAILED, failure="START_FAILED", session_registry=None,
         ))
         raise
 
