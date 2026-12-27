@@ -28,6 +28,7 @@ from tests.unit.test_benchmarks import (
     TokenMetricTests,
 )
 from tests.unit.test_cli import AgentCliTests
+from tests.unit.test_coding_eval import CodingEvalTests
 from tests.unit.test_config import RuntimeConfigTests
 from tests.unit.test_detectors import (
     DetectorAccuracyTests,
@@ -61,7 +62,7 @@ STANDARD: tuple[Case, ...] = (
     AgentCliTests, LocalScannerTests, RuntimeConfigTests, RouteRegistryTests, LifecycleTests,
     CodeFirstScannerTests, CredentialCoverageTests, NormalizationTests, EncodedScanningTests,
     PolicyLoadingTests, BenchmarkHarnessTests, RegressionGateTests, TokenMetricTests,
-    CodingFidelityTests, DetectorAccuracyTests, DetectorIdentityTests, DetectorConformanceTests,
+    CodingEvalTests, CodingFidelityTests, DetectorAccuracyTests, DetectorIdentityTests, DetectorConformanceTests,
     LeakCorpusTests, QualityGateTests, RepositoryToolTests, SessionReportTests, SkillPackageTests,
     EvalReportTests, SessionAnalysisTests, CodexCompletionTests, RuntimeHooksTests,
 )

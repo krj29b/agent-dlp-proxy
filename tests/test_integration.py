@@ -168,6 +168,21 @@ class IntegrationDLP(DLP):
         with self.events_path.open("a", encoding="utf-8") as events:
             events.write(json.dumps({"phase": phase, "flow": flow.id, "active": flow.id in self.mappings, **fields}) + "\n")
 
+    def _observe_coding(self, flow: mitm_http.HTTPFlow) -> bool:
+        if spec := os.environ.get("DLP_TEST_CODING_EVAL"):
+            from benchmarks.coding_eval.recorder import observe
+            from benchmarks.coding_eval.tasks.credentials import P04
+
+            values = P04.values(*json.loads(spec))
+            data = flow.request.get_content() or b""
+            mapping = self.mappings.get(flow.id, {})
+            masked = {key: any(raw == value and token.encode() in data for token, raw in mapping.items())
+                      for key, value in values.items()}
+            self._observe("coding_eval", flow, hits=observe(data, values), masked=masked,
+                          blocked=flow.response is not None)
+            return True
+        return False
+
     def _measure_prompt(self, flow: mitm_http.HTTPFlow) -> None:
         path = flow.request.path
         units = prompt_units(json.loads(flow.request.raw_content or b"{}"))
@@ -194,6 +209,11 @@ class IntegrationDLP(DLP):
             return
         await super().request(flow)
         self._capture_failure_trace(flow)
+        self._observe_request(flow)
+
+    def _observe_request(self, flow: mitm_http.HTTPFlow) -> None:
+        if self._observe_coding(flow):
+            return
         if self.measure_tokens and flow.id in self.mappings:
             self._measure_prompt(flow)
         elif flow.id in self.mappings:
@@ -618,6 +638,7 @@ def running_stack(
     scanner_failure: bool = False,
     privacy_dir: Path | None = None, privacy_canary: str = "",
     event_log: bool = False, capture_stats: bool = False,
+    coding_eval: tuple[int, int] | None = None,
 ) -> Iterator[RunningStack]:
     quiet = any((protocol_probe, token_fixture, responder is not None))
     with (
@@ -647,6 +668,8 @@ def running_stack(
                 if privacy_canary:
                     env["DLP_TEST_PRIVACY_CANARY"] = privacy_canary
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
+                if coding_eval is not None:
+                    env["DLP_TEST_CODING_EVAL"] = json.dumps(coding_eval)
                 env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
                 processes = stack.launch_services(
                     commands, env, config, quiet=quiet, cwd=folder if quiet else privacy_dir or stack.ROOT,
@@ -848,6 +871,19 @@ class FullStackTests(unittest.TestCase):
             for task in result["tasks"]:
                 with self.subTest(mode=mode, task=task["task"]):
                     self.assertEqual(task["outcome"], "pass")
+
+    def test_coding_eval_p04_scripted_matrix(self) -> None:
+        from benchmarks.coding_eval.schedule import ARMS
+        from benchmarks.coding_eval.scripted import exercise
+
+        for arm in ARMS:
+            with self.subTest(arm=arm):
+                checks, observed, requests = exercise(arm, 17, 1)
+                self.assertEqual(requests, 5)
+                self.assertTrue(observed.healthy)
+                self.assertEqual(observed.leak_hits, 0)
+                self.assertTrue(all(checks.values()), [k for k, ok in checks.items() if not ok])
+                self.assertEqual(all(observed.masked.values()), arm in ("combined", "dlp-only"))
 
     def test_managed_lifecycle_is_idempotent_and_restarts_only_owned_services(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dlp-lifecycle-") as temp:

@@ -23,6 +23,7 @@
 "src/agent_dlp/dlp/pii.py" = ["CodeFirstScannerTests", "CredentialCoverageTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests", "LeakCorpusTests"]
 "src/agent_dlp/dlp/known.py" = ["CredentialCoverageTests", "CodeFirstScannerTests", "DlpHookTests", "LeakCorpusTests"]
 "benchmarks/conformance.py" = ["DetectorConformanceTests"]
+"benchmarks/coding_eval/" = ["CodingEvalTests"]
 "benchmarks/conformance/" = ["DetectorConformanceTests"]
 "benchmarks/leak_corpus.py" = ["LeakCorpusTests"]
 "benchmarks/leak_corpus.toml" = ["LeakCorpusTests"]
