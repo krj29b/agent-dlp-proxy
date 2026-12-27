@@ -590,6 +590,11 @@ def _default_session(config: RuntimeConfig, *, protocol_probe: bool) -> SessionC
     return create_session(config.state_dir) if config.mode.dlp_enabled and not protocol_probe else None
 
 
+def _session_registry(config: RuntimeConfig, *, protocol_probe: bool) -> dict[str, str]:
+    registry_id = secrets.token_hex(16) if protocol_probe else prepare_session_registry(config.state_dir)[0]
+    return {"state_dir": str(config.state_dir.resolve()), "registry_id": registry_id}
+
+
 def fixture_directory(privacy_dir: Path | None) -> nullcontext[str] | tempfile.TemporaryDirectory[str]:
     if privacy_dir is None:
         return tempfile.TemporaryDirectory(prefix="dlp-integration-")
@@ -642,11 +647,9 @@ def running_stack(
                     env["DLP_TEST_PRIVACY_CANARY"] = privacy_canary
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
                 env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
-                registry_id, _ = prepare_session_registry(config.state_dir)
-                session_registry = {"state_dir": str(config.state_dir.resolve()), "registry_id": registry_id}
                 processes = stack.launch_services(
                     commands, env, config, quiet=quiet, cwd=folder if quiet else privacy_dir or stack.ROOT,
-                    bounded_logs=False, session_registry=session_registry,
+                    bounded_logs=False, session_registry=_session_registry(config, protocol_probe=protocol_probe),
                 )
                 wait_for_fixture(processes, config)
                 yield RunningStack(
