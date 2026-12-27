@@ -112,7 +112,7 @@ class DetectorIdentityTests(unittest.TestCase):
         self.assertEqual(detector_set_digest(), "fbf891d8482a580c97531591301349ac1c62ff35df2aa60534b4eeea287fa368")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "b70c21ef383fa51d9bc1adc8dd1f028c2991f51fc6901d4153b591487b6c92f3")
+        self.assertEqual(golden.detector_digest, "6d5a6fe8839853ae34c7c76f24338a37a2cb60c852fdf26554949d468512c6b9")
         self.assertEqual(identity.detector_count, 28)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)

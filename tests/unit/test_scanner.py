@@ -1032,9 +1032,8 @@ class CodeFirstScannerTests(unittest.TestCase):
         bearer_val = "BearerFixture" + "Value98765"
         hex_val = "0123456789abcdef" * 2
         positive_cases = [
-            # The email detector also covers the host suffix in these two URIs.
-            (f"redis://:{redis_val}@db.internal:6379/0", redis_val, "@db.internal"),
-            (f"postgres://admin:{pct_val}@db.internal:5432/prod", pct_val, "@db.internal"),
+            (f"redis://:{redis_val}@db.internal:6379/0", redis_val),
+            (f"postgres://admin:{pct_val}@db.internal:5432/prod", pct_val),
             (f"postgres://admin:{uri_paren}@db.internal:5432/prod", uri_paren),
             (rf'{{\"password\": \"{esc_pw}\"}}', esc_pw),
             (rf'{{\"password\": \"{esc_space}\"}}', esc_space),
@@ -1299,9 +1298,58 @@ class CredentialCoverageTests(unittest.TestCase):
             (r"C:\Users\Jan Kowalski\Documents", "Jan Kowalski"), ("/Users/Jan Kowalski/x", "Jan Kowalski"),
             ("/Users/Jan\\ Kowalski/x", "Jan\\ Kowalski"), ("/Users/Żaneta/x", "Żaneta"), ("/home/łukasz/x", "łukasz"),
             ("/Users/jan and /tmp/x", "jan"),
+            (r"C:\USERS\fixture_ops\repo\main.py", "fixture_ops"),
+            (r"C:\UsErS\fixture_ops\repo\main.py", "fixture_ops"),
+            ("C:\\U\u017fers\\fixture_ops\\repo\\main.py", "fixture_ops"),
         ):
             with self.subTest(path=path):
                 self.assertEqual(list(self._masked({"input": path}).values()), [name])
+
+    def test_path_username_early_check_matches_direct_patterns(self) -> None:
+        from agent_dlp.dlp import pii
+
+        samples = (
+            r"C:\Users\alice\a.py",
+            r"C:\users\alice\a.py",
+            r"C:\USERS\alice\a.py",
+            r"C:\UsErS\alice\a.py",
+            "C:\\U\u017fers\\alice\\a.py",
+            "/Users/Jan Kowalski/src",
+            "/home/łukasz/src",
+            r"C:\Users\runner\src",
+            "def add(a, b): return a + b",
+        )
+        for text in samples:
+            with self.subTest(text=text):
+                direct = [
+                    pii.Span(m.start(1), m.end(1), "USERNAME", pii.PRIO_PII, 1.0)
+                    for pattern in pii.PATH_USER_PATTERNS
+                    for m in pattern.finditer(text)
+                    if m.group(1).lower() not in pii.IGNORED_USERNAMES and not m.group(1).startswith("[REDACTED_")
+                ]
+                self.assertEqual(pii._scan_path_usernames(text), direct)
+
+    def test_uri_password_host_is_not_email_and_nearby_emails_still_match(self) -> None:
+        dsn_pw = "fixture-dsn-42"
+        dsn_text = f'dsn = "postgres://app:{dsn_pw}@db.invalid/store"'
+        fresh = Scanner(Policy())
+        reused = Scanner(Policy())
+        for label, scanner in (("fresh", fresh), ("reused", reused)):
+            with self.subTest(label=label):
+                _, mapping = scanner.sanitize({"input": dsn_text}, commit=False)
+                self.assertEqual(list(mapping.values()), [dsn_pw])
+                self.assertEqual({k.split("_")[1] for k in mapping}, {"SECRET"})
+                # Genuine nearby email, mailto, query email, and ssh user@host remain masked.
+                mixed = f'{dsn_text} contact ops@corp.invalid'
+                _, mixed_map = scanner.sanitize({"input": mixed}, commit=False)
+                self.assertEqual(sorted(mixed_map.values()), [dsn_pw, "ops@corp.invalid"])
+                for email_ctx in ("mailto:alice@corp.invalid", "email:alice@corp.invalid", "https://api.invalid/u?email=alice@corp.invalid", "ssh deploy@db.invalid"):
+                    _, email_map = scanner.sanitize({"input": email_ctx}, commit=False)
+                    self.assertIn("alice@corp.invalid" if "alice" in email_ctx else "deploy@db.invalid", email_map.values())
+                # Special characters in URI password before @host still suppress the email FP.
+                special_pw = "p$w-42"
+                _, sp_map = scanner.sanitize({"input": f"postgres://app:{special_pw}@db.invalid/store"}, commit=False)
+                self.assertEqual(list(sp_map.values()), [special_pw])
 
     def test_new_patterns_stay_linear(self) -> None:
         size = 40_000
