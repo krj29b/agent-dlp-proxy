@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_dlp.config import Mode
-from agent_dlp.proxy.session import SCOPE_ID_RE
+from agent_dlp.proxy.session import SCOPE_ID_RE, START_ID_RE
 from agent_dlp.stack.fs import replace_atomic
 
 SERVICE_NAMES = {"mitmdump", "anthropic", "openai", "google"}
@@ -47,14 +47,17 @@ class StackState:
 
 
 def _valid_identity(record: object) -> bool:
-    """Return True if record has a positive integer PID and plausible creation timestamp."""
-    return (
+    """Return True if record has a positive integer PID and plausible creation identity."""
+    if not (
         isinstance(record, dict)
         and type(record.get("pid")) is int
         and record["pid"] > 0
         and type(record.get("created")) in (int, float)
         and 0 < record["created"] < 1e12
-    )
+    ):
+        return False
+    start_id = record.get("start_id")
+    return start_id is None or (isinstance(start_id, str) and START_ID_RE.fullmatch(start_id) is not None)
 
 
 def _process_records(value: object) -> list[dict[str, Any]]:

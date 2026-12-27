@@ -32,8 +32,11 @@ SESSION_SCHEMA_VERSION = 2
 MAX_SESSION_RECORD_BYTES = 4096
 SCOPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 TOKEN_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+START_ID_RE = re.compile(r"^[0-9a-f-]{8,64}:[0-9]{1,24}$")
+CREATED_TOLERANCE_SECONDS = 5.0
 _REGISTRY_KEYS = frozenset({"kind", "schema_version", "registry_id"})
 _SESSION_KEYS = frozenset({"kind", "schema_version", "registry_id", "scope_id", "token_hash", "pid", "created"})
+_SESSION_OPTIONAL_KEYS = frozenset({"start_id"})
 
 
 class OwnerStatus(StrEnum):
@@ -53,6 +56,7 @@ class SessionRecord:
     pid: int
     created: float
     registry_id: str
+    start_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -281,17 +285,40 @@ def _valid_owner_fields(data: dict[str, Any]) -> bool:
     )
 
 
+def _valid_start_id(value: object) -> bool:
+    return value is None or (isinstance(value, str) and START_ID_RE.fullmatch(value) is not None)
+
+
 def _valid_session_fields(data: dict[str, Any], scope_id: str, expected_registry_id: str) -> bool:
     """Validate v2 session record schema, identity binding, and field types."""
+    keys = set(data)
     return (
-        set(data) == _SESSION_KEYS
+        _SESSION_KEYS <= keys <= (_SESSION_KEYS | _SESSION_OPTIONAL_KEYS)
         and data.get("kind") == SESSION_RECORD_KIND
         and type(data.get("schema_version")) is int
         and data.get("schema_version") == SESSION_SCHEMA_VERSION
         and data.get("registry_id") == expected_registry_id
         and data.get("scope_id") == scope_id
         and _valid_owner_fields(data)
+        and _valid_start_id(data.get("start_id"))
     )
+
+
+def linux_monotonic_start(pid: int, *, proc_root: Path = Path("/proc")) -> str | None:
+    """Return clock-independent ``boot_id:starttime_ticks`` on Linux, or None when unavailable."""
+    try:
+        boot_id = (proc_root / "sys" / "kernel" / "random" / "boot_id").read_text(encoding="ascii").strip()
+        stat_text = (proc_root / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    rparen = stat_text.rfind(")")
+    if rparen < 0:
+        return None
+    fields = stat_text[rparen + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    candidate = f"{boot_id}:{fields[19]}"
+    return candidate if START_ID_RE.fullmatch(candidate) else None
 
 
 def owner_process_created(pid: int) -> float:
@@ -301,7 +328,7 @@ def owner_process_created(pid: int) -> float:
     return float(psutil.Process(pid).create_time())
 
 
-def check_owner_liveness(pid: int, created: float) -> OwnerStatus:
+def check_owner_liveness(pid: int, created: float, *, start_id: str | None = None) -> OwnerStatus:
     """Classify a session owner as ``ALIVE``, confirmed ``DEAD``, or ``UNVERIFIABLE``."""
     import psutil
 
@@ -313,16 +340,22 @@ def check_owner_liveness(pid: int, created: float) -> OwnerStatus:
         return OwnerStatus.DEAD
     except (psutil.AccessDenied, OSError):
         return OwnerStatus.UNVERIFIABLE
-    return OwnerStatus.ALIVE if actual == created and status != psutil.STATUS_ZOMBIE else OwnerStatus.DEAD
+    if status == psutil.STATUS_ZOMBIE:
+        return OwnerStatus.DEAD
+    if start_id is not None and (actual_start := linux_monotonic_start(pid)) is not None:
+        return OwnerStatus.ALIVE if actual_start == start_id else OwnerStatus.DEAD
+    return OwnerStatus.ALIVE if abs(actual - created) <= CREATED_TOLERANCE_SECONDS else OwnerStatus.DEAD
 
 
 def _record_from_data(data: dict[str, Any]) -> SessionRecord:
+    raw_start = data.get("start_id")
     return SessionRecord(
         scope_id=str(data["scope_id"]),
         token_hash=str(data["token_hash"]),
         pid=int(data["pid"]),
         created=float(data["created"]),
         registry_id=str(data["registry_id"]),
+        start_id=str(raw_start) if isinstance(raw_start, str) else None,
     )
 
 
@@ -450,6 +483,8 @@ def create_session(
         "pid": owner_pid,
         "created": owner_created,
     }
+    if (start_id := linux_monotonic_start(owner_pid)) is not None:
+        payload["start_id"] = start_id
     _write_json_private(directory, directory / f"{scope_id}.json", payload, f".{scope_id}.")
     return SessionCredentials(scope_id=scope_id, token=token)
 
@@ -464,7 +499,20 @@ def delete_session(state_dir: Path, scope_id: str) -> bool:
     if registry_id is None or _read_owned_record(directory, path, registry_id) is None:
         return False
     path.unlink(missing_ok=True)
+    _unlink_restored_sidecar(directory, path.stem)
     return True
+
+
+def _unlink_restored_sidecar(directory: Path, scope_id: str) -> None:
+    """Delete an owned session's non-link ``.restored`` proof sidecar if present."""
+    sidecar = directory / f"{scope_id}.restored"
+    try:
+        info = sidecar.lstat()
+    except OSError:
+        return
+    if not _is_reparse_or_link(info) and stat.S_ISREG(info.st_mode):
+        with suppress(OSError):
+            sidecar.unlink(missing_ok=True)
 
 
 def _unlink_owned_entries(directory: Path, registry_id: str) -> tuple[int, int]:
@@ -475,13 +523,24 @@ def _unlink_owned_entries(directory: Path, registry_id: str) -> tuple[int, int]:
         entries = list(directory.iterdir())
     except OSError:
         return 0, 0
+    owned_scopes: set[str] = set()
+    sidecars: list[Path] = []
     for entry in entries:
         if entry.name == REGISTRY_MARKER:
             continue
+        if entry.suffix == ".restored" and SCOPE_ID_RE.fullmatch(entry.stem):
+            sidecars.append(entry)
+            continue
         if _read_owned_record(directory, entry, registry_id) is not None:
+            owned_scopes.add(entry.stem)
             with suppress(OSError):
                 entry.unlink(missing_ok=True)
                 removed += 1
+        else:
+            preserved += 1
+    for sidecar in sidecars:
+        if sidecar.stem in owned_scopes:
+            _unlink_restored_sidecar(directory, sidecar.stem)
         else:
             preserved += 1
     return removed, preserved
@@ -537,8 +596,47 @@ def _parse_basic_auth(header: str | None) -> tuple[str, str] | None:
     return (scope_id, token) if SCOPE_ID_RE.fullmatch(scope_id) else None
 
 
-def verify_proxy_authorization(state_dir: Path, header: str | None) -> str | None:
-    """Validate Proxy-Authorization Basic credentials and owner liveness against the registry."""
+def record_restored_value(
+    state_dir: Path,
+    scope_id: str,
+    restore_key: bytes,
+    original: str,
+    seen: set[bytes] | None = None,
+) -> None:
+    """Append a domain-keyed 32-byte HMAC of ``original`` to ``<scope_id>.restored`` (0600, bounded)."""
+    from agent_dlp.hooks.session_proof import MAX_RESTORED_DIGESTS, restored_digest, restored_proof_path
+
+    if not SCOPE_ID_RE.fullmatch(scope_id):
+        return
+    digest = restored_digest(restore_key, original)
+    if seen is not None:
+        if digest in seen or len(seen) >= MAX_RESTORED_DIGESTS:
+            return
+        seen.add(digest)
+    sidecar = restored_proof_path(state_dir, scope_id)
+    if not sidecar.parent.is_dir():
+        return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(sidecar, flags, 0o600)
+    except OSError:
+        return
+    try:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_size + len(digest) <= MAX_RESTORED_DIGESTS * len(digest):
+            os.write(fd, digest)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    with suppress(OSError):
+        sidecar.chmod(0o600)
+
+
+def authenticate_proxy_authorization(state_dir: Path, header: str | None) -> tuple[str, bytes] | None:
+    """Validate Proxy-Authorization Basic credentials and return ``(scope_id, restore_key)``."""
+    from agent_dlp.hooks.session_proof import derive_restore_key
+
     parsed = _parse_basic_auth(header)
     if parsed is None:
         return None
@@ -556,9 +654,20 @@ def verify_proxy_authorization(state_dir: Path, header: str | None) -> str | Non
     actual_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     if not hmac.compare_digest(actual_hash, str(data["token_hash"])):
         return None
-    status = check_owner_liveness(int(data["pid"]), float(data["created"]))
+    raw_start = data.get("start_id")
+    status = check_owner_liveness(
+        int(data["pid"]),
+        float(data["created"]),
+        start_id=raw_start if isinstance(raw_start, str) else None,
+    )
     if status == OwnerStatus.ALIVE:
-        return scope_id
+        return scope_id, derive_restore_key(token)
     if status == OwnerStatus.DEAD:
         delete_session(state_dir, scope_id)
     return None
+
+
+def verify_proxy_authorization(state_dir: Path, header: str | None) -> str | None:
+    """Validate Proxy-Authorization Basic credentials and owner liveness against the registry."""
+    authed = authenticate_proxy_authorization(state_dir, header)
+    return authed[0] if authed is not None else None

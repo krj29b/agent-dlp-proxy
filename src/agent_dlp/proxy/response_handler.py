@@ -62,10 +62,13 @@ def restoration_snapshot(
 
 
 def _restore_chunk_array(
-    chunks: list[object], mapping: dict[str, str], expected_missing: frozenset[str],
+    chunks: list[object],
+    mapping: dict[str, str],
+    expected_missing: frozenset[str],
+    on_restore: Callable[[str], None] | None = None,
 ) -> tuple[bytes, Restoration]:
     """Restore a streamed JSON array, joining placeholders that are split between its chunks."""
-    stream = SSE(mapping, protocol=StreamProtocol.GEMINI, expected_missing=expected_missing)
+    stream = SSE(mapping, protocol=StreamProtocol.GEMINI, expected_missing=expected_missing, on_restore=on_restore)
     frames = stream.transform(b"".join(b"data: " + dump(chunk) + b"\n\n" for chunk in chunks), final=True)
     if stream.limit_exceeded:
         raise OutputLimit("buffered chunk array limit")
@@ -84,6 +87,7 @@ def restore_response_body(
     max_key_len: int | None = None,
     protocol: StreamProtocol = StreamProtocol.GENERIC,
     expected_missing: frozenset[str] = frozenset(),
+    on_restore: Callable[[str], None] | None = None,
 ) -> tuple[bytes, Restoration]:
     """Decode and restore placeholders in a buffered JSON or SSE response body."""
     body = decode_body(raw, encoding, max_body=MAX_BODY)
@@ -95,6 +99,7 @@ def restore_response_body(
             sorted_keys=sorted_keys,
             max_key_len=max_key_len,
             expected_missing=expected_missing,
+            on_restore=on_restore,
         )
         restored = stream.transform(body, final=True)
         if stream.limit_exceeded:
@@ -102,10 +107,10 @@ def restore_response_body(
         if stream.failed:
             raise MalformedStream(stream.failure_code)
         return restored, Restoration.from_stream(stream)
-    count = ReplacementCount(expected_missing=expected_missing)
+    count = ReplacementCount(expected_missing=expected_missing, on_restore=on_restore)
     parsed = json.loads(body)
     if has_gemini_chunks(parsed):
-        return _restore_chunk_array(parsed, mapping, expected_missing)
+        return _restore_chunk_array(parsed, mapping, expected_missing, on_restore=on_restore)
     with output_budget(MAX_RESTORED_BYTES):
         usage = extract_usage(parsed)
         restored = dump(restore_json(parsed, mapping, count=count))
@@ -197,6 +202,7 @@ def attach_sse_stream(
     scope: str | None,
     protocol: StreamProtocol,
     is_scope_live: Callable[[], bool],
+    on_restore: Callable[[str], None] | None = None,
 ) -> int | None:
     """Attach a budgeted ``SSEStream`` to ``response``, returning reserved snapshot bytes or None."""
     if not is_scope_live():
@@ -220,6 +226,7 @@ def attach_sse_stream(
             sorted_keys=sorted_keys,
             max_key_len=max_key_len,
             expected_missing=frozenset(lost),
+            on_restore=on_restore,
         ),
         is_scope_live,
     )
@@ -237,6 +244,7 @@ async def restore_buffered(
     expected_missing: frozenset[str],
     *,
     is_scope_live: Callable[[], bool],
+    on_restore: Callable[[str], None] | None = None,
 ) -> Restoration:
     """Restore a buffered response body inline or on a worker thread, preserving cleanup on cancel."""
     encoding = message_encoding(response)
@@ -254,6 +262,7 @@ async def restore_buffered(
                 max_key_len,
                 protocol,
                 expected_missing,
+                on_restore,
             )
         )
         try:
@@ -278,6 +287,7 @@ async def restore_buffered(
             max_key_len,
             protocol,
             expected_missing,
+            on_restore,
         )
     if not is_scope_live():
         raise ValueError("session revoked")
@@ -295,6 +305,7 @@ async def restore_flow_response(
     scope: str | None,
     protocol: StreamProtocol,
     is_scope_live: Callable[[], bool],
+    on_restore: Callable[[str], None] | None = None,
 ) -> Restoration:
     """Snapshot, budget, and restore a buffered response, writing a safe 502 on failure."""
     cleanup = ExitStack()
@@ -319,6 +330,7 @@ async def restore_flow_response(
             protocol,
             expected_missing,
             is_scope_live=is_scope_live,
+            on_restore=on_restore,
         )
     except (ValueError, TypeError, RecursionError) as exc:
         LOG.warning("DLP response restoration failed")

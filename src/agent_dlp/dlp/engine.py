@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from agent_dlp.dlp.embedded import (
     EmbeddedJsonBudget,
+    find_json_fences,
     looks_like_json_container,
     transform_embedded_json,
     transform_fenced_json,
@@ -170,6 +171,7 @@ class RequestScanTelemetry:
     encoded_detections: int = 0
     encoded_scan_skipped: int = 0
     normalized_detections: int = 0
+    embedded_json_skipped: int = 0
 
 
 def _utf8_len(text: str) -> int:
@@ -279,6 +281,7 @@ class SessionVault:
         self._peak_bytes = 0
         self._snapshot_cache: tuple[dict[str, str], tuple[str, ...], int] | None = None
         self._secret_cache: tuple[str, ...] | None = None
+        self._known_cache: KnownSecrets | None = None
         self._minted_total = 0
         self._reused_total = 0
         self._evictions_total = 0
@@ -402,6 +405,7 @@ class SessionVault:
     def _invalidate(self) -> None:
         self._snapshot_cache = None
         self._secret_cache = None
+        self._known_cache = None
 
     def secret_values(self) -> tuple[str, ...]:
         """Return the committed credentials that are distinctive enough to match without context."""
@@ -412,6 +416,18 @@ class SessionVault:
                     if kind == "SECRET" and is_distinctive(original)
                 )
             return self._secret_cache
+
+    def known_secrets(self) -> KnownSecrets:
+        """Return a cached KnownSecrets matcher bound to this vault's committed secrets."""
+        with self._lock:
+            if self._known_cache is None:
+                if self._secret_cache is None:
+                    self._secret_cache = tuple(
+                        original for kind, original in self._by_placeholder.values()
+                        if kind == "SECRET" and is_distinctive(original)
+                    )
+                self._known_cache = KnownSecrets(self._secret_cache)
+            return self._known_cache
 
     def _ensure_cache(self) -> tuple[dict[str, str], tuple[str, ...], int]:
         if self._snapshot_cache is None:
@@ -681,7 +697,9 @@ class _RequestMasker:
         self._by_value: dict[tuple[str, str], str] = {}
         self._reverse: dict[str, tuple[str, str]] = {}
         self._bytes = 0
-        self._known = KnownSecrets(vault.secret_values())
+        self._initial_secrets: frozenset[str] = frozenset(vault.secret_values())
+        self._vault_known = vault.known_secrets()
+        self._new_known = KnownSecrets(())
 
     def mask(self, kind: str, value: str) -> str:
         """Return the placeholder for ``value``, always storing the raw unescaped logical value."""
@@ -703,13 +721,52 @@ class _RequestMasker:
         self._reverse[placeholder] = key
         self.mapping[placeholder] = original
         self._bytes += pair_size
-        if kind == "SECRET":
-            self._known.add(original)
+        if kind == "SECRET" and original not in self._initial_secrets:
+            self._new_known.add(original)
         return placeholder
 
-    def add_known(self, text: str, spans: list[Span]) -> list[Span]:
+    def has_new_known(self) -> bool:
+        """Return True if this request discovered at least one distinctive secret not already in the vault."""
+        return self._new_known.count > 0
+
+    def find_new_known(self, text: str) -> list[Span]:
+        """Return spans for secrets newly discovered during Pass 1 of this request."""
+        return self._new_known.find(text)
+
+    def mask_known_span(self, text: str, span: Span) -> str:
+        """Mask a span matched by ``_new_known`` using its canonical raw secret value."""
+        return self.mask("SECRET", self._new_known.canonical(text[span.start:span.end]))
+
+    def apply_new_known_plain(self, text: str) -> str:
+        """Mask newly discovered secrets in plain ``text`` while preserving existing placeholders."""
+        known = self._new_known.find(text)
+        if not known:
+            return text
+        literals = (
+            [Span(m.start(), m.end(), "LITERAL", PRIO_LITERAL, 1.0) for m in TOKEN.finditer(text)]
+            if "[REDACTED_" in text
+            else []
+        )
+        merged = merge_known(literals, known)
+        targets = [span for span in merged if span.kind != "LITERAL"]
+        if not targets:
+            return text
+        parts: list[str] = []
+        cursor = 0
+        for span in targets:
+            parts.append(text[cursor:span.start])
+            parts.append(self.mask_known_span(text, span))
+            cursor = span.end
+        parts.append(text[cursor:])
+        return "".join(parts)
+
+    def add_known(self, text: str, spans: list[Span], *, digest: bytes | None = None) -> list[Span]:
         """Add spans for credentials that this session has already masked elsewhere."""
-        known = self._known.find(text)
+        known = self._vault_known.find_cached(text, digest=digest)
+        if self._new_known.count:
+            extra = self._new_known.find(text)
+            if extra:
+                known = known + extra
         return merge_known(spans, known) if known else spans
 
     def mask_span(self, text: str, span: Span) -> str:
@@ -1239,12 +1296,14 @@ class Scanner:
         normalized_count: int,
         encoded_count: int,
         encoded_budget: EncodedScanBudget | None,
+        embedded_budget: EmbeddedJsonBudget | None = None,
     ) -> None:
         if telemetry is None:
             return
         telemetry.normalized_detections = normalized_count
         telemetry.encoded_detections = encoded_count
         telemetry.encoded_scan_skipped = encoded_budget.skipped if encoded_budget is not None else 0
+        telemetry.embedded_json_skipped = embedded_budget.skipped if embedded_budget is not None else 0
 
     def _commit_if_requested(self, vault: SessionVault, mapping: Mapping[str, str], *, commit: bool, scope: str | None) -> None:
         if commit and scope:
@@ -1336,6 +1395,67 @@ class Scanner:
                 return fenced, False
         return None, depth == 0 and not is_json and not has_fence
 
+    @staticmethod
+    def _count_payload_json_fences(payload: Any) -> int:
+        """Iteratively count fenced JSON blocks across ``payload`` strings so newest blocks take priority."""
+        total = 0
+        stack: list[Any] = [payload]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, str):
+                if "```" in node:
+                    total += len(find_json_fences(node))
+            elif isinstance(node, dict):
+                stack.extend(node.values())
+            elif isinstance(node, list):
+                stack.extend(node)
+        return total
+
+    @classmethod
+    def _backfill_string(
+        cls, text: str, masker: _RequestMasker, budget: EmbeddedJsonBudget, depth: int = 0,
+    ) -> str:
+        if not text or not masker.find_new_known(text):
+            return text
+        if depth < budget.max_depth:
+            if looks_like_json_container(text):
+                embedded = transform_embedded_json(
+                    text,
+                    depth=depth,
+                    budget=budget,
+                    transform_value=lambda val, _k, d: cls._backfill_string(val, masker, budget, d),
+                    scan_raw=masker.find_new_known,
+                    mask_span=masker.mask_known_span,
+                )
+                if embedded is not None:
+                    return embedded
+            if "```" in text:
+                fenced = transform_fenced_json(
+                    text,
+                    depth=depth,
+                    budget=budget,
+                    transform_value=lambda val, _k, d: cls._backfill_string(val, masker, budget, d),
+                    scan_raw=masker.find_new_known,
+                    mask_span=masker.mask_known_span,
+                    fallback_text=masker.apply_new_known_plain,
+                )
+                if fenced is not None:
+                    return fenced
+        return masker.apply_new_known_plain(text)
+
+    @classmethod
+    def _backfill_new_known(cls, sanitized: Any, masker: _RequestMasker) -> Any:
+        """Second-pass backfill masking secrets discovered later in the same request."""
+        budget = EmbeddedJsonBudget()
+
+        def backfill(text: str, _key: str) -> str:
+            return cls._backfill_string(text, masker, budget)
+
+        def backfill_opaque(text: str, key: str) -> str:
+            return cls._backfill_string(text, masker, budget) if key == "thinking" else text
+
+        return _walk(sanitized, backfill, "root", None, backfill_opaque)
+
     def sanitize(
         self,
         payload: Any,
@@ -1356,6 +1476,11 @@ class Scanner:
         )
         normalization_budget = NormalizationBudget() if self.policy.scan_normalized_values else None
         embedded_budget = EmbeddedJsonBudget()
+        total_fences = self._count_payload_json_fences(payload)
+        if total_fences > embedded_budget.max_blocks:
+            excess = total_fences - embedded_budget.max_blocks
+            embedded_budget.skip_initial_blocks = excess
+            embedded_budget.skipped += excess
         encoded_budget = (
             EncodedScanBudget(max_encoded_bytes=self.max_original_bytes)
             if self.policy.scan_encoded_values
@@ -1391,7 +1516,9 @@ class Scanner:
                 plain_only=plain_only,
             )
             self._raise_if_blocked(spans)
-            return masker.apply(text, spans if skip_encoded else masker.add_known(text, spans))
+            return masker.apply(
+                text, spans if skip_encoded else masker.add_known(text, spans, digest=precomputed_digest),
+            )
 
         def scan_raw(raw_json: str) -> list[Span]:
             spans = self._resolve_cached(
@@ -1423,7 +1550,7 @@ class Scanner:
                 cached_spans = self._lookup_plain_cached(digest)
                 if cached_spans is not None:
                     self._raise_if_blocked(cached_spans)
-                    return masker.apply(text, masker.add_known(text, cached_spans))
+                    return masker.apply(text, masker.add_known(text, cached_spans, digest=digest))
             plain_only = False
             if not skip_encoded:
                 nested, plain_only = self._sanitize_embedded_text(
@@ -1451,9 +1578,13 @@ class Scanner:
                 sanitize_opaque,
                 on_dict,
             )
+            if masker.has_new_known():
+                sanitized = self._backfill_new_known(sanitized, masker)
         except Exception:
             masker.mapping.clear()
             raise
-        self._record_sanitize_telemetry(telemetry, len(masker.normalized), len(masker.encoded), encoded_budget)
+        self._record_sanitize_telemetry(
+            telemetry, len(masker.normalized), len(masker.encoded), encoded_budget, embedded_budget,
+        )
         self._commit_if_requested(vault, masker.mapping, commit=commit, scope=scope)
         return sanitized, masker.mapping

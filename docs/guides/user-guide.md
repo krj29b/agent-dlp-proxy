@@ -78,7 +78,7 @@ declaration preserves any earlier template. The `agents` array in
 
 ## Using runtime hooks
 
-To add local pre-prompt and pre-tool checks without running the proxy or installing a CA, install opt-in runtime hooks for supported clients (`claude-code`, `codex`, `cursor`, `gemini-cli`, `opencode`):
+To add local pre-prompt, pre-tool, and post-tool checks without running the proxy or installing a CA, install opt-in runtime hooks for supported clients (`claude-code`, `codex`, `cursor`, `gemini-cli`; OpenCode has no native JSON hook loader and should be used with `agent-dlp run opencode`):
 
 ```bash
 agent-dlp hooks install --runtime claude-code --mode enforce --dry-run
@@ -88,7 +88,7 @@ agent-dlp hooks status
 agent-dlp hooks uninstall --runtime claude-code
 ```
 
-Use `--mode monitor` to observe findings without blocking, `--mode enforce` to deny sensitive prompts, restricted paths, and sensitive tool arguments, or `--mode strict` on runtimes that support verified crash/timeout fail-closed blocking (`claude-code` only; `codex` and candidate runtimes refuse `strict`). Native hooks apply irreversible checks and never share the proxy's `SessionVault` restoration mappings; they can be used standalone or layered alongside `agent-dlp run`. See the [CLI hook reference](../reference/cli.md#agent-native-runtime-hooks) and [hook adapter compatibility](../reference/compatibility-policy.md#runtime-hook-adapters).
+Use `--mode monitor` to observe findings without blocking, `--mode enforce` to deny sensitive prompts, restricted paths, and sensitive tool arguments, or `--mode strict` on runtimes that support verified crash/timeout fail-closed blocking (`claude-code` only; `codex` and candidate runtimes refuse `strict`). Native hooks apply irreversible checks and never share raw secrets or `SessionVault` mappings on disk; when layered alongside a verified active `agent-dlp run` session, local file-write tools allow proxy-restored values verified by session HMAC proof while still denying new secrets, shell/MCP exfiltration, restricted paths, and hard blocks. See the [CLI hook reference](../reference/cli.md#agent-native-runtime-hooks) and [hook adapter compatibility](../reference/compatibility-policy.md#runtime-hook-adapters).
 
 ## Using the proxy with other clients
 

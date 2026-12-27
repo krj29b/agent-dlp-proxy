@@ -32,14 +32,31 @@ def check_directory(path: Path) -> None:
             raise ValueError(f"Expected a directory at {parent}")
 
 
-def matches(path: Path, expected: bytes) -> bool:
+def _accepted_templates(path: Path, expected: bytes) -> tuple[bytes, ...]:
+    """Return current and previous-release exact templates owned by this checkout."""
+    if path.suffix != ".cmd":
+        return (expected,)
+    legacy = expected.replace(b'" -P -m agent_dlp', b'" -m agent_dlp', 1)
+    return (expected, legacy) if legacy != expected else (expected,)
+
+
+def _read_regular(path: Path, max_size: int) -> bytes | None:
     info = metadata(path)
     if info is None:
-        return False
-    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == len(expected):
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= max_size:
         with path.open("rb") as stream:
-            if stream.read(len(expected) + 1) == expected:
-                return True
+            return stream.read(max_size + 1)
+    raise ValueError(f"Modified or unowned file at {path}")
+
+
+def matches(path: Path, expected: bytes) -> bool:
+    accepted = _accepted_templates(path, expected)
+    actual = _read_regular(path, max(len(item) for item in accepted))
+    if actual is None:
+        return False
+    if actual in accepted:
+        return True
     raise ValueError(f"Modified or unowned file at {path}")
 
 
@@ -87,7 +104,10 @@ def wrappers(folder: Path) -> dict[Path, bytes]:
 def install(folder: Path, files: dict[Path, bytes]) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     for path, data in files.items():
-        if not matches(path, data):
+        if matches(path, data):
+            if path.read_bytes() != data:
+                path.write_bytes(data)
+        else:
             with path.open("xb") as stream:
                 stream.write(data)
         if path.suffix != ".cmd":

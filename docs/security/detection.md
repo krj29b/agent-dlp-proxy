@@ -50,10 +50,10 @@ python -m tests.test_dlp --case CodeFirstScannerTests.test_identifier_profile_tr
 - Anthropic signs thinking text, and the client has to send it back unchanged. The proxy therefore leaves placeholders in thinking text visible to the client. In a signed thinking block on a later request it masks only credentials, and `[block_terms]` still apply.
 - A distinctive credential (at least 8 characters with a digit or mixed symbols, or at least 16 characters) that the session has already masked is masked again wherever it appears, for example when the agent repeats a restored password in a command. Short values and ordinary words are matched only by context.
 - A private key without its `END` line, such as truncated tool output, is masked up to the last key line. Without its `BEGIN` line it is masked from the first key line.
-- `token`, `pwd` and `credentials` often hold harmless values. A value under these names, in a cookie, in a sentence such as "the password is …" or in a Markdown table is masked only if it mixes letters and digits like a generated password.
+- `token`, `pwd`, `credentials`, `pass` and `auth` often hold harmless values. A value under these names, in a cookie, in a sentence such as "the password is …" or in a Markdown table is masked only if it mixes letters and digits like a generated password.
 - Terminal colour codes count as spaces, so a coloured value is detected like a plain one.
 - The [leak corpus](../development/leak-corpus.md) lists the formats that are tested and the known gaps.
-- A credential inside JSON text is stored in its escaped form so that a restored file stays valid JSON. If the agent reuses that placeholder outside JSON, a value that contains quotes or backslashes appears escaped.
+- Vault mappings store raw unescaped logical values; both buffered JSON restoration and streamed tool-argument restoration track JSON string nesting depth and escape each restored value once per level so restored JSON files remain valid JSON while reusing the same placeholder in plain text stays unescaped.
 - The [provider protocol compatibility matrix](../qualification/protocol-compatibility.md) lists tested routes, stream contracts, modes, and verification limits.
 - Default mode relies on deterministic secret patterns, validated structured PII, and local policy rules. Share only the data the agent may need for the task. For controls against deliberate exfiltration (egress filtering, isolation, canary tokens, and tool-call hooks), see [Hardening against deliberate exfiltration](hardening.md).
 

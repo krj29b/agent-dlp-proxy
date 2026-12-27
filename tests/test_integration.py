@@ -154,7 +154,8 @@ class IntegrationDLP(DLP):
             marker = self.config.state_dir / "mitmdump.log"
             marker.write_text(self.config.mode.proxy_ready_message, encoding="utf-8")
 
-    def server_connect(self, data: ServerConnectionHookData) -> None:  # unref: ignore[unused-method]
+    def server_connect(self, data: ServerConnectionHookData) -> None:
+        super().server_connect(data)
         target = data.server.address
         if self.config.mode == Mode.DLP_ONLY and target and target[0] in self.routes.hosts() and target[1] == 443:
             # Keep the original TLS server name and Host while routing the test socket locally.
@@ -1672,7 +1673,7 @@ class FullStackTests(unittest.TestCase):
                 )
                 return base
 
-            def build_commands(cfg: RuntimeConfig) -> list[tuple[str, int, list[str]]]:
+            def build_commands(cfg: RuntimeConfig, *_args: object, **_kwargs: object) -> list[tuple[str, int, list[str]]]:
                 commands = orig_service_cmds(cfg)
                 for name, _port, cmd in commands:
                     if name == "mitmdump":

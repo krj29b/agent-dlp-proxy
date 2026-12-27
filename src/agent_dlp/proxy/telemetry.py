@@ -242,6 +242,7 @@ class DLPStats:
             "normalization_incomplete": 0,
             "encoded_detections": 0,
             "encoded_scan_skipped": 0,
+            "embedded_json_skipped": 0,
             "by_kind": {},
             "by_endpoint": {},
             "vault": {},
@@ -279,6 +280,7 @@ class DLPStats:
         normalized_detections: int = 0,
         encoded_detections: int = 0,
         encoded_scan_skipped: int = 0,
+        embedded_json_skipped: int = 0,
     ) -> None:
         counts = count_redactions(mapping)
         total = sum(counts.values())
@@ -286,6 +288,7 @@ class DLPStats:
         self.data["normalized_detections"] += normalized_detections
         self.data["encoded_detections"] = self.data.get("encoded_detections", 0) + encoded_detections
         self.data["encoded_scan_skipped"] = self.data.get("encoded_scan_skipped", 0) + encoded_scan_skipped
+        self.data["embedded_json_skipped"] = self.data.get("embedded_json_skipped", 0) + embedded_json_skipped
         self._apply_endpoint(endpoint, total)
         if client_http:
             versions: dict[str, int] = self.data.setdefault("transport", _empty_transport())["client_http"]
@@ -503,6 +506,7 @@ class DLPStats:
         normalized_detections: int = 0,
         encoded_detections: int = 0,
         encoded_scan_skipped: int = 0,
+        embedded_json_skipped: int = 0,
     ) -> None:
         """Record a sanitized request synchronously and flush pending telemetry."""
         with self.lock:
@@ -513,6 +517,7 @@ class DLPStats:
                 normalized_detections=normalized_detections,
                 encoded_detections=encoded_detections,
                 encoded_scan_skipped=encoded_scan_skipped,
+                embedded_json_skipped=embedded_json_skipped,
             )
             staged = self._stage_snapshot()
         if staged:
@@ -527,6 +532,7 @@ class DLPStats:
         normalized_detections: int = 0,
         encoded_detections: int = 0,
         encoded_scan_skipped: int = 0,
+        embedded_json_skipped: int = 0,
     ) -> None:
         """Record a sanitized request and flush pending telemetry asynchronously."""
         with self.lock:
@@ -537,6 +543,7 @@ class DLPStats:
                 normalized_detections=normalized_detections,
                 encoded_detections=encoded_detections,
                 encoded_scan_skipped=encoded_scan_skipped,
+                embedded_json_skipped=embedded_json_skipped,
             )
             staged = self._stage_snapshot()
         if staged:

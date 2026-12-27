@@ -285,6 +285,7 @@ def _project_policy_and_encoded(data: dict[str, Any], out: dict[str, Any]) -> No
             out["policy"]["media_images"] = media_images
     _project_optional_ints(data, out, ("encoded_detections", "encoded_scan_skipped"))
     _project_optional_ints(data, out, ("normalized_detections", "normalization_incomplete"))
+    _project_optional_ints(data, out, ("embedded_json_skipped",))
 
 
 def _apply_budget_extensions(data: dict[str, Any], out: dict[str, Any]) -> None:

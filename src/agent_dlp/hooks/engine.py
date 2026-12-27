@@ -12,6 +12,7 @@ from typing import Any, BinaryIO, Literal
 from agent_dlp.dlp.normalization import NormalizationBudget
 from agent_dlp.dlp.engine import Scanner
 from agent_dlp.dlp.local import UnsupportedInputError, read_bounded_stdin
+from agent_dlp.hooks.session_proof import ActiveProxySession, load_restored_digests, restored_digest
 from agent_dlp.hooks.types import (
     HOOK_SCHEMA_VERSION,
     MAX_DIAGNOSTIC_BYTES,
@@ -31,6 +32,9 @@ from agent_dlp.hooks.types import (
 
 _SAFE_PATH_BASENAMES = frozenset({
     "ca-bundle.pem",
+    "cacert.pem",
+    "ca-certificates.pem",
+    "roots.pem",
     ".env.example",
     ".env.sample",
     ".env.template",
@@ -45,12 +49,41 @@ _RESTRICTED_BASENAMES = frozenset({
     "id_ed25519",
     "id_ecdsa",
     "id_dsa",
+    "id_ecdsa_sk",
+    "id_ed25519_sk",
     ".npmrc",
     ".pypirc",
     ".netrc",
+    "_netrc",
+    ".pgpass",
+    ".git-credentials",
+    "application_default_credentials.json",
 })
-_RESTRICTED_SUFFIXES = (".key", ".p12", ".pfx")
-_RESTRICTED_DIR_SEGMENTS = frozenset({".mitmproxy", ".ssh", ".gnupg"})
+_RESTRICTED_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".ppk", ".jks", ".keystore", ".kdbx")
+_RESTRICTED_DIR_SEGMENTS = frozenset({".mitmproxy", ".ssh", ".gnupg", ".kube"})
+_RESTRICTED_SEGMENT_PAIRS = frozenset({
+    (".aws", "credentials"),
+    (".docker", "config.json"),
+    ("gcloud", "application_default_credentials.json"),
+    ("gcloud", "credentials.db"),
+    ("gcloud", "access_tokens.db"),
+    ("gh", "hosts.yml"),
+    (".azure", "accesstokens.json"),
+    (".azure", "msal_token_cache.json"),
+})
+_LOCAL_WRITE_TOOLS = frozenset({
+    "write",
+    "edit",
+    "multiedit",
+    "notebookedit",
+    "writefile",
+    "replace",
+    "editfile",
+    "createfile",
+    "applypatch",
+    "patch",
+    "strreplaceeditor",
+})
 _DURATION_BUCKET_BOUNDS = (
     (5.0, "le_5ms"),
     (25.0, "le_25ms"),
@@ -110,10 +143,10 @@ def parse_event_bytes(
 
 
 def _has_restricted_segment(segments: list[str]) -> bool:
-    """Return True if path segments include sensitive credential directories."""
+    """Return True if path segments include sensitive credential directories or files."""
     if any(seg in _RESTRICTED_DIR_SEGMENTS for seg in segments):
         return True
-    return any(segments[i] == ".aws" and segments[i + 1] == "credentials" for i in range(len(segments) - 1))
+    return any((segments[i], segments[i + 1]) in _RESTRICTED_SEGMENT_PAIRS for i in range(len(segments) - 1))
 
 
 def _is_restricted_basename(basename: str) -> bool:
@@ -172,17 +205,74 @@ def evaluate_error(
     )
 
 
-def _reported_categories(event: NormalizedEvent, categories: tuple[str, ...]) -> tuple[str, ...]:
+def _is_local_write_tool(tool_name: str) -> bool:
+    normalized = tool_name.lower().replace("_", "").replace("-", "").replace(" ", "")
+    return normalized in _LOCAL_WRITE_TOOLS
+
+
+def _is_http_url(text: str) -> bool:
+    return text.lstrip().lower().startswith(("http://", "https://"))
+
+
+def _all_secret_fields_restored(
+    event: NormalizedEvent, session: ActiveProxySession, digests: frozenset[bytes],
+) -> bool:
+    if not event.secret_field_values or not digests:
+        return False
+    return all(restored_digest(session.restore_key, val) in digests for val in event.secret_field_values)
+
+
+def _reported_categories(
+    event: NormalizedEvent,
+    categories: tuple[str, ...],
+    *,
+    exempt_secret_fields: bool = False,
+) -> tuple[str, ...]:
     """Add credentials found by argument name and drop home-folder names from local tool calls."""
     found = set(categories)
-    if event.has_secret_field:
+    if event.has_secret_field and not exempt_secret_fields:
         found.add("SECRET")
-    if event.event == EventKind.PRE_TOOL_USE:
+    if event.event in (EventKind.PRE_TOOL_USE, EventKind.POST_TOOL_USE):
         found.discard("USERNAME")
     return tuple(sorted(found))
 
 
-def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[tuple[str, ...], ReasonCode | None]:
+def _scan_one_text(
+    scanner: Scanner,
+    text: str,
+    budget: NormalizationBudget,
+    *,
+    restore_key: bytes | None,
+    restored_digests: frozenset[bytes],
+    categories: set[str],
+) -> tuple[bool, bool]:
+    """Scan one extracted text value and return ``(saw_policy_block, saw_media_block)``."""
+    saw_policy = False
+    saw_media = False
+    check_restored = restore_key is not None and bool(restored_digests) and not _is_http_url(text)
+    for span in scanner.detect_text(text, normalization_budget=budget):
+        if span.action == "block":
+            categories.add(span.kind)
+            saw_media = saw_media or span.kind == "IMAGE_MEDIA"
+            saw_policy = saw_policy or span.kind != "IMAGE_MEDIA"
+            continue
+        if (
+            check_restored
+            and restore_key is not None
+            and restored_digest(restore_key, text[span.start:span.end]) in restored_digests
+        ):
+            continue
+        categories.add(span.kind)
+    return saw_policy, saw_media
+
+
+def _scan_texts(
+    scanner: Scanner,
+    texts: tuple[str, ...],
+    *,
+    restore_key: bytes | None = None,
+    restored_digests: frozenset[bytes] = frozenset(),
+) -> tuple[tuple[str, ...], ReasonCode | None]:
     """Scan extracted text fields and return unique categories plus any hard-block reason."""
     categories: set[str] = set()
     saw_policy_block = False
@@ -191,13 +281,12 @@ def _scan_texts(scanner: Scanner, texts: tuple[str, ...]) -> tuple[tuple[str, ..
     for text in texts:
         if not text:
             continue
-        for span in scanner.detect_text(text, normalization_budget=budget):
-            categories.add(span.kind)
-            if span.action == "block":
-                if span.kind == "IMAGE_MEDIA":
-                    saw_media_block = True
-                else:
-                    saw_policy_block = True
+        policy_hit, media_hit = _scan_one_text(
+            scanner, text, budget,
+            restore_key=restore_key, restored_digests=restored_digests, categories=categories,
+        )
+        saw_policy_block = saw_policy_block or policy_hit
+        saw_media_block = saw_media_block or media_hit
     block_reason = (
         ReasonCode.POLICY_BLOCKED if saw_policy_block
         else (ReasonCode.MEDIA_BLOCKED if saw_media_block else None)
@@ -249,12 +338,48 @@ def _restricted_path_decision(
     )
 
 
+def _proxy_write_context(
+    event: NormalizedEvent, proxy_session: ActiveProxySession | None,
+) -> tuple[ActiveProxySession | None, frozenset[bytes]]:
+    """Return ``(session, restored_digests)`` when ``event`` is a local write under a verified proxy."""
+    if proxy_session is None or event.event != EventKind.PRE_TOOL_USE or not _is_local_write_tool(event.tool_name):
+        return None, frozenset()
+    return proxy_session, load_restored_digests(proxy_session)
+
+
+def _resolve_finding_decision(
+    cap: EventCapability,
+    event: NormalizedEvent,
+    categories: tuple[str, ...],
+    block_reason: ReasonCode | None,
+    *,
+    mode: HookMode,
+    proxy_session: ActiveProxySession | None,
+) -> NormalizedDecision:
+    """Build the final ``NormalizedDecision`` from scanned ``categories`` and ``block_reason``."""
+    if not categories:
+        return NormalizedDecision(
+            HOOK_SCHEMA_VERSION, "completed", DecisionKind.ALLOW, "allow", mode, ReasonCode.NONE, (), cap.coverage,
+        )
+    decision_kind = DecisionKind.DENY if block_reason is not None else DecisionKind.REDACT
+    reason_code = block_reason if block_reason is not None else ReasonCode.SENSITIVE_CONTENT
+    if proxy_session is not None and event.event == EventKind.POST_TOOL_USE and block_reason is None:
+        # Under an active protected proxy session, allow redactable tool outputs through so the proxy masks them.
+        action: Literal["allow", "deny", "withhold"] = "allow"
+    else:
+        action = _finding_action(event, can_block=cap.can_block, mode=mode)
+    return NormalizedDecision(
+        HOOK_SCHEMA_VERSION, "completed", decision_kind, action, mode, reason_code, categories, cap.coverage,
+    )
+
+
 def evaluate_event(
     scanner: Scanner,
     adapter: HookAdapter,
     event: NormalizedEvent,
     *,
     mode: HookMode,
+    proxy_session: ActiveProxySession | None = None,
 ) -> NormalizedDecision:
     """Evaluate a normalized hook event using the shared scanner and restricted-path policy."""
     cap, preflight = _preflight_decision(adapter, event, mode=mode)
@@ -262,26 +387,20 @@ def evaluate_event(
         return preflight or evaluate_error(adapter, event, mode=mode, reason_code=ReasonCode.UNSUPPORTED_EVENT)
     if (blocked := _restricted_path_decision(cap, event, mode=mode)) is not None:
         return blocked
+    write_session, restored_digests = _proxy_write_context(event, proxy_session)
     try:
-        categories, block_reason = _scan_texts(scanner, event.texts)
+        categories, block_reason = _scan_texts(
+            scanner,
+            event.texts,
+            restore_key=write_session.restore_key if write_session is not None else None,
+            restored_digests=restored_digests,
+        )
     except Exception:
         return evaluate_error(adapter, event, mode=mode, reason_code=ReasonCode.SCANNER_ERROR)
-    categories = _reported_categories(event, categories)
-    if not categories:
-        return NormalizedDecision(
-            HOOK_SCHEMA_VERSION, "completed", DecisionKind.ALLOW, "allow", mode, ReasonCode.NONE, (), cap.coverage,
-        )
-    decision_kind = DecisionKind.DENY if block_reason is not None else DecisionKind.REDACT
-    reason_code = block_reason if block_reason is not None else ReasonCode.SENSITIVE_CONTENT
-    return NormalizedDecision(
-        HOOK_SCHEMA_VERSION,
-        "completed",
-        decision_kind,
-        _finding_action(event, can_block=cap.can_block, mode=mode),
-        mode,
-        reason_code,
-        categories,
-        cap.coverage,
+    exempt_fields = write_session is not None and _all_secret_fields_restored(event, write_session, restored_digests)
+    reported = _reported_categories(event, categories, exempt_secret_fields=exempt_fields)
+    return _resolve_finding_decision(
+        cap, event, reported, block_reason, mode=mode, proxy_session=proxy_session,
     )
 
 
@@ -416,6 +535,7 @@ def execute_hook_stream(
     mode: HookMode,
     policy_error: bool = False,
     metrics_file: Path | None = None,
+    proxy_session: ActiveProxySession | None = None,
 ) -> tuple[NormalizedDecision, WireResponse]:
     """Read, validate, evaluate, and format one runtime hook event from ``stream``."""
     started = time.monotonic()
@@ -433,7 +553,7 @@ def execute_hook_stream(
     elif event is None:
         decision = evaluate_error(adapter, None, mode=mode, reason_code=input_error)
     else:
-        decision = evaluate_event(scanner, adapter, event, mode=mode)
+        decision = evaluate_event(scanner, adapter, event, mode=mode, proxy_session=proxy_session)
     if metrics_file is not None:
         elapsed_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         try:

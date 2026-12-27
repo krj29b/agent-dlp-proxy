@@ -369,7 +369,7 @@ class RouteRegistryTests(unittest.TestCase):
             (root / "ca-bundle.pem").touch()
             with (patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
                   patch.object(agent_dlp, "_agent_command", return_value=["custom-cli"]),
-                  patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
+                  patch.object(agent_dlp.subprocess, "Popen", return_value=Mock(wait=Mock(return_value=0))) as launch):
                 status = agent_dlp.main(["--routes-files", str(pack), "--state-dir", str(root), "run", "custom-cli"])
                 self.assertEqual(status, 0)
                 self.assertEqual(launch.call_args.args[0], ["custom-cli"])

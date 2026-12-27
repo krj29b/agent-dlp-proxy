@@ -124,6 +124,7 @@ class _ToolStrings:
     texts: list[str] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
     has_secret_field: bool = False
+    secret_field_values: list[str] = field(default_factory=list)
 
     def add(self, value: str, *, in_path_key: bool, secret_key: str) -> None:
         """Record one string found under a path key, a credential key, or any other key."""
@@ -133,6 +134,7 @@ class _ToolStrings:
             self.texts.append(value)
         if secret_key and is_secret_value(secret_key, value) and is_credential_value(value):
             self.has_secret_field = True
+            self.secret_field_values.append(value)
 
 
 def _is_path_key(name: str) -> bool:
@@ -210,7 +212,8 @@ def _parse_standard_event(
     else:
         found = _ToolStrings()
     return NormalizedEvent(
-        runtime, kind, raw_name, tool_name, tuple(found.texts), tuple(found.paths), found.has_secret_field,
+        runtime, kind, raw_name, tool_name, tuple(found.texts), tuple(found.paths),
+        found.has_secret_field, tuple(found.secret_field_values),
     )
 
 
@@ -229,16 +232,18 @@ def build_hook_command(command_argv: Sequence[str], runtime: str, mode: HookMode
     return subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
 
 
-def _is_agent_dlp_prefix(prefix: Sequence[str]) -> bool:
+def _is_agent_dlp_prefix(prefix: Sequence[str], *, require_safe_import: bool = False) -> bool:
     """Return True if argv tokens before ``hook`` invoke the ``agent-dlp`` CLI."""
     while len(prefix) > 2 and prefix[-2] in _SELECTION_OPTIONS:
         prefix = prefix[:-2]
     if not prefix:
         return False
     tail = Path(prefix[-1]).name.lower()
-    if tail in {"agent-dlp", "agent-dlp.exe"}:
+    if len(prefix) == 1 and tail in {"agent-dlp", "agent-dlp.exe"}:
         return True
-    return len(prefix) >= 3 and prefix[-2] == "-m" and prefix[-1] == "agent_dlp"
+    if len(prefix) == 4 and tuple(prefix[1:]) == ("-P", "-m", "agent_dlp"):
+        return True
+    return not require_safe_import and len(prefix) == 3 and tuple(prefix[1:]) == ("-m", "agent_dlp")
 
 
 def split_hook_command(command: str) -> list[str]:
@@ -322,7 +327,7 @@ def _parse_selection_prefix(prefix: Sequence[str]) -> tuple[tuple[str, ...], str
                 return None
             policy_file = value
         tokens = tokens[:-2]
-    if not _is_agent_dlp_prefix(tokens):
+    if not _is_agent_dlp_prefix(tokens, require_safe_import=True):
         return None
     return tuple(tokens), config_file, policy_file
 
@@ -607,6 +612,12 @@ def _probe_case_for_event(
             {"hook_event_name": event_name, "tool_name": "mcp", "tool_input": {"query": "list items"}},
             {"hook_event_name": event_name, "tool_name": "mcp", "tool_input": {"query": f"Auth {canary}"}},
         )
+    if event_name in ("PostToolUse", "AfterTool"):
+        return (
+            event_name,
+            {"hook_event_name": event_name, "tool_name": "Bash", "tool_response": {"stdout": "git status ok"}},
+            {"hook_event_name": event_name, "tool_name": "Bash", "tool_response": {"stdout": f"Auth {canary}"}},
+        )
     if runtime == "opencode" and event_name == "tool.execute.before":
         return (
             event_name,
@@ -781,7 +792,7 @@ class ClaudeCodeAdapter:
     """Qualified Claude Code runtime hook adapter."""
 
     runtime = "claude-code"
-    _INSTALL_EVENTS = ("UserPromptSubmit", "PreToolUse")
+    _INSTALL_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
 
     def capabilities(self) -> CapabilityManifest:
         return CapabilityManifest(
@@ -844,7 +855,7 @@ class CodexAdapter:
     """Qualified Codex CLI runtime hook adapter (crash/timeout fail-closed unverified)."""
 
     runtime = "codex"
-    _INSTALL_EVENTS = ("UserPromptSubmit", "PreToolUse")
+    _INSTALL_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse")
 
     def capabilities(self) -> CapabilityManifest:
         return CapabilityManifest(
@@ -905,7 +916,7 @@ class GeminiCliAdapter:
     """Candidate Gemini CLI runtime hook adapter."""
 
     runtime = "gemini-cli"
-    _INSTALL_EVENTS = ("BeforeAgent", "BeforeTool")
+    _INSTALL_EVENTS = ("BeforeAgent", "BeforeTool", "AfterTool")
 
     def capabilities(self) -> CapabilityManifest:
         return CapabilityManifest(
@@ -1047,6 +1058,7 @@ class OpenCodeAdapter:
             min_qualified_version=None,
             crash_fail_closed="unverified",
             settings_relpath=(".config", "opencode", "agent-dlp-hooks.json"),
+            install_supported=False,
             events=(
                 EventCapability(EventKind.SESSION_START, can_block=False, coverage="lifecycle"),
                 EventCapability(EventKind.USER_PROMPT_SUBMIT, can_block=True, coverage="candidate_prompt"),

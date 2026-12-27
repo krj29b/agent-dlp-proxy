@@ -175,6 +175,8 @@ def _inspection_details(data: dict[str, Any]) -> list[str]:
         lines.append(
             f"Encoded: {data.get('encoded_detections', 0)} detections, {data.get('encoded_scan_skipped', 0)} skipped"
         )
+    if skipped := data.get("embedded_json_skipped"):
+        lines.append(f"Embedded JSON: {skipped} skipped (budget)")
     return lines
 
 

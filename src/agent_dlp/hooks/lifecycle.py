@@ -27,6 +27,7 @@ from agent_dlp.hooks.types import (
     DEFAULT_HOOK_TIMEOUT_SECONDS,
     HOOK_SCHEMA_VERSION,
     DecisionKind,
+    EventKind,
     HookAdapter,
     HookMode,
 )
@@ -49,7 +50,7 @@ def resolve_hook_command_prefix(executable: Path | None = None) -> list[str]:
         candidate = py_path.parent / name
         if candidate.is_file():
             return [str(candidate)]
-    return [str(py_path), "-m", "agent_dlp"]
+    return [str(py_path), "-P", "-m", "agent_dlp"]
 
 
 def _reject_symlink(path: Path) -> None:
@@ -178,30 +179,45 @@ def run_command_probe(
     return None
 
 
+def _probe_one_case(
+    adapter: HookAdapter,
+    scanner: Scanner,
+    benign_payload: dict[str, Any],
+    sensitive_payload: dict[str, Any],
+    canary: str,
+    *,
+    mode: HookMode,
+) -> bool:
+    """Verify one benign/sensitive readiness probe pair for ``adapter``."""
+    benign_event = adapter.parse_event(benign_payload)
+    benign_decision = evaluate_event(scanner, adapter, benign_event, mode=mode)
+    benign_wire = adapter.format_response(benign_event, benign_decision)
+    if (
+        benign_decision.decision != DecisionKind.ALLOW
+        or benign_decision.enforced_action != "allow"
+        or benign_wire.exit_code != 0
+    ):
+        return False
+    sensitive_event = adapter.parse_event(sensitive_payload)
+    expected_action = (
+        "allow" if mode == HookMode.MONITOR
+        else ("withhold" if sensitive_event.event == EventKind.POST_TOOL_USE else "deny")
+    )
+    sensitive_decision = evaluate_event(scanner, adapter, sensitive_event, mode=mode)
+    sensitive_wire = adapter.format_response(sensitive_event, sensitive_decision)
+    return (
+        sensitive_decision.decision in (DecisionKind.REDACT, DecisionKind.DENY)
+        and sensitive_decision.enforced_action == expected_action
+        and canary not in sensitive_wire.stdout
+        and canary not in sensitive_wire.stderr
+    )
+
+
 def run_readiness_probe(adapter: HookAdapter, scanner: Scanner, *, mode: HookMode) -> tuple[bool, str | None]:
     """Run synthetic benign and sensitive probes for every required registration."""
     canary = "ghp_" + ("A1b2C3d4E5f6" * 3)
-    expected_action = "allow" if mode == HookMode.MONITOR else "deny"
     for _, benign_payload, sensitive_payload in _adapter_probe_cases(adapter, canary):
-        benign_event = adapter.parse_event(benign_payload)
-        benign_decision = evaluate_event(scanner, adapter, benign_event, mode=mode)
-        benign_wire = adapter.format_response(benign_event, benign_decision)
-        if (
-            benign_decision.decision != DecisionKind.ALLOW
-            or benign_decision.enforced_action != "allow"
-            or benign_wire.exit_code != 0
-        ):
-            return False, "readiness_probe_failed"
-
-        sensitive_event = adapter.parse_event(sensitive_payload)
-        sensitive_decision = evaluate_event(scanner, adapter, sensitive_event, mode=mode)
-        sensitive_wire = adapter.format_response(sensitive_event, sensitive_decision)
-        if (
-            sensitive_decision.decision not in (DecisionKind.REDACT, DecisionKind.DENY)
-            or sensitive_decision.enforced_action != expected_action
-            or canary in sensitive_wire.stdout
-            or canary in sensitive_wire.stderr
-        ):
+        if not _probe_one_case(adapter, scanner, benign_payload, sensitive_payload, canary, mode=mode):
             return False, "readiness_probe_failed"
     return True, None
 
@@ -226,6 +242,11 @@ def install_hooks(
 ) -> dict[str, Any]:
     """Install Agent DLP runtime hooks atomically with opt-in rollback metadata."""
     manifest = adapter.capabilities()
+    if not manifest.install_supported:
+        raise HookLifecycleError(
+            f"Runtime '{adapter.runtime}' has no native JSON hook loader; automatic installation is unsupported. "
+            f"Use 'agent-dlp run {adapter.runtime}' or invoke 'agent-dlp hook {adapter.runtime}' from a custom plugin.",
+        )
     if mode == HookMode.STRICT and not manifest.supports_strict():
         raise HookLifecycleError(f"Runtime '{adapter.runtime}' does not support strict fail-closed enforcement.")
     scanner = _load_local_scanner(policy_path)
@@ -419,6 +440,18 @@ def _inspect_installed_entry(
     return ("verified" if probe else "configured"), []
 
 
+def _inspect_unsupported_runtime(adapter: HookAdapter, settings_path: Path) -> tuple[str, HookMode | None, list[str]]:
+    """Classify a runtime with no native JSON loader, flagging any legacy install as degraded."""
+    try:
+        settings = _read_json_object(settings_path)
+    except HookLifecycleError:
+        return "degraded", None, ["invalid_settings", "unsupported_runtime_install"]
+    report = _adapter_installation_report(adapter, settings)
+    if report.installed or report.issues:
+        return "degraded", report.mode, sorted({"unsupported_runtime_install", *report.issues})
+    return "unsupported", None, []
+
+
 def _inspect_one_runtime(
     adapter: HookAdapter,
     *,
@@ -433,35 +466,39 @@ def _inspect_one_runtime(
     settings_path = base_home.joinpath(*manifest.settings_relpath)
     issues: list[str] = []
     inst_mode: HookMode | None = None
-    try:
-        settings = _read_json_object(settings_path)
-    except HookLifecycleError:
-        state, issues = "degraded", ["invalid_settings"]
+    if not manifest.install_supported:
+        state, inst_mode, issues = _inspect_unsupported_runtime(adapter, settings_path)
     else:
-        report = _adapter_installation_report(adapter, settings)
-        inst_mode = report.mode
-        if report.installed:
-            state, issues = _inspect_installed_entry(
-                adapter, report,
-                scanner=scanner,
-                requested_policy_path=requested_policy_path,
-                explicit_policy=explicit_policy,
-                probe=probe,
-                base_home=base_home,
-            )
-        elif probe:
-            state, issues = _probe_unconfigured(adapter, scanner)
+        try:
+            settings = _read_json_object(settings_path)
+        except HookLifecycleError:
+            state, issues = "degraded", ["invalid_settings"]
         else:
-            state = "unconfigured"
+            report = _adapter_installation_report(adapter, settings)
+            inst_mode = report.mode
+            if report.installed:
+                state, issues = _inspect_installed_entry(
+                    adapter, report,
+                    scanner=scanner,
+                    requested_policy_path=requested_policy_path,
+                    explicit_policy=explicit_policy,
+                    probe=probe,
+                    base_home=base_home,
+                )
+            elif probe:
+                state, issues = _probe_unconfigured(adapter, scanner)
+            else:
+                state = "unconfigured"
     return {
         "runtime": adapter.runtime,
         "display_name": manifest.display_name,
         "state": state,
         "mode": inst_mode.value if inst_mode is not None else None,
         "settings_path": str(settings_path),
-        "installed_events": list(_adapter_installed_events(adapter)),
-        "probe_kind": "direct_synthetic" if probe else None,
+        "installed_events": list(_adapter_installed_events(adapter)) if manifest.install_supported else [],
+        "probe_kind": "direct_synthetic" if (probe and manifest.install_supported) else None,
         "runtime_invocation_verified": False,
+        "install_supported": manifest.install_supported,
         "qualification_tier": manifest.qualification_tier,
         "crash_fail_closed": manifest.crash_fail_closed,
         "supports_strict": manifest.supports_strict(),
@@ -503,10 +540,13 @@ def inspect_hooks(
         )
         for adapter in adapters
     ]
+    overall_ok = all(item["state"] != "degraded" for item in runtimes)
+    if runtime is not None and any(item["state"] == "unsupported" for item in runtimes):
+        overall_ok = False
     return {
         "schema_version": HOOK_SCHEMA_VERSION,
         "policy_valid": scanner is not None,
-        "overall_ok": all(item["state"] != "degraded" for item in runtimes),
+        "overall_ok": overall_ok,
         "runtimes": runtimes,
     }
 

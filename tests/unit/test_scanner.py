@@ -935,6 +935,135 @@ class CodeFirstScannerTests(unittest.TestCase):
         self.assertTrue(restored_fenced.startswith("note\n```json\n"))
         self.assertTrue(restored_fenced.endswith("\n```\ntail"))
 
+    def test_audit_006_core_findings_2_3_4_7(self) -> None:
+        import base64
+        import hashlib
+        from agent_dlp.dlp.engine import RequestScanTelemetry
+
+        # Finding 2: Private keys split across JSON string arrays and notebook source lines.
+        key_lines = [
+            "-----BEGIN " + "RSA PRIVATE KEY-----",
+            *[
+                base64.b64encode(
+                    hashlib.sha256(f"pem-a-{i}".encode()).digest() + hashlib.sha256(f"pem-b-{i}".encode()).digest()[:16],
+                ).decode()
+                for i in range(6)
+            ],
+            "-----END RSA PRIVATE KEY-----",
+        ]
+        for label, payload_obj in (
+            ("line_array", {"lines": key_lines}),
+            ("notebook", {"cells": [{"cell_type": "code", "source": [f"{line}\n" for line in key_lines]}]}),
+        ):
+            with self.subTest(finding2=label):
+                raw = json.dumps(payload_obj)
+                masked, mapping = self.scanner.sanitize({"messages": [{"role": "user", "content": raw}]}, commit=False)
+                out = masked["messages"][0]["content"]
+                for body_line in key_lines[1:-1]:
+                    self.assertNotIn(body_line, out)
+                self.assertEqual(json.loads(restore_json(masked, mapping)["messages"][0]["content"]), payload_obj)
+
+        # Finding 3: Common names (DB_PASS, REDIS_AUTH, SECRET_KEY_BASE, ENCRYPTION_KEY, JWT_SIGNING_KEY) & suffixes.
+        val = "Zx9kQw72LmPqaa"
+        for name in (
+            "DB_PASS", "SMTP_PASS", "REDIS_AUTH", "SECRET_KEY_BASE", "ENCRYPTION_KEY",
+            "JWT_SIGNING_KEY", "DB_PASSWORD_PROD", "password_old", "OPENAI_API_KEY_2",
+        ):
+            with self.subTest(finding3_pos=name):
+                masked, _ = self.scanner.sanitize({"text": f"{name}={val}\nPORT=1\n"}, commit=False)
+                self.assertNotIn(val, masked["text"])
+        for clean in (
+            "PASSWORD_FILE=/etc/passwd", "TOKEN_TTL=3600", "API_KEY_HEADER=X-Api-Key",
+            'DB_PASS="true"', 'REDIS_AUTH="disabled"', 'auth="basic"',
+        ):
+            with self.subTest(finding3_neg=clean):
+                masked, mapping = self.scanner.sanitize({"text": clean}, commit=False)
+                self.assertEqual(masked["text"], clean)
+                self.assertEqual(mapping, {})
+
+        # Finding 4: Secret appearing before its label in the same request is masked in both places with same token.
+        pw = "Zx9!kQw72Lm"
+        fresh = Scanner()
+        masked, mapping = fresh.sanitize({
+            "messages": [
+                {"role": "user", "content": f"log: connecting with {pw} now"},
+                {"role": "user", "content": f"password={pw}"},
+            ],
+        }, commit=False)
+        self.assertNotIn(pw, masked["messages"][0]["content"])
+        self.assertNotIn(pw, masked["messages"][1]["content"])
+        self.assertEqual(len(mapping), 1)
+
+        # Finding 7: >64 old fenced JSON blocks still leave budget for newest fenced JSON blocks & count skips.
+        old = '```json\n{"key": "a"}\n```\n'
+        new = '```json\n{"password": {"current": "hunter-Blue-22x"}}\n```'
+        telemetry = RequestScanTelemetry()
+        masked7, _ = Scanner().sanitize({
+            "messages": [
+                {"role": "user", "content": old * 64},
+                {"role": "user", "content": new},
+            ],
+        }, commit=False, telemetry=telemetry)
+        self.assertNotIn("hunter-Blue-22x", masked7["messages"][1]["content"])
+        self.assertGreaterEqual(telemetry.embedded_json_skipped, 1)
+
+    def test_audit_006_precision_and_performance_14_15_16_17(self) -> None:
+        import base64
+        import hashlib
+        import time
+        import tracemalloc
+
+        # Finding 14: Diff timestamps, Unix epochs, and numeric offsets are not masked as phone numbers.
+        for clean_line in (
+            "+2024-01-16 14:02:11 job ok",
+            "+1700000000",
+            "offset +1234567890 bytes",
+            "+192.0.2.100",
+        ):
+            with self.subTest(finding14_neg=clean_line):
+                masked, mapping = self.scanner.sanitize({"text": clean_line}, commit=False)
+                self.assertEqual(masked["text"], clean_line)
+                self.assertEqual(mapping, {})
+        for phone in ("+1 202 555 0135", "+48 601 234 567", "+44 7700 900123", "+1 (202) 555-0100"):
+            with self.subTest(finding14_pos=phone):
+                masked, _ = self.scanner.sanitize({"text": phone}, commit=False)
+                self.assertNotIn(phone, masked["text"])
+
+        # Finding 15: >64 known secrets (and >200 prefix-trie path) avoid 300+ MB window allocation.
+        from agent_dlp.dlp.known import KnownSecrets
+
+        alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#"
+        secrets_list = [
+            "".join(alphabet[b % len(alphabet)] for b in hashlib.sha256(f"secret-{i}".encode()).digest()[:16])
+            for i in range(240)
+        ]
+        ks = KnownSecrets(secrets_list)
+        haystack = ("ordinary log line without secrets\n" * 6000) + secrets_list[120]
+        tracemalloc.start()
+        try:
+            spans = ks.find_cached(haystack)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([haystack[s.start:s.end] for s in spans], [secrets_list[120]])
+        self.assertLess(peak, 5 * 1024 * 1024)
+
+        # Finding 16: internal_domains is linear on long dotted runs.
+        dom_scanner = Scanner(Policy(internal_domains=("corp.example",)))
+        t0 = time.perf_counter()
+        dom_out, _ = dom_scanner.sanitize({"text": "a." * 20_000 + "db.corp.example"}, commit=False)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertNotIn("corp.example", dom_out["text"])
+
+        # Finding 17: wrapped binary base64 is linear when scan_encoded_values=True.
+        binary_sample = bytes((idx * 73 + 19) % 256 for idx in range(57 * 3000))
+        blob = base64.b64encode(binary_sample).decode()
+        wrapped = "\n".join(blob[i:i + 76] for i in range(0, len(blob), 76))
+        enc_scanner = Scanner(Policy(scan_encoded_values=True))
+        t1 = time.perf_counter()
+        enc_scanner.sanitize({"text": wrapped}, commit=False)
+        self.assertLess(time.perf_counter() - t1, 1.0)
+
     def test_cli_flags_pgpass_and_netrc_detectors(self) -> None:
         long_pw = "Fixture" + "Long42"
         key_val = "Fixture" + "Key42"

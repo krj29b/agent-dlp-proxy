@@ -431,12 +431,87 @@ def _scan_pl_id_cards(text: str) -> list[Span]:
     return spans
 
 
+_E164_TWO_DIGIT_CCS = frozenset({
+    "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44", "45", "46", "47", "48", "49",
+    "51", "52", "53", "54", "55", "56", "57", "58", "60", "61", "62", "63", "64", "65", "66",
+    "81", "82", "84", "86", "90", "91", "92", "93", "94", "95", "98",
+})
+_PHONE_ISO_DATE_RE = re.compile(
+    r"^\+(?:\d{4}([./-])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))"
+)
+_PHONE_BAD_TAIL_RE = re.compile(r"^(?::\d|\.\d|T\d{2}:\d{2})")
+_PHONE_OFFSET_CONTEXT = re.compile(
+    r"(?i)\b(?:offset|bytes?|seek|delta|epoch|timestamp|utc|[mnu]?s|sec(?:onds?)?|hz|[kmg]i?b)\b"
+)
+_NANP_COMPACT_RE = re.compile(r"^\+1[2-9]\d{2}[2-9]\d{6}$")
+
+
+def _valid_e164_cc(group: str, digit_count: int) -> bool:
+    if group == "1":
+        return digit_count >= 11
+    if group == "7":
+        return digit_count >= 10
+    if len(group) == 2:
+        return group in _E164_TWO_DIGIT_CCS
+    return len(group) == 3 and group[0] in "2345689" and group[:2] not in _E164_TWO_DIGIT_CCS
+
+
+def _valid_formatted_phone(raw: str, digits: str) -> bool:
+    idx = 1
+    while idx < len(raw) and raw[idx].isdigit():
+        idx += 1
+    cc = raw[1:idx]
+    if not _valid_e164_cc(cc, len(digits)):
+        return False
+    if "-" in raw and " " in raw and "(" not in raw:
+        tail = raw[idx:]
+        if " " in tail.lstrip(" "):
+            return False
+    return True
+
+
+def _valid_compact_cc(raw: str, digits: str) -> bool:
+    if digits.startswith("1"):
+        return _NANP_COMPACT_RE.fullmatch(raw) is not None
+    if digits.startswith("7"):
+        return len(digits) == 11
+    return digits[:2] in _E164_TWO_DIGIT_CCS or digits[0] in "2345689"
+
+
+def _valid_compact_phone(text: str, start: int, end: int, raw: str, digits: str) -> bool:
+    if not _valid_compact_cc(raw, digits) or digits.endswith("000000"):
+        return False
+    if PHONE_CONTEXT.search(text[max(0, start - 32):end + 16]) is not None:
+        return True
+    if start == 0 or text[start - 1] in "\r\n":
+        return False
+    return _PHONE_OFFSET_CONTEXT.search(text[max(0, start - 24):end + 16]) is None
+
+
+def _valid_intl_phone(text: str, start: int, end: int) -> bool:
+    """Reject diff timestamps, signed numeric offsets, IPv4 literals, and invalid E.164 prefixes."""
+    raw = text[start:end]
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not (9 <= len(digits) <= 15):
+        return False
+    if _PHONE_BAD_TAIL_RE.match(text[end:end + 8]) is not None or _PHONE_ISO_DATE_RE.match(raw) is not None:
+        return False
+    if raw.count(".") == 3:
+        try:
+            ipaddress.IPv4Address(raw[1:])
+            return False
+        except ValueError:
+            pass
+    if len(digits) == len(raw) - 1:
+        return _valid_compact_phone(text, start, end, raw, digits)
+    return _valid_formatted_phone(raw, digits)
+
+
 def _scan_phones(text: str) -> list[Span]:
     spans: list[Span] = []
     if "+" in text:
         for match in INTL_PHONE_PATTERN.finditer(text):
-            digit_count = sum(ch.isdigit() for ch in match.group(1))
-            if 9 <= digit_count <= 15:
+            if _valid_intl_phone(text, match.start(1), match.end(1)):
                 spans.append(Span(match.start(1), match.end(1), "PHONE_NUMBER", PRIO_PII, 1.0))
     if PHONE_CONTEXT.search(text):
         for match in LOCAL_PHONE_PATTERN.finditer(text):
@@ -567,6 +642,7 @@ DETECTORS: tuple[Detector[[str, Policy]], ...] = (
         "phone", lambda text, _: _scan_phones(text),
         (("intl_phone", INTL_PHONE_PATTERN), ("local_phone", LOCAL_PHONE_PATTERN), ("phone_context", PHONE_CONTEXT)),
         categories=("PHONE_NUMBER",),
+        validator_revision=2,
         prefilter=_DIGITS,
     ),
     Detector(

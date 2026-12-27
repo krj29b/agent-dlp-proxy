@@ -28,7 +28,7 @@ You can override the default prose NER models with any HuggingFace token-classif
 Runtime settings are separate from `dlp-policy.toml`. Create an optional `agent-dlp.toml` at the checkout root, or select a file with `DLP_CONFIG_FILE` or `agent-dlp --config-file PATH`. Individual settings resolve in this order from highest to lowest priority.
 
 1. Global CLI flags before the command, such as `agent-dlp --proxy-port 18080 start` or `agent-dlp --routes-files PATH start`.
-2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ROUTE_POLICY`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_EVENT_LOG`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, and `DLP_MODE`.
+2. Environment variables `DLP_PROXY_PORT`, `DLP_VAULT_SCOPE`, `DLP_ROUTE_POLICY`, `DLP_UPSTREAM_PROXY`, `DLP_ANTHROPIC_PORT`, `DLP_OPENAI_PORT`, `DLP_GOOGLE_PORT`, `DLP_STARTUP_TIMEOUT_SECONDS`, `DLP_SHUTDOWN_TIMEOUT_SECONDS`, `DLP_EVENT_LOG`, `DLP_STATE_DIR`, `DLP_CA_DIR`, `DLP_ROUTES_FILES`, `DLP_EXTRA_CA_BUNDLE`, and `DLP_MODE`.
 3. The selected TOML file. `--config-file` takes precedence over `DLP_CONFIG_FILE`.
 4. Built-in defaults shown below. You can specify only the settings you want to change.
 
@@ -40,6 +40,8 @@ mode = "combined"
 port = 8080
 vault_scope = "session"
 route_policy = "compatible"
+# Optional credential-free upstream corporate proxy (http://host:port or https://host:port):
+# upstream_proxy = "http://egress.corp:3128"
 
 [headroom]
 anthropic_port = 8781
@@ -56,7 +58,11 @@ event_log = false
 [paths]
 state_dir = "logs"
 ca_dir = "~/.mitmproxy"
+# Optional extra PEM CA bundle merged for corporate TLS interception proxies:
+# extra_ca_bundle = "/etc/ssl/corp-ca.pem"
 ```
+
+When launching agents via `agent-dlp run`, existing `NO_PROXY` / `no_proxy` entries are preserved alongside `localhost,127.0.0.1`, and valid PEM certificate files referenced by `paths.extra_ca_bundle` or caller CA environment variables (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `CODEX_CA_CERTIFICATE`) are merged into the generated CA bundle (files containing private keys are rejected). When `proxy.upstream_proxy` is set, Headroom forwards provider traffic through it (`HTTP_PROXY`/`HTTPS_PROXY`), `dlp-only` runs `mitmdump --mode upstream:...`, and `combined`/`compression-only` routes non-loopback `mitmdump` connections via the upstream proxy while keeping loopback Headroom hops direct.
 
 Ports in use for the selected mode must be distinct, and listeners bind to `127.0.0.1`. Timeout values are in seconds and must be positive and finite. Relative paths resolve from the checkout root. Keep custom state directories outside tracked files. The state directory holds service logs and DLP statistics and, when customized, the generated client CA bundle. The process registry and lock stay under the checkout's `logs/` directory so changing the state directory still leaves the running stack discoverable.
 

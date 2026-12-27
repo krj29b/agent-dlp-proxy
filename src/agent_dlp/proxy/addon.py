@@ -13,11 +13,13 @@ import math
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from mitmproxy import connection, ctx, exceptions, http
+from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 
-from agent_dlp.config import DEFAULT_CONFIG, Mode, RoutePolicy, RuntimeConfig, VaultScope, child_runtime_config
+from agent_dlp.config import DEFAULT_CONFIG, LOOPBACK, Mode, RoutePolicy, RuntimeConfig, VaultScope, child_runtime_config
 from agent_dlp.dlp.engine import DEFAULT_SCOPE, RequestScanTelemetry, Scanner, mapping_bytes
 from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, PolicyError, load_policy
 from agent_dlp.dlp.sse import MAX_BODY, OutputLimit, StreamProtocol
@@ -49,7 +51,7 @@ from agent_dlp.proxy.response_handler import (
 )
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, RouteMatchError, RoutePathTooLongError, RouteRegistry, RouteSpec
 from agent_dlp.proxy import session as session_registry
-from agent_dlp.proxy.session import OwnerStatus, SessionRecord, delete_session, session_exists, verify_proxy_authorization
+from agent_dlp.proxy.session import OwnerStatus, SessionRecord, delete_session, session_exists
 from agent_dlp.proxy.telemetry import (
     STATS_FILE,
     DLPStats,
@@ -135,6 +137,8 @@ class DLP:
         self._sweep_timer: asyncio.TimerHandle | None = None
         self._conn_scopes: dict[str, str] = {}
         self._flow_scopes: dict[str, str | None] = {}
+        self._scope_restore_keys: dict[str, bytes] = {}
+        self._scope_restored_digests: dict[str, set[bytes]] = {}
         self._owner_checked_at: dict[str, float] = {}
         self._unverified_scopes: dict[str, tuple[float, int]] = {}
         self._record_cache: dict[str, tuple[int, int, str, SessionRecord]] = {}
@@ -177,6 +181,8 @@ class DLP:
         self.scanner = None
         self._conn_scopes.clear()
         self._flow_scopes.clear()
+        self._scope_restore_keys.clear()
+        self._scope_restored_digests.clear()
         self._owner_checked_at.clear()
         self._unverified_scopes.clear()
         self._record_cache.clear()
@@ -338,15 +344,31 @@ class DLP:
                 self.stats.record_terminal("", Restoration(), event=event)
             raise
 
+    def server_connect(self, data: ServerConnectionHookData) -> None:
+        """Route non-loopback upstream connections through ``upstream_proxy`` when Headroom is active."""
+        upstream = self.config.upstream_proxy
+        if upstream is None or not self.config.mode.uses_headroom:
+            return
+        target = data.server.address
+        if not target or target[0].lower() in (LOOPBACK, "localhost", "::1"):
+            return
+        parsed = urlsplit(upstream)
+        scheme: Literal["http", "https"] = "https" if parsed.scheme == "https" else "http"
+        if parsed.hostname and parsed.port:
+            data.server.via = (scheme, (parsed.hostname, parsed.port))
+
     def http_connect(self, flow: http.HTTPFlow) -> None:
         """Authenticate Proxy-Authorization on CONNECT tunnels and bind session vault scope."""
         auth = flow.request.headers.pop("proxy-authorization", None)
         conn_id = _client_conn_id(flow)
         if conn_id is None or not self.config.mode.dlp_enabled or self.config.vault_scope != VaultScope.SESSION:
             return
-        scope_id = verify_proxy_authorization(self.config.state_dir, auth)
-        if scope_id is not None:
+        authed = session_registry.authenticate_proxy_authorization(self.config.state_dir, auth)
+        if authed is not None:
+            scope_id, restore_key = authed
             self._conn_scopes[conn_id] = scope_id
+            self._scope_restore_keys[scope_id] = restore_key
+            self._scope_restored_digests.setdefault(scope_id, set())
         else:
             self._conn_scopes.pop(conn_id, None)
 
@@ -366,6 +388,8 @@ class DLP:
         self.mappings.clear()
         self._flow_scopes.clear()
         self._conn_scopes.clear()
+        self._scope_restore_keys.clear()
+        self._scope_restored_digests.clear()
         self._owner_checked_at.clear()
         self._unverified_scopes.clear()
         self._record_cache.clear()
@@ -397,6 +421,22 @@ class DLP:
         for conn_id in dead_conns:
             self._conn_scopes.pop(conn_id, None)
 
+    def _clear_scope_proof(self, scope_id: str) -> None:
+        self._scope_restore_keys.pop(scope_id, None)
+        self._scope_restored_digests.pop(scope_id, None)
+
+    def _on_restore_callback(self, scope: str | None) -> Callable[[str], None] | None:
+        if scope is None or scope == DEFAULT_SCOPE:
+            return None
+        restore_key = self._scope_restore_keys.get(scope)
+        if restore_key is None:
+            return None
+        seen = self._scope_restored_digests.setdefault(scope, set())
+        state_dir = self.config.state_dir
+        return lambda original: session_registry.record_restored_value(
+            state_dir, scope, restore_key, original, seen,
+        )
+
     def _evict_dead_scope(self, scope: str | None) -> tuple[bool, bool]:
         if scope is None or scope == DEFAULT_SCOPE:
             return True, False
@@ -406,6 +446,7 @@ class DLP:
             return True, False
         evicted = self.scanner is not None and self.scanner.delete_scope(scope)
         self._owner_checked_at.pop(scope, None)
+        self._clear_scope_proof(scope)
         return False, evicted
 
     def _scope_live(self, scope: str | None) -> bool:
@@ -414,7 +455,7 @@ class DLP:
     def _check_scope_owner(self, record: SessionRecord, now: float) -> bool:
         """Verify one session owner and retire or withhold ONLY the affected scope."""
         scope_id = record.scope_id
-        status = session_registry.check_owner_liveness(record.pid, record.created)
+        status = session_registry.check_owner_liveness(record.pid, record.created, start_id=record.start_id)
         self._owner_checked_at[scope_id] = now
         if status == OwnerStatus.ALIVE:
             self._unverified_scopes.pop(scope_id, None)
@@ -426,6 +467,7 @@ class DLP:
             self._owner_checked_at.pop(scope_id, None)
             self._unverified_scopes.pop(scope_id, None)
             self._record_cache.pop(scope_id, None)
+            self._clear_scope_proof(scope_id)
             return evicted
         first_ts, failures = self._unverified_scopes.get(scope_id, (now, 0))
         failures += 1
@@ -469,6 +511,7 @@ class DLP:
             self._drop_conn_scopes(scope_id)
             self._owner_checked_at.pop(scope_id, None)
             self._unverified_scopes.pop(scope_id, None)
+            self._clear_scope_proof(scope_id)
         now = self._clock()
         for record in self._due_owner_records(records, now):
             evicted = self._check_scope_owner(record, now) or evicted
@@ -484,6 +527,8 @@ class DLP:
             return None
         scope_id = self._conn_scopes.get(conn_id)
         if scope_id is None:
+            return None
+        if scope_id in self._unverified_scopes:
             return None
         if self._scope_live(scope_id):
             return scope_id
@@ -612,6 +657,7 @@ class DLP:
                 normalized_detections=telemetry.normalized_detections,
                 encoded_detections=telemetry.encoded_detections,
                 encoded_scan_skipped=telemetry.encoded_scan_skipped,
+                embedded_json_skipped=telemetry.embedded_json_skipped,
             )
 
     async def _reject(
@@ -657,6 +703,7 @@ class DLP:
                     scope=scope,
                     protocol=protocol,
                     is_scope_live=lambda: self._scope_live(scope),
+                    on_restore=self._on_restore_callback(scope),
                 )
             except OutputLimit:
                 flow.metadata[SNAPSHOT_LIMIT_FLOW] = True
@@ -682,6 +729,7 @@ class DLP:
             scope=scope,
             protocol=protocol,
             is_scope_live=lambda: self._scope_live(scope),
+            on_restore=self._on_restore_callback(scope),
         )
 
     async def response(self, flow: http.HTTPFlow) -> None:

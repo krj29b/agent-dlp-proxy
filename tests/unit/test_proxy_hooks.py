@@ -1945,7 +1945,8 @@ class DlpHookTests(unittest.TestCase):
         statuses: dict[tuple[int, float], session_mod.OwnerStatus] = {}
         liveness_calls: list[tuple[int, float]] = []
 
-        def fake_liveness(pid: int, created: float) -> session_mod.OwnerStatus:
+        def fake_liveness(pid: int, created: float, *, start_id: str | None = None) -> session_mod.OwnerStatus:
+            del start_id
             liveness_calls.append((pid, created))
             return statuses.get((pid, created), session_mod.OwnerStatus.DEAD)
 
@@ -2036,6 +2037,64 @@ class DlpHookTests(unittest.TestCase):
                 self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.DEAD)
             with patch.object(psutil, "Process", side_effect=psutil.AccessDenied(1)):
                 self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.UNVERIFIABLE)
+
+            # Audit 006 Finding 9: 2-arg tolerance (+1s clock step) and Linux /proc boot_id:ticks (+3600s clock step).
+            with patch.object(psutil, "Process", return_value=SimpleNamespace(create_time=lambda: 13.0, status=lambda: psutil.STATUS_RUNNING)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.ALIVE)
+            proc_root = root / "fake_proc"
+            (proc_root / "sys" / "kernel" / "random").mkdir(parents=True)
+            (proc_root / "sys" / "kernel" / "random" / "boot_id").write_text("11111111-2222-3333-4444-555555555555\n", encoding="ascii")
+            (proc_root / "4242").mkdir()
+            (proc_root / "4242" / "stat").write_text(
+                "4242 (my (app) name) S " + " ".join(["0"] * 18) + " 987654 0 0\n", encoding="ascii",
+            )
+            start_id = session_mod.linux_monotonic_start(4242, proc_root=proc_root)
+            self.assertEqual(start_id, "11111111-2222-3333-4444-555555555555:987654")
+            with (
+                patch.object(psutil, "Process", return_value=SimpleNamespace(create_time=lambda: 3612.0, status=lambda: psutil.STATUS_RUNNING)),
+                patch.object(session_mod, "linux_monotonic_start", return_value=start_id),
+            ):
+                self.assertEqual(
+                    session_mod.check_owner_liveness(4242, 12.0, start_id=start_id),
+                    session_mod.OwnerStatus.ALIVE,
+                )
+                self.assertEqual(
+                    session_mod.check_owner_liveness(4242, 12.0, start_id="11111111-2222-3333-4444-555555555555:111111"),
+                    session_mod.OwnerStatus.DEAD,
+                )
+
+    def test_transient_unverifiable_owner_preserves_connection_scope(self) -> None:
+        # Audit 006 Finding 13: one failed owner check must not permanently unbind a connection.
+        from agent_dlp.proxy import session as session_mod
+
+        now = [1000.0]
+        state_holder = [session_mod.OwnerStatus.ALIVE]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            addon = DLP(root / "stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=root)
+            addon._clock = lambda: now[0]
+            addon.scanner = Scanner(Policy())
+            with patch.object(session_mod, "check_owner_liveness", side_effect=lambda *a, **k: state_holder[0]):
+                creds = create_session(root, pid=202, created=50.0)
+                conn = SimpleNamespace(id="conn-transient")
+                flow = SimpleNamespace(client_conn=conn, request=SimpleNamespace(headers={"proxy-authorization": creds.proxy_auth_header()}))
+                addon.http_connect(cast(Any, flow))
+                self.assertEqual(addon._resolve_flow_scope(cast(Any, flow)), creds.scope_id)
+
+                # One transient UNVERIFIABLE sweep withholds scope for this request without unbinding conn.
+                state_holder[0] = session_mod.OwnerStatus.UNVERIFIABLE
+                now[0] += 10.0
+                addon._sweep_deleted_scopes()
+                self.assertIsNone(addon._resolve_flow_scope(cast(Any, flow)))
+                self.assertEqual(addon._conn_scopes.get("conn-transient"), creds.scope_id)
+
+                # Next sweep succeeds -> connection immediately resolves its bound scope again.
+                state_holder[0] = session_mod.OwnerStatus.ALIVE
+                now[0] += 1.0
+                addon._sweep_deleted_scopes()
+                self.assertEqual(addon._resolve_flow_scope(cast(Any, flow)), creds.scope_id)
 
     def test_scope_eviction_refreshes_stats_snapshot(self) -> None:
         async def flush(stats: DLPStats) -> None:

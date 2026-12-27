@@ -368,17 +368,39 @@ def _compile_term_patterns(pairs: Sequence[tuple[str, str]]) -> list[tuple[str, 
     return patterns
 
 
+MAX_DOMAIN_LABELS = 128
+_ASCII_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+_ASCII_BOUNDARY_CHARS = _ASCII_LABEL_CHARS | {"_"}
+
+
 def compile_policy_patterns(policy: Policy) -> tuple[list[tuple[str, re.Pattern[str]]], re.Pattern[str] | None]:
-    """Precompile deny-term and internal-domain regular expressions for fast scanning."""
+    """Precompile deny-term and suffix-only internal-domain regular expressions for linear scanning."""
     deny_patterns = _compile_term_patterns(policy.deny_terms)
     domain_pattern = None
     if policy.internal_domains:
         ordered_domains = sorted(set(policy.internal_domains), key=len, reverse=True)
         suffixes = "|".join(map(re.escape, ordered_domains))
         domain_pattern = re.compile(
-            rf"(?i)(?<![A-Za-z0-9_-])(?:[A-Za-z0-9-]+\.)*(?:{suffixes})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+            rf"(?i)(?<![A-Za-z0-9_-])(?:{suffixes})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
         )
     return deny_patterns, domain_pattern
+
+
+def _extend_domain_left(text: str, start: int, floor: int) -> int:
+    """Extend a matched internal domain suffix left across up to MAX_DOMAIN_LABELS subdomain labels."""
+    best = start
+    cursor = start
+    for _ in range(MAX_DOMAIN_LABELS):
+        if cursor - 2 < floor or text[cursor - 1] != "." or text[cursor - 2] not in _ASCII_LABEL_CHARS:
+            break
+        pos = cursor - 2
+        while pos > floor and text[pos - 1] in _ASCII_LABEL_CHARS:
+            pos -= 1
+        if pos > 0 and text[pos - 1] in _ASCII_BOUNDARY_CHARS:
+            break
+        best = pos
+        cursor = pos
+    return best
 
 
 def compile_block_patterns(policy: Policy) -> list[tuple[str, re.Pattern[str]]]:
@@ -400,8 +422,11 @@ def scan_policy(
         for match in pattern.finditer(text):
             spans.append(Span(match.start(), match.end(), kind, PRIO_POLICY, 1.0))
     if domain_pattern is not None:
+        floor = 0
         for match in domain_pattern.finditer(text):
-            spans.append(Span(match.start(), match.end(), "INTERNAL_DOMAIN", PRIO_POLICY, 1.0))
+            start = _extend_domain_left(text, match.start(), floor)
+            spans.append(Span(start, match.end(), "INTERNAL_DOMAIN", PRIO_POLICY, 1.0))
+            floor = match.end()
     for kind, pattern in block_patterns:
         for match in pattern.finditer(text):
             spans.append(Span(match.start(), match.end(), kind, PRIO_BLOCK, 1.0, action="block"))

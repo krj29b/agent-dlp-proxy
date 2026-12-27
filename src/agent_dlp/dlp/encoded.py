@@ -3,6 +3,7 @@
 import base64
 import binascii
 from bisect import bisect_right
+import codecs
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import re
@@ -300,14 +301,65 @@ def _alphabet_flags(chunk: str) -> tuple[bool, bool]:
     return ("+" in chunk or "/" in chunk), ("-" in chunk or "_" in chunk)
 
 
+def _valid_b64_padding(raw_line: str) -> bool:
+    """Return True when base64 padding and unpadded length mod 4 are structurally valid."""
+    unpadded = raw_line.rstrip("=")
+    pad = len(raw_line) - len(unpadded)
+    return len(unpadded) % 4 != 1 and pad <= 2 and (pad == 0 or len(raw_line) % 4 == 0)
+
+
 def _valid_continuation(raw_line: str, line_len: int, flags: tuple[bool, bool]) -> tuple[bool, bool] | None:
     """Validate one wrapped continuation line and return updated alphabet flags, or None."""
     if not raw_line or len(raw_line) > line_len or B64_LINE_RE.fullmatch(raw_line) is None:
+        return None
+    if not _valid_b64_padding(raw_line):
         return None
     line_std, line_url = _alphabet_flags(raw_line)
     has_std = flags[0] or line_std
     has_url = flags[1] or line_url
     return None if (has_std and has_url) else (has_std, has_url)
+
+
+def _line_is_printable_b64(chunk: str) -> bool:
+    """Return True if a standalone base64 line prefix decodes to printable UTF-8 text."""
+    unpadded = chunk.rstrip("=")
+    if len(unpadded) < 4 or len(unpadded) % 4 == 1:
+        return False
+    alphabet = _base64_alphabet(unpadded)
+    return alphabet is not None and _prefix_is_printable_b64(unpadded, alphabet)
+
+
+def _skip_binary_b64_lines(
+    text: str, cursor: int, indent: str, line_len: int, flags: tuple[bool, bool], block_end: int,
+) -> int:
+    """Advance past contiguous non-printable wrapped base64 lines in O(N) time."""
+    for _ in range(MAX_MULTILINE_LINES):
+        step = _read_b64_continuation(text, cursor, indent, line_len, flags)
+        if step is None:
+            break
+        raw_line, line_end, next_cursor, flags = step
+        if _line_is_printable_b64(raw_line):
+            break
+        block_end = line_end
+        if next_cursor == -1:
+            break
+        cursor = next_cursor
+    return block_end
+
+
+def _decode_b64_line_utf8(
+    raw_line: str, flags: tuple[bool, bool], decoder: codecs.IncrementalDecoder, *, final: bool,
+) -> bool:
+    """Decode one wrapped base64 line and validate it as NUL-free printable UTF-8."""
+    alphabet = "url" if flags[1] else "std"
+    decoded = _decode_b64_bytes(raw_line.rstrip("="), alphabet)
+    if decoded is None or b"\x00" in decoded:
+        return False
+    try:
+        piece = decoder.decode(decoded, final=final)
+    except UnicodeDecodeError:
+        return False
+    return _is_printable_text(piece) if piece else True
 
 
 def _read_b64_continuation(
@@ -336,26 +388,49 @@ def _multiline_start(text: str, start: int, end: int) -> tuple[str, str, int] | 
     return (first, indent, cursor) if (indent is not None and cursor is not None) else None
 
 
-def _extend_multiline_b64(text: str, start: int, end: int) -> tuple[int, str] | None:
-    """Join a contiguous wrapped base64 block sharing identical line indentation."""
-    opening = _multiline_start(text, start, end)
-    if opening is None:
-        return None
-    first, indent, cursor = opening
+def _collect_multiline_chunks(
+    text: str,
+    first: str,
+    end: int,
+    indent: str,
+    cursor: int,
+    flags: tuple[bool, bool],
+    decoder: codecs.IncrementalDecoder,
+) -> tuple[int, str | None] | None:
+    """Stream-decode continuation lines of a printable wrapped base64 block in O(N) time."""
     line_len = len(first)
     chunks = [first]
-    flags = _alphabet_flags(first)
     block_end = end
     for _ in range(MAX_MULTILINE_LINES):
         step = _read_b64_continuation(text, cursor, indent, line_len, flags)
         if step is None:
             break
-        raw_line, block_end, next_cursor, flags = step
+        raw_line, line_end, next_cursor, flags = step
+        if not _decode_b64_line_utf8(raw_line, flags, decoder, final=next_cursor == -1):
+            skip_end = line_end if next_cursor == -1 else _skip_binary_b64_lines(
+                text, next_cursor, indent, line_len, flags, line_end,
+            )
+            return skip_end, None
         chunks.append(raw_line)
+        block_end = line_end
         if next_cursor == -1:
             break
         cursor = next_cursor
     return (block_end, "".join(chunks)) if len(chunks) >= 2 else None
+
+
+def _extend_multiline_b64(text: str, start: int, end: int) -> tuple[int, str | None] | None:
+    """Join a contiguous wrapped base64 block sharing identical indentation in O(N) time."""
+    opening = _multiline_start(text, start, end)
+    if opening is None:
+        return None
+    first, indent, cursor = opening
+    flags = _alphabet_flags(first)
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    if not _line_is_printable_b64(first) or not _decode_b64_line_utf8(first, flags, decoder, final=False):
+        skip_end = _skip_binary_b64_lines(text, cursor, indent, len(first), flags, end)
+        return (skip_end, None) if skip_end > end else None
+    return _collect_multiline_chunks(text, first, end, indent, cursor, flags, decoder)
 
 
 def _best_inner_span(spans: Sequence[Span]) -> Span:
@@ -421,15 +496,22 @@ def _try_multiline_b64(
     budget: EncodedScanBudget,
     rescan_fn: Callable[[str], list[Span]],
 ) -> tuple[int, Span | None] | None:
-    """Attempt multiline base64 decoding; return ``(block_end, span)`` when accepted as text."""
+    """Attempt multiline base64 decoding; return ``(advance_pos, span)`` when handled."""
     extended = _extend_multiline_b64(text, start, end)
     if extended is None:
         return None
     ext_end, ext_payload = extended
+    if ext_payload is None:
+        # Non-printable wrapped block: fall back to line 1 once, then advance past the rejected block.
+        _, first_span = _scan_b64_candidate(text, start, end, text[start:end], budget, rescan_fn)
+        return ext_end, first_span
     if _is_covered(start, ext_end, skip_intervals, skip_starts):
         return ext_end, None
     accepted, span = _scan_b64_candidate(text, start, ext_end, ext_payload, budget, rescan_fn)
-    return (ext_end, span) if accepted else None
+    if accepted:
+        return ext_end, span
+    _, first_span = _scan_b64_candidate(text, start, end, text[start:end], budget, rescan_fn)
+    return ext_end, first_span
 
 
 def _scan_base64_runs(
