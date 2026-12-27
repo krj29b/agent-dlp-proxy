@@ -59,14 +59,16 @@ The project does not pin or test specific `codex` or `claude` CLI versions. Supp
 
 `agent-dlp hooks` and `agent-dlp hook <runtime>` expose an extensible `HookRegistry` (`src/agent_dlp/hooks/adapters.py`) for local runtime lifecycle integration:
 
-| Runtime | Settings target | Modes | Level |
-| --- | --- | --- | --- |
-| `claude-code` | `~/.claude/settings.json` | `monitor`, `enforce`, `strict` (`onFailure: "block"`, floor `2.1.295`) | `qualified` adapter contract (unit/contract CI; live client builds unverified) |
-| `codex` | `~/.codex/hooks.json` | `monitor`, `enforce` (`strict` refused; crash/timeout fail-closed unverified) | `qualified` adapter contract (unit/contract CI; live client builds unverified) |
-| `gemini-cli` | `~/.gemini/settings.json` | `monitor`, `enforce` (`strict` refused) | `candidate` (Best effort; unit-tested wire adapter) |
-| `cursor` | `~/.cursor/hooks.json` | `monitor`, `enforce` (`strict` refused; post-tool diagnostic only) | `candidate` (Best effort; unit-tested wire adapter) |
-| `opencode` | `~/.config/opencode/agent-dlp-hooks.json` | `monitor`, `enforce` (`strict` refused) | `candidate` (Best effort; unit-tested wire adapter) |
-| Custom `HookAdapter` via `HookRegistry.with_adapter` | Adapter-defined | Adapter-defined | Operator-owned |
+| Runtime | Settings target | Default installed events | Modes | Level |
+| --- | --- | --- | --- | --- |
+| `claude-code` | `~/.claude/settings.json` | `UserPromptSubmit`, `PreToolUse` (`PostToolUse` parseable, not installed by default) | `monitor`, `enforce`, `strict` (`onFailure: "block"`, floor `2.1.295`) | `qualified` adapter contract (unit/contract CI; live client builds unverified) |
+| `codex` | `~/.codex/hooks.json` | `UserPromptSubmit`, `PreToolUse` (`PostToolUse` parseable, not installed by default) | `monitor`, `enforce` (`strict` refused; crash/timeout fail-closed unverified) | `qualified` adapter contract (unit/contract CI; live client builds unverified) |
+| `gemini-cli` | `~/.gemini/settings.json` | `BeforeAgent`, `BeforeTool` (`AfterTool`/`PostToolUse` parseable, not installed by default) | `monitor`, `enforce` (`strict` refused) | `candidate` (Best effort; unit-tested wire adapter) |
+| `cursor` | `~/.cursor/hooks.json` | `beforeSubmitPrompt`, `beforeShellExecution`, `beforeReadFile`, `beforeMCPExecution` (`after*` diagnostic only, not installed by default) | `monitor`, `enforce` (`strict` refused; post-tool diagnostic only) | `candidate` (Best effort; unit-tested wire adapter) |
+| `opencode` | `~/.config/opencode/agent-dlp-hooks.json` | `UserPromptSubmit`, `tool.execute.before` (`tool.execute.after` parseable, not installed by default) | `monitor`, `enforce` (`strict` refused) | `candidate` (Best effort; unit-tested wire adapter) |
+| Custom `HookAdapter` via `HookRegistry.with_adapter` | Adapter-defined | Adapter-defined | Adapter-defined | Operator-owned |
+
+`hooks doctor` and `hooks status --probe` verify every default-installed registration structurally before invoking the saved command with synthetic benign and sensitive payloads (`probe_kind: "direct_synthetic"`, `runtime_invocation_verified: false`). Direct command probes do not prove that a live agent build invoked the hook.
 
 ## Built-in routes and operator route packs
 

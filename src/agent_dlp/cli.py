@@ -899,7 +899,12 @@ def _execute_hooks_lifecycle(args: argparse.Namespace) -> int:
             return 0
         probe = args.hooks_action == "doctor" or bool(getattr(args, "probe", False))
         report = inspect_hooks(
-            DEFAULT_HOOK_REGISTRY, runtime=args.runtime, home=args.home, policy_path=policy_path, probe=probe,
+            DEFAULT_HOOK_REGISTRY,
+            runtime=args.runtime,
+            home=args.home,
+            policy_path=policy_path,
+            explicit_policy=bool(args.config_file or args.dlp_policy_file),
+            probe=probe,
         )
         _emit_hooks_payload(report, format_hooks_inspection(report), as_json=as_json)
         return 0 if (not probe or report["overall_ok"]) else 1

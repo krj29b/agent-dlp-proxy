@@ -9,7 +9,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from subprocess import run
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 from agent_dlp import cli as agent_dlp
@@ -513,3 +513,147 @@ class RuntimeHooksTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (0, b""))
         self.assertEqual(json.loads(result.stdout.decode("utf-8"))["decision"], "block")
         self.assertNotIn(self.CANARY.encode(), result.stdout)
+
+    def test_verify_all_required_registrations_and_reject_degraded_installs(self) -> None:
+        from agent_dlp.hooks import lifecycle
+        from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY, build_hook_command
+        from agent_dlp.hooks.types import HookMode
+
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            policy_a = home / "policy-a.toml"
+            policy_b = home / "policy-b.toml"
+            policy_a.write_text('[deny_terms]\nPROJECT = ["alpha-canary"]\n', encoding="utf-8")
+            policy_b.write_text('[deny_terms]\nPROJECT = ["beta-canary"]\n', encoding="utf-8")
+
+            # Complete grouped (claude-code) and flat (cursor) installs verify cleanly.
+            code, _, _ = self._invoke_cli(
+                "--dlp-policy-file", str(policy_a), "hooks", "install",
+                "--runtime", "claude-code", "--mode", "enforce", "--home", str(home),
+            )
+            self.assertEqual(code, 0)
+            code, _, _ = self._invoke_cli(
+                "hooks", "install", "--runtime", "cursor", "--mode", "monitor", "--home", str(home),
+            )
+            self.assertEqual(code, 0)
+
+            claude_path = home / ".claude" / "settings.json"
+            cursor_path = home / ".cursor" / "hooks.json"
+            complete_claude = json.loads(claude_path.read_text(encoding="utf-8"))
+            complete_cursor = json.loads(cursor_path.read_text(encoding="utf-8"))
+
+            # Add unrelated user hook and confirm it survives verification and uninstall.
+            complete_claude["hooks"]["PreToolUse"].insert(0, {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]})
+            claude_path.write_text(json.dumps(complete_claude), encoding="utf-8")
+
+            def assert_degraded(runtime: str, expected_issue: str, *, extra_args: tuple[str, ...] = ()) -> None:
+                with patch.object(lifecycle, "run_command_probe") as cmd_probe:
+                    doc_rc, doc_out, _ = self._invoke_cli(
+                        *extra_args, "hooks", "doctor", "--runtime", runtime, "--json", "--home", str(home),
+                    )
+                    st_rc, st_out, _ = self._invoke_cli(
+                        *extra_args, "hooks", "status", "--runtime", runtime, "--probe", "--json", "--home", str(home),
+                    )
+                self.assertEqual((doc_rc, st_rc), (1, 1))
+                for raw in (doc_out, st_out):
+                    payload = json.loads(raw)
+                    self.assertFalse(payload["overall_ok"])
+                    item = payload["runtimes"][0]
+                    self.assertEqual(item["state"], "degraded")
+                    self.assertIn(expected_issue, item["issues"])
+                    self.assertFalse(item["runtime_invocation_verified"])
+                cmd_probe.assert_not_called()
+
+            # Partial grouped install (prompt only) must fail without probing the command.
+            partial_claude = json.loads(json.dumps(complete_claude))
+            partial_claude["hooks"].pop("PreToolUse")
+            claude_path.write_text(json.dumps(partial_claude), encoding="utf-8")
+            assert_degraded("claude-code", "missing_hook_event")
+
+            # Duplicate event entry.
+            dup_claude = json.loads(json.dumps(complete_claude))
+            dup_claude["hooks"]["UserPromptSubmit"].append(dup_claude["hooks"]["UserPromptSubmit"][0])
+            claude_path.write_text(json.dumps(dup_claude), encoding="utf-8")
+            assert_degraded("claude-code", "duplicate_hook_event")
+
+            # Mixed modes across required events.
+            mixed_claude = json.loads(json.dumps(complete_claude))
+            pre_entry = mixed_claude["hooks"]["PreToolUse"][1]["hooks"][0]
+            pre_entry["command"] = pre_entry["command"].replace("--mode enforce", "--mode monitor")
+            claude_path.write_text(json.dumps(mixed_claude), encoding="utf-8")
+            assert_degraded("claude-code", "inconsistent_mode")
+
+            # Missing onFailure=block for claude-code enforce mode.
+            nofail_claude = json.loads(json.dumps(complete_claude))
+            nofail_claude["hooks"]["PreToolUse"][1]["hooks"][0].pop("onFailure")
+            claude_path.write_text(json.dumps(nofail_claude), encoding="utf-8")
+            assert_degraded("claude-code", "missing_fail_closed")
+
+            # Narrowing matcher on owned block.
+            matcher_claude = json.loads(json.dumps(complete_claude))
+            matcher_claude["hooks"]["PreToolUse"][1]["matcher"] = "Bash"
+            claude_path.write_text(json.dumps(matcher_claude), encoding="utf-8")
+            assert_degraded("claude-code", "invalid_matcher")
+
+            # Invalid timeout.
+            timeout_claude = json.loads(json.dumps(complete_claude))
+            timeout_claude["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"] = 0
+            claude_path.write_text(json.dumps(timeout_claude), encoding="utf-8")
+            assert_degraded("claude-code", "invalid_timeout")
+
+            # Policy drift when caller explicitly selects a different policy file.
+            claude_path.write_text(json.dumps(complete_claude), encoding="utf-8")
+            assert_degraded("claude-code", "policy_drift", extra_args=("--dlp-policy-file", str(policy_b)))
+
+            # Tampered command (extra flag) is rejected before execution.
+            tampered_claude = json.loads(json.dumps(complete_claude))
+            tampered_claude["hooks"]["PreToolUse"][1]["hooks"][0]["command"] += " --unexpected"
+            claude_path.write_text(json.dumps(tampered_claude), encoding="utf-8")
+            assert_degraded("claude-code", "invalid_command")
+
+            # Partial flat install (cursor missing beforeMCPExecution).
+            partial_cursor = json.loads(json.dumps(complete_cursor))
+            partial_cursor["hooks"].pop("beforeMCPExecution")
+            cursor_path.write_text(json.dumps(partial_cursor), encoding="utf-8")
+            assert_degraded("cursor", "missing_hook_event")
+
+            # Monitor mode stays nonblocking across all events on a complete flat install.
+            cursor_path.write_text(json.dumps(complete_cursor), encoding="utf-8")
+            rc, out, _ = self._invoke_cli("hooks", "doctor", "--runtime", "cursor", "--json", "--home", str(home))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["runtimes"][0]["state"], "verified")
+            self.assertEqual(json.loads(out)["runtimes"][0]["mode"], "monitor")
+            self.assertEqual(json.loads(out)["runtimes"][0]["probe_kind"], "direct_synthetic")
+
+            # Reinstall heals degraded claude-code settings and preserves user hook.
+            code, out, _ = self._invoke_cli(
+                "--dlp-policy-file", str(policy_a), "hooks", "install",
+                "--runtime", "claude-code", "--mode", "enforce", "--json", "--home", str(home),
+            )
+            self.assertEqual((code, json.loads(out)["state"]), (0, "verified"))
+            healed = json.loads(claude_path.read_text(encoding="utf-8"))
+            self.assertEqual(healed["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "echo keep")
+
+            # Verify every built-in adapter's installed event list and probe cases.
+            expected_events = {
+                "claude-code": ("UserPromptSubmit", "PreToolUse"),
+                "codex": ("UserPromptSubmit", "PreToolUse"),
+                "gemini-cli": ("BeforeAgent", "BeforeTool"),
+                "cursor": ("beforeSubmitPrompt", "beforeShellExecution", "beforeReadFile", "beforeMCPExecution"),
+                "opencode": ("UserPromptSubmit", "tool.execute.before"),
+            }
+            for runtime, events in expected_events.items():
+                adapter = DEFAULT_HOOK_REGISTRY.get(runtime)
+                self.assertEqual(cast(Any, adapter).installed_events(), events)
+                cases = cast(Any, adapter).probe_cases(self.CANARY)
+                self.assertEqual(tuple(name for name, _, _ in cases), events)
+
+            from agent_dlp.hooks.adapters import parse_trusted_hook_command
+
+            good = build_hook_command([sys.executable, "-m", "agent_dlp", "--dlp-policy-file", str(policy_a)], "codex", HookMode.ENFORCE)
+            parsed = parse_trusted_hook_command(good, "codex")
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(parsed.policy_file, str(policy_a))
+            self.assertIsNone(parse_trusted_hook_command(good + " --extra", "codex"))
+            self.assertIsNone(parse_trusted_hook_command(good + " --mode monitor", "codex"))
