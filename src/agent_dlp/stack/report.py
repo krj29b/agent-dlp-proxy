@@ -103,7 +103,7 @@ def build_session_report(
     duration_seconds = round(max(0.0, (ended_at - started_at).total_seconds()), 2)
     headroom = diff_headroom(_stats_section(before_stats, "headroom"), _stats_section(after_stats, "headroom"))
     upstream = extract_upstream_usage(before_dlp, after_dlp, scope_id=scope_id)
-    attach_mutable_compression(headroom, upstream)
+    attach_mutable_compression(headroom, upstream, scope_id=scope_id)
     pinned_paths, hook_session_id = hook_log_pins(agent_hook)
     return {
         "schema_version": REPORT_SCHEMA_VERSION,

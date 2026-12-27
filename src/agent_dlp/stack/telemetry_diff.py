@@ -144,6 +144,18 @@ def diff_headroom_row(before: Mapping[str, Any] | None, after: Mapping[str, Any]
     }
 
 
+def _headroom_window_status(before: Mapping[str, Any] | None, after: Mapping[str, Any]) -> str:
+    """Classify the Headroom delta window as ``missing_before``, ``reset``, or ``complete``."""
+    prev_totals = before.get("totals") if isinstance(before, Mapping) else None
+    curr_totals = after.get("totals")
+    if not isinstance(prev_totals, Mapping) or not isinstance(curr_totals, Mapping):
+        return "missing_before"
+    for key in ("requests", "tokens_before", "tokens_saved"):
+        if type(curr_totals.get(key)) is int and type(prev_totals.get(key)) is int and curr_totals[key] < prev_totals[key]:
+            return "reset"
+    return "complete"
+
+
 def diff_headroom(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Compute per-service and aggregate deltas between two Headroom stats snapshots."""
     if not isinstance(after, Mapping):
@@ -157,7 +169,12 @@ def diff_headroom(before: Mapping[str, Any] | None, after: Mapping[str, Any] | N
     prev_totals = _as_mapping(before).get("totals")
     totals = diff_headroom_row(prev_totals, _as_mapping(after.get("totals")))
     totals.pop("source", None)
-    return {"services": services, "totals": totals}
+    return {
+        "scope": "stack_delta",
+        "window_status": _headroom_window_status(before, after),
+        "services": services,
+        "totals": totals,
+    }
 
 
 def _diff_endpoints(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> dict[str, dict[str, int]]:
@@ -269,6 +286,7 @@ def _session_upstream_usage(curr: Mapping[str, Any] | None, scope_id: str | None
     raw_total = entry.get("total")
     return {
         "scope": "session",
+        "window_status": "complete",
         "total": enrich_bucket(_as_mapping(raw_total)),
         "by_model": by_model,
     }
@@ -286,6 +304,26 @@ def _delta_model_usage(prev: Mapping[str, Any] | None, curr: Mapping[str, Any] |
     return by_model
 
 
+def _bucket_decreased(prev: Mapping[str, Any], curr: Mapping[str, Any], keys: tuple[str, ...]) -> bool:
+    return any(type(curr.get(key)) is int and type(prev.get(key)) is int and curr[key] < prev[key] for key in keys)
+
+
+def _upstream_window_status(
+    before_dlp: Mapping[str, Any] | None,
+    after_dlp: Mapping[str, Any] | None,
+) -> str:
+    """Classify the stack-wide upstream usage window as ``missing_before``, ``reset``, or ``complete``."""
+    prev_bucket = _as_mapping(_as_mapping(before_dlp).get("upstream_usage")).get("total")
+    curr_bucket = _as_mapping(_as_mapping(after_dlp).get("upstream_usage")).get("total")
+    if not isinstance(before_dlp, Mapping) or not isinstance(prev_bucket, Mapping) or not isinstance(curr_bucket, Mapping):
+        return "missing_before"
+    prev_start, curr_start = before_dlp.get("session_started_at"), _as_mapping(after_dlp).get("session_started_at")
+    if isinstance(prev_start, str) and isinstance(curr_start, str) and prev_start != curr_start:
+        return "reset"
+    keys = ("calls", "uncached_input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+    return "reset" if _bucket_decreased(prev_bucket, curr_bucket, keys) else "complete"
+
+
 def extract_upstream_usage(
     before_dlp: Mapping[str, Any] | None,
     after_dlp: Mapping[str, Any] | None,
@@ -299,14 +337,33 @@ def extract_upstream_usage(
         return session_block
     return {
         "scope": "stack_delta",
+        "window_status": _upstream_window_status(before_dlp, after_dlp),
         "total": _diff_bucket(_as_mapping(prev).get("total"), _as_mapping(curr).get("total")),
         "by_model": _delta_model_usage(prev, curr),
     }
 
 
-def mutable_compression_pct(headroom: Mapping[str, Any] | None, upstream: Mapping[str, Any]) -> float | None:
-    """Estimate compression ratio over uncached/cache-write input when caching is active."""
+def _compatible_compression_scope(
+    headroom: Mapping[str, Any], upstream: Mapping[str, Any], *, scope_id: str | None,
+) -> bool:
+    """Return True only when Headroom and upstream usage share the same population and complete window."""
+    if headroom.get("scope") != upstream.get("scope"):
+        return False
+    if headroom.get("window_status") != "complete" or upstream.get("window_status") != "complete":
+        return False
+    return not (scope_id is not None and upstream.get("scope") == "stack_delta")
+
+
+def mutable_compression_pct(
+    headroom: Mapping[str, Any] | None,
+    upstream: Mapping[str, Any],
+    *,
+    scope_id: str | None = None,
+) -> float | None:
+    """Estimate compression ratio over mutable input only for compatible complete scopes."""
     if not isinstance(headroom, Mapping):
+        return None
+    if not _compatible_compression_scope(headroom, upstream, scope_id=scope_id):
         return None
     totals = headroom.get("totals")
     up_total = upstream.get("total")
@@ -322,7 +379,12 @@ def mutable_compression_pct(headroom: Mapping[str, Any] | None, upstream: Mappin
     return round(tokens_saved * 100.0 / denom, 2) if denom > 0 else None
 
 
-def attach_mutable_compression(headroom: dict[str, Any] | None, upstream: Mapping[str, Any]) -> None:
+def attach_mutable_compression(
+    headroom: dict[str, Any] | None,
+    upstream: Mapping[str, Any],
+    *,
+    scope_id: str | None = None,
+) -> None:
     """Attach ``mutable_compression_pct`` to Headroom totals when present."""
     if isinstance(headroom, dict) and isinstance(headroom.get("totals"), dict):
-        headroom["totals"]["mutable_compression_pct"] = mutable_compression_pct(headroom, upstream)
+        headroom["totals"]["mutable_compression_pct"] = mutable_compression_pct(headroom, upstream, scope_id=scope_id)
