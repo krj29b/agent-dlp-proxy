@@ -54,7 +54,7 @@ On Windows, set `git config core.autocrlf false` in this checkout. Otherwise Git
 1. Cut a short-lived branch from an up-to-date `main`: `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, `test/<topic>`, or `chore/<topic>`. `main` is protected and accepts changes only through pull requests.
 2. Write typed Python 3.12+ code that follows the conventions in [AGENTS.md](../AGENTS.md#code-conventions). Keep cyclomatic complexity at 10 or below and leave no dead code. The default DLP layers in `src/agent_dlp/dlp/` (excluding `src/agent_dlp/dlp/prose.py`) use only the standard library.
 3. Never log, persist, or print raw secret values. Keep placeholder restoration scoped to the active session vault and per-flow mapping (see [ADR-005](../docs/development/adr/ADR-005-deterministic-session-placeholders.md)).
-4. Add tests with the change. Detector or route changes need canary round-trip, clean-code false-positive, and ReDoS latency tests in `tests/test_dlp.py`.
+4. Add tests with the change. Detector or route changes need canary round-trip, clean-code false-positive, and ReDoS latency tests in `tests/unit/`.
 5. Before trying a non-obvious workaround, check [dead-ends.md](../docs/development/dead-ends.md). Record any approach you abandon there.
 
 ## Test and check

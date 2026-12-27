@@ -34,5 +34,5 @@ and measured latency and peak memory under concurrent load. Test exhaustion
 in the proxy, CLI and hooks separately.
 
 See [the scanner](../../../src/agent_dlp/dlp/encoded.py),
-[`EncodedScanningTests`](../../../tests/test_dlp.py) and the
+[`EncodedScanningTests`](../../../tests/unit/test_encoded.py) and the
 [threat model](../../security/threat-model.md).

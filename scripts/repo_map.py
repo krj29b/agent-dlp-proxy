@@ -32,6 +32,14 @@ def _symbols(body: list[ast.stmt], prefix: str = "", *, test_class: bool = False
             yield Symbol(prefix + node.name, node.lineno, kind, test_class and node.name.startswith("test"))
 
 
+def unit_sources(runner: Path) -> Iterator[Path]:
+    """Include standalone unit suites and the split package, excluding live integration."""
+    for path in sorted(runner.parent.glob("test_*.py")):
+        if path.name != "test_integration.py":
+            yield path
+    yield from sorted((runner.parent / "unit").rglob("*.py"))
+
+
 def read_symbols(path: Path) -> tuple[Symbol, ...]:
     try:
         with tokenize.open(path) as stream:

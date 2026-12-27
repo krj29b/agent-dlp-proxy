@@ -10,9 +10,9 @@ import sys
 import tomllib
 
 if __package__:
-    from .repo_map import read_symbols
+    from .repo_map import read_symbols, unit_sources
 else:
-    from repo_map import read_symbols
+    from repo_map import read_symbols, unit_sources
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +23,15 @@ MAPPING = ROOT / "scripts" / "tests-impact.toml"
 class TestPlan:
     cases: tuple[str, ...] = ()
     fallback: str = ""
+    fallback_prose: bool = False
+
+    @property
+    def with_prose_ner(self) -> bool:
+        return self.fallback_prose or _needs_prose(self.cases)
+
+
+def _needs_prose(cases: tuple[str, ...] | set[str]) -> bool:
+    return any(case.partition(".")[0] == "ProseNerTests" for case in cases)
 
 
 def _git_env() -> dict[str, str] | None:
@@ -78,14 +87,29 @@ def _validate_entry(pattern: str, cases: object, known: set[str]) -> tuple[str, 
     return tuple(cases)
 
 
+def _unit_index(runner: Path) -> tuple[set[str], dict[str, tuple[str, ...]]]:
+    """Index selectors without importing tests or optional runtime dependencies."""
+    known: set[str] = set()
+    modules: dict[str, tuple[str, ...]] = {}
+    for path in unit_sources(runner):
+        tests = [symbol for symbol in read_symbols(path) if symbol.is_test]
+        known.update(symbol.name for symbol in tests)
+        classes = tuple(symbol.name for symbol in tests if symbol.kind == "class")
+        if classes and path != runner and path.name.startswith("test_"):
+            modules[path.relative_to(runner.parents[1]).as_posix()] = classes
+    return known, modules
+
+
 def load_impact(mapping: Path, runner: Path) -> dict[str, tuple[str, ...]]:
     with mapping.open("rb") as stream:
         data = tomllib.load(stream)
     impact = data.get("impact")
     if set(data) != {"impact"} or not isinstance(impact, dict) or not impact:
         raise ValueError("expected a nonempty [impact] table")
-    known = {symbol.name for symbol in read_symbols(runner) if symbol.is_test}
-    return {pattern: _validate_entry(pattern, cases, known) for pattern, cases in impact.items()}
+    known, modules = _unit_index(runner)
+    for pattern, cases in impact.items():
+        modules[pattern] = (*modules.get(pattern, ()), *_validate_entry(pattern, cases, known))
+    return modules
 
 
 def _matching_cases(path: str, impact: dict[str, tuple[str, ...]]) -> set[str]:
@@ -106,7 +130,7 @@ def select_tests(paths: set[str], impact: dict[str, tuple[str, ...]]) -> TestPla
         else:
             unknown.append(repr(path))
     if unknown:
-        return TestPlan(fallback="unmapped changes: " + ", ".join(unknown))
+        return TestPlan(fallback="unmapped changes: " + ", ".join(unknown), fallback_prose=_needs_prose(cases))
     whole_classes = {case for case in cases if "." not in case}
     methods = {case for case in cases - whole_classes if case.split(".", 1)[0] not in whole_classes}
     return TestPlan(tuple(sorted(whole_classes | methods)))
@@ -132,11 +156,13 @@ def run_plan(root: Path, plan: TestPlan, *, execute: bool) -> int:
     else:
         print("No changes detected.")
         return 0
+    if plan.with_prose_ner:
+        print("Including optional prose tests (--with-prose-ner)", flush=True)
     if not execute:
         return 0
     venv_python = root / ".venvs/runtime" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     command = [str(venv_python), "-m", "tests.test_dlp", "--quiet"]
-    if any(case.split(".", 1)[0] == "ProseNerTests" for case in plan.cases):
+    if plan.with_prose_ner:
         command.append("--with-prose-ner")
     for case in plan.cases:
         command.extend(("--case", case))
