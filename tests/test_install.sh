@@ -17,16 +17,21 @@ fixture=.build/p1-install
 wrapper_dir="$PWD/$fixture/wrapper bin"
 mkdir -p "$wrapper_dir"
 printf 'preserve user data\n' > "$fixture/user-data.txt"
+port_offset="${DLP_TEST_PORT_OFFSET:-0}"
+proxy_port=$((28080 + port_offset))
+anthropic_port=$((28781 + port_offset))
+openai_port=$((28782 + port_offset))
+google_port=$((28783 + port_offset))
 cat > agent-dlp.toml <<EOF
 mode = "$mode"
 
 [proxy]
-port = 28080
+port = $proxy_port
 
 [headroom]
-anthropic_port = 28781
-openai_port = 28782
-google_port = 28783
+anthropic_port = $anthropic_port
+openai_port = $openai_port
+google_port = $google_port
 
 [paths]
 ca_dir = "$fixture/ca"
@@ -34,8 +39,13 @@ state_dir = "$fixture/state"
 EOF
 cp agent-dlp.toml "$fixture/expected-config.toml"
 
-export UV_NO_CACHE=1 UV_NO_CONFIG=1
-UV_PYTHON_INSTALL_DIR="$PWD/$fixture/python"
+export UV_NO_CONFIG=1
+if [[ "${DLP_TEST_REUSE_UV_CACHE:-0}" != 1 ]]; then
+    export UV_NO_CACHE=1
+    UV_PYTHON_INSTALL_DIR="$PWD/$fixture/python"
+elif [[ -z "${UV_PYTHON_INSTALL_DIR:-}" ]]; then
+    UV_PYTHON_INSTALL_DIR="$PWD/$fixture/python"
+fi
 python=.venvs/runtime/bin/python
 headroom_python=.venvs/headroom/bin/python
 if command -v cygpath >/dev/null 2>&1; then

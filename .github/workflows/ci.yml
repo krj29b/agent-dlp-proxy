@@ -87,7 +87,7 @@ jobs:
 
       - name: Prepare environments and run quality gate
         shell: bash
-        run: &quality |
+        run: |
           uv venv --python 3.12 .venvs/runtime
           uv venv --python 3.12 .venvs/quality
 
@@ -196,13 +196,18 @@ jobs:
     name: macOS validation
     runs-on: macos-latest
     timeout-minutes: 90
+    env:
+      UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+      UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/uv-python
+      DLP_TEST_REUSE_UV_CACHE: '1'
+      UPGRADE_INCLUDE_LEGACY: ${{ github.event_name == 'pull_request' && '0' || '1' }}
     outputs:
-      quality: ${{ steps.quality.outcome }}
-      dlp-only: ${{ steps.dlp-only.outcome }}
-      combined: ${{ steps.combined.outcome }}
-      compression-only: ${{ steps.compression-only.outcome }}
-      privacy: ${{ steps.privacy.outcome }}
-      upgrade: ${{ steps.upgrade.outcome }}
+      quality: ${{ steps.suite.outputs.quality }}
+      dlp-only: ${{ steps.suite.outputs.dlp-only }}
+      combined: ${{ steps.suite.outputs.combined }}
+      compression-only: ${{ steps.suite.outputs.compression-only }}
+      privacy: ${{ steps.suite.outputs.privacy }}
+      upgrade: ${{ steps.suite.outputs.upgrade }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,32 +217,107 @@ jobs:
         with:
           version: '0.13.5'
           enable-cache: false
-      - name: Prepare disposable checkouts
+      - name: Prepare disposable checkouts and job-local Python toolchain
         id: prepare
         shell: bash
         run: |
           git rev-parse HEAD
+          mkdir -p "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
+          uv python install 3.12
           git worktree add --detach "$RUNNER_TEMP/privacy" HEAD
           git worktree add --detach "$RUNNER_TEMP/upgrade" HEAD
           mkdir -p "$RUNNER_TEMP/clean-install"
           for mode in dlp-only combined compression-only; do
             git worktree add --detach "$RUNNER_TEMP/clean-install/$mode" HEAD
           done
-      - name: Prepare environments and run quality gate
-        id: quality
-        shell: bash
-        run: *quality
-      - name: Verify DLP-only install and lifecycle
-        id: dlp-only
+      - name: Run macOS validation checks in parallel waves
+        id: suite
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        working-directory: ${{ runner.temp }}/clean-install/dlp-only
         shell: bash
         run: |
-          bash tests/test_install.sh dlp-only
-          key_status=0
-          bash tests/test_posix_ca_access.sh || key_status=$?
-          .venvs/runtime/bin/python -m unittest tests.test_integration.FullStackTests.test_dlp_only_rejects_untrusted_upstream_certificate
-          exit "$key_status"
+          log_dir="$RUNNER_TEMP/macos-logs"
+          mkdir -p "$log_dir"
+
+          record_result() {
+            local name=$1 pid=$2 outcome=success
+            if ! wait "$pid"; then
+              outcome=failure
+            fi
+            printf '%s=%s\n' "$name" "$outcome" >> "$GITHUB_OUTPUT"
+            printf '::group::macOS %s (%s)\n' "$name" "$outcome"
+            cat "$log_dir/$name.log"
+            printf '::endgroup::\n'
+          }
+
+          # Wave 1: quality gate, DLP-only clean install + CA probe, and upgrade/rollback.
+          (
+            set -euo pipefail
+            uv venv --python 3.12 .venvs/runtime
+            uv venv --python 3.12 .venvs/quality
+            uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/runtime/bin/python constraints/dlp.txt
+            uv pip install --offline --no-deps --python .venvs/runtime/bin/python -e .
+            uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/quality/bin/python constraints/quality.txt
+            .venvs/quality/bin/python scripts/quality_gate.py
+          ) > "$log_dir/quality.log" 2>&1 &
+          pid_quality=$!
+
+          (
+            set -euo pipefail
+            cd "$RUNNER_TEMP/clean-install/dlp-only"
+            DLP_TEST_PORT_OFFSET=10 bash tests/test_install.sh dlp-only
+            key_status=0
+            bash tests/test_posix_ca_access.sh || key_status=$?
+            .venvs/runtime/bin/python -m unittest tests.test_integration.FullStackTests.test_dlp_only_rejects_untrusted_upstream_certificate
+            exit "$key_status"
+          ) > "$log_dir/dlp-only.log" 2>&1 &
+          pid_dlp_only=$!
+
+          (
+            set -euo pipefail
+            cd "$RUNNER_TEMP/upgrade"
+            # Keep the test runner outside the checkout while switching revisions.
+            cp scripts/test-upgrade.sh "$RUNNER_TEMP/test-upgrade.sh"
+            bash "$RUNNER_TEMP/test-upgrade.sh" combined
+            git switch --detach "$GITHUB_SHA"
+          ) > "$log_dir/upgrade.log" 2>&1 &
+          pid_upgrade=$!
+
+          record_result quality "$pid_quality"
+          record_result dlp-only "$pid_dlp_only"
+          record_result upgrade "$pid_upgrade"
+
+          # Wave 2: remaining clean-install modes and diagnostic privacy (warm job-local uv cache).
+          (
+            set -euo pipefail
+            cd "$RUNNER_TEMP/clean-install/combined"
+            DLP_TEST_PORT_OFFSET=20 bash tests/test_install.sh combined
+          ) > "$log_dir/combined.log" 2>&1 &
+          pid_combined=$!
+
+          (
+            set -euo pipefail
+            cd "$RUNNER_TEMP/clean-install/compression-only"
+            DLP_TEST_PORT_OFFSET=30 bash tests/test_install.sh compression-only
+          ) > "$log_dir/compression-only.log" 2>&1 &
+          pid_compression_only=$!
+
+          (
+            set -euo pipefail
+            cd "$RUNNER_TEMP/privacy"
+            uv venv --python 3.12 .venvs/runtime
+            uv venv --python 3.12 .venvs/headroom
+            uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/runtime/bin/python constraints/dlp.txt
+            uv pip install --offline --no-deps --python .venvs/runtime/bin/python -e .
+            uv pip sync --require-hashes --only-binary :all: --strict --python .venvs/headroom/bin/python constraints/headroom.txt
+            .venvs/runtime/bin/python -m unittest -v \
+              tests.test_integration.FullStackTests.test_transient_artifact_detector_flags_discarded_canaries \
+              tests.test_integration.FullStackTests.test_diagnostic_artifacts_exclude_original_after_shutdown
+          ) > "$log_dir/privacy.log" 2>&1 &
+          pid_privacy=$!
+
+          record_result combined "$pid_combined"
+          record_result compression-only "$pid_compression_only"
+          record_result privacy "$pid_privacy"
       - name: Collect macOS CA access result
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -246,44 +326,24 @@ jobs:
           path: ${{ runner.temp }}/dlp15-posix.json
           if-no-files-found: error
           retention-days: 14
-      - name: Verify combined install and lifecycle
-        id: combined
+      - name: Verify all macOS checks passed
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        working-directory: ${{ runner.temp }}/clean-install/combined
         shell: bash
-        run: bash tests/test_install.sh combined
-      - name: Verify compression-only install and lifecycle
-        id: compression-only
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        working-directory: ${{ runner.temp }}/clean-install/compression-only
-        shell: bash
-        run: bash tests/test_install.sh compression-only
-      - name: Verify diagnostic artifacts in DLP-only and combined mode
-        id: privacy
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        working-directory: ${{ runner.temp }}/privacy
-        shell: bash
-        run: &privacy |
-          python=bin/python
-          if [[ "$RUNNER_OS" == Windows ]]; then python=Scripts/python.exe; fi
-          uv venv --python 3.12 .venvs/runtime
-          uv venv --python 3.12 .venvs/headroom
-          uv pip sync --require-hashes --only-binary :all: --strict --python ".venvs/runtime/$python" constraints/dlp.txt
-          uv pip install --offline --no-deps --python ".venvs/runtime/$python" -e .
-          uv pip sync --require-hashes --only-binary :all: --strict --python ".venvs/headroom/$python" constraints/headroom.txt
-          ".venvs/runtime/$python" -m unittest -v \
-            tests.test_integration.FullStackTests.test_transient_artifact_detector_flags_discarded_canaries \
-            tests.test_integration.FullStackTests.test_diagnostic_artifacts_exclude_original_after_shutdown
-      - name: Verify the historical and candidate releases
-        id: upgrade
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        working-directory: ${{ runner.temp }}/upgrade
-        shell: bash
-        run: &upgrade |
-          # Keep the test runner outside the checkout while switching revisions.
-          cp scripts/test-upgrade.sh "$RUNNER_TEMP/test-upgrade.sh"
-          bash "$RUNNER_TEMP/test-upgrade.sh" combined
-          git switch --detach "$GITHUB_SHA"
+        env:
+          OUT_QUALITY: ${{ steps.suite.outputs.quality }}
+          OUT_DLP_ONLY: ${{ steps.suite.outputs.dlp-only }}
+          OUT_COMBINED: ${{ steps.suite.outputs.combined }}
+          OUT_COMPRESSION_ONLY: ${{ steps.suite.outputs.compression-only }}
+          OUT_PRIVACY: ${{ steps.suite.outputs.privacy }}
+          OUT_UPGRADE: ${{ steps.suite.outputs.upgrade }}
+        run: |
+          failed=0
+          for result in "$OUT_QUALITY" "$OUT_DLP_ONLY" "$OUT_COMBINED" "$OUT_COMPRESSION_ONLY" "$OUT_PRIVACY" "$OUT_UPGRADE"; do
+            if [[ "$result" != success ]]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   macos-checks:
     # Preserve the individual required status checks in Protect main.
@@ -398,7 +458,17 @@ jobs:
 
       - name: Verify diagnostic artifacts in DLP-only and combined mode
         shell: bash
-        run: *privacy
+        run: |
+          python=bin/python
+          if [[ "$RUNNER_OS" == Windows ]]; then python=Scripts/python.exe; fi
+          uv venv --python 3.12 .venvs/runtime
+          uv venv --python 3.12 .venvs/headroom
+          uv pip sync --require-hashes --only-binary :all: --strict --python ".venvs/runtime/$python" constraints/dlp.txt
+          uv pip install --offline --no-deps --python ".venvs/runtime/$python" -e .
+          uv pip sync --require-hashes --only-binary :all: --strict --python ".venvs/headroom/$python" constraints/headroom.txt
+          ".venvs/runtime/$python" -m unittest -v \
+            tests.test_integration.FullStackTests.test_transient_artifact_detector_flags_discarded_canaries \
+            tests.test_integration.FullStackTests.test_diagnostic_artifacts_exclude_original_after_shutdown
 
   dependency-audit:
     name: Dependency audit (${{ matrix.profile }})
@@ -477,7 +547,13 @@ jobs:
           enable-cache: false
       - name: Verify the historical and candidate releases
         shell: bash
-        run: *upgrade
+        env:
+          UPGRADE_INCLUDE_LEGACY: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+        run: |
+          # Keep the test runner outside the checkout while switching revisions.
+          cp scripts/test-upgrade.sh "$RUNNER_TEMP/test-upgrade.sh"
+          bash "$RUNNER_TEMP/test-upgrade.sh" combined
+          git switch --detach "$GITHUB_SHA"
 
   release-build:
     name: Reproducible release build and archive install

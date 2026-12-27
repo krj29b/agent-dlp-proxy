@@ -7,6 +7,11 @@ case "$mode" in
     combined|dlp-only) ;;
     *) printf 'Usage: bash scripts/test-upgrade.sh [combined|dlp-only]\n' >&2; exit 2 ;;
 esac
+include_legacy="${UPGRADE_INCLUDE_LEGACY:-1}"
+case "$include_legacy" in
+    0|1) ;;
+    *) printf 'UPGRADE_INCLUDE_LEGACY must be 0 or 1, got %s\n' "$include_legacy" >&2; exit 2 ;;
+esac
 candidate=$(git rev-parse --verify HEAD)
 previous=$(git describe --tags --abbrev=0 --first-parent --match 'v[0-9]*' "$candidate^")
 if [[ -n $(git status --porcelain) || -e .venvs || -e .venv || -e .headroom-venv || -e logs ||
@@ -113,33 +118,44 @@ fail_dependency_install() {
     check_preserved
 }
 
-checkout_release v0.1.0
-"${installer[@]}"
-check_ready 0.1.0
-test -s "$ca/mitmproxy-ca.pem"
-cp agent-dlp.toml dlp-policy.toml "$fixture/operator-routes.toml" "$fixture/expected/"
-cp -R "$ca" "$fixture/expected/"
+snapshot_expected() {
+    test -s "$ca/mitmproxy-ca.pem"
+    cp agent-dlp.toml dlp-policy.toml "$fixture/operator-routes.toml" "$fixture/expected/"
+    cp -R "$ca" "$fixture/expected/"
+}
 
-run_cli stop
-check_stopped
-checkout_release v0.2.0
-"${installer[@]}"
-check_ready 0.2.0
-check_preserved
+if [[ "$include_legacy" == 1 ]]; then
+    checkout_release v0.1.0
+    "${installer[@]}"
+    check_ready 0.1.0
+    snapshot_expected
 
-run_cli stop
-check_stopped
-checkout_release v0.1.0
-"${installer[@]}"
-check_ready 0.1.0
-check_preserved
+    run_cli stop
+    check_stopped
+    checkout_release v0.2.0
+    "${installer[@]}"
+    check_ready 0.2.0
+    check_preserved
 
-run_cli stop
-check_stopped
-checkout_release "$previous"
-"${installer[@]}"
-check_ready "${previous#v}"
-check_preserved
+    run_cli stop
+    check_stopped
+    checkout_release v0.1.0
+    "${installer[@]}"
+    check_ready 0.1.0
+    check_preserved
+
+    run_cli stop
+    check_stopped
+    checkout_release "$previous"
+    "${installer[@]}"
+    check_ready "${previous#v}"
+    check_preserved
+else
+    checkout_release "$previous"
+    "${installer[@]}"
+    check_ready "${previous#v}"
+    snapshot_expected
+fi
 
 run_cli stop
 check_stopped
