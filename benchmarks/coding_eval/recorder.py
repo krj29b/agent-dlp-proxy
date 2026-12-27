@@ -46,7 +46,12 @@ def _healthy(values: Values, count: int, events: list[dict[str, Any]], upstream:
 def evidence(values: Values, before: list[bytes], events: list[dict[str, Any]], upstream: list[bytes],
              protected: bool, *, control: bool = False) -> Evidence:
     """Count even unmatched observations. A failed recorder cannot suppress a positive hit."""
-    exposed = {k: bool(n) for k, n in _counts(values, before).items()}
+    return recorded(values, [observe(data, values) for data in before], events, upstream, protected, control=control)
+
+
+def recorded(values: Values, before: list[dict[str, int]], events: list[dict[str, Any]], upstream: list[bytes],
+             protected: bool, *, control: bool = False) -> Evidence:
+    exposed = {key: any(row.get(key) for row in before) for key in values}
     final = _counts(values, upstream)
     events = [row for row in events if not row.get("blocked")]
     masked = {key: any(row.get("masked", {}).get(key) for row in events) for key in values}

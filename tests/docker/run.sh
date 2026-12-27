@@ -20,6 +20,8 @@ Commands:
       Build and run transport + loopback integration tests inside Linux container.
   opencode <linux-binary>
       Exercise a trusted OpenCode 2.4.5 executable against a loopback provider.
+  coding-eval
+      Build the offline Codex P04 client, grader and service from local images.
   native-exec
       Check session-free Codex command execution in the local qualification image.
   e2e [combined|dlp-only]
@@ -94,6 +96,19 @@ run_unit() {
 run_integration() {
     build_integration_image
     docker run --rm agent-dlp-test:integration
+}
+
+build_coding_eval() {
+    local role base
+    for base in "${CODEX_BASE:-dlp-pilot:deps}" agent-dlp-test:integration python:3.12-slim-bookworm; do
+        docker image inspect "$base" --format '{{.Id}}' >/dev/null
+    done
+    for role in client grader service; do
+        docker build --network none --pull=false \
+            --file tests/docker/Dockerfile.coding-eval --target "$role" \
+            --build-arg "CODEX_BASE=${CODEX_BASE:-dlp-pilot:deps}" \
+            --tag "agent-dlp-eval:$role" .
+    done
 }
 
 run_opencode() {
@@ -175,6 +190,7 @@ case "$cmd" in
     clean-install) run_logged "clean-install" run_clean_install "${1:-dlp-only}" ;;
     integration) run_logged "integration" run_integration ;;
     opencode) run_opencode "$@" ;;
+    coding-eval) build_coding_eval ;;
     native-exec) run_native_exec ;;
     e2e) run_logged "e2e" run_e2e "${1:-combined}" ;;
     prose) run_logged "prose" run_prose ;;

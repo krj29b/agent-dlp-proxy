@@ -1,4 +1,4 @@
-"""Local entry point. Never starts an agent or accepts live authentication."""
+"""Offline evaluation. The optional Codex client runs only inside isolated Docker."""
 
 import argparse
 from dataclasses import asdict
@@ -7,6 +7,7 @@ from pathlib import Path
 import uuid
 
 from .grading import verify
+from . import codex
 from .report import report
 from .schedule import ARMS, Outcome, Row, Slot, load, manifest, run_slice, save
 from .tasks import TASKS
@@ -33,6 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     mode = run.add_mutually_exclusive_group(required=True)
     mode.add_argument("--offline", action="store_true", help="scripted P04 on loopback")
     mode.add_argument("--simulate", action="store_true", help="exercise scheduling with synthetic results only")
+    run.add_argument("--client", choices=("scripted", "codex"), default="scripted")
     run.add_argument("--task", choices=TASKS)
     run.add_argument("--arm", choices=ARMS)
     run.add_argument("--seed", type=int)
@@ -63,6 +65,8 @@ def _new(args: argparse.Namespace) -> tuple[Path, Row]:
     arms = (args.arm,) if args.arm else ARMS
     seed = args.seed if args.seed is not None else 1
     config = manifest(seed, tasks, args.repeats or (2 if args.simulate else 1), arms, args.simulate)
+    if args.client == "codex":
+        config.update(codex.profile())
     folder = ROOT / uuid.uuid4().hex
     folder.mkdir(parents=True)
     save(folder / "manifest.json", config)
@@ -77,16 +81,24 @@ def _resume(args: argparse.Namespace) -> tuple[Path, Row]:
     config, _ = load(folder)
     if args.simulate != (config["profile"] == "simulation"):
         raise ValueError("profile mismatch")
+    if (args.client == "codex") != (config["profile"] == "codex-loopback"):
+        raise ValueError("client mismatch")
+    if args.client == "codex" and config["images"] != codex.images():
+        raise ValueError("image mismatch")
     return folder, config
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.simulate and args.client != "scripted":
+        raise ValueError("simulation has no client")
     folder, config = _resume(args) if args.resume else _new(args)
     print(folder, flush=True)
 
     def perform(slot: Slot) -> Outcome:
         if args.simulate:
             return Outcome("completed", True)
+        if args.client == "codex":
+            return codex.evaluate(slot, config["seed"], config["images"])
         return _scripted(slot, config["seed"])
 
     status = run_slice(folder, perform, args.max_attempts, args.max_minutes * 60)
@@ -121,6 +133,8 @@ def main() -> int:
         return _run(args)
     except (ValueError, KeyError, OSError, TypeError):
         parser.error("invalid or inaccessible offline batch or options")
+    except RuntimeError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

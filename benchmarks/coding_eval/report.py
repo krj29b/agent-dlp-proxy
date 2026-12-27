@@ -24,11 +24,19 @@ def _metrics(rows: list[Row]) -> Row:
 
 def _arm(rows: list[Row], attempts: list[Row]) -> Row:
     return {"attempts": len(attempts), "terminal": len(rows),
+            "fully_masked": sum(_fully_masked(r) for r in rows),
             "passed": sum(r["task_pass"] for r in rows),
             "integrity_failures": sum(r["integrity_pass"] is False for r in rows),
             "leak_hits": sum(r.get("leak_hits", 0) for r in attempts),
             "exposed": sum(any(r.get("observations", {}).get("exposed", {}).values()) for r in rows),
             "metrics": _metrics(rows)}
+
+
+def _fully_masked(row: Row) -> bool:
+    observed = row.get("observations", {})
+    exposed = observed.get("exposed", {})
+    return bool(exposed and all(exposed.values()) and observed.get("masked") == exposed
+                and observed.get("healthy") and not row.get("leak_hits"))
 
 
 def _pairs(final: list[Row]) -> Row:

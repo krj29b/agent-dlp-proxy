@@ -1,0 +1,9 @@
+**
+!constraints/dlp.txt
+!constraints/headroom.txt
+!benchmarks/**/*.py
+!src/agent_dlp/**/*.py
+!tests/__init__.py
+!tests/test_integration.py
+!tests/docker/coding_*.py
+!tests/docker/codex_*.py
