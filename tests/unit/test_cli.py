@@ -222,7 +222,9 @@ class AgentCliTests(unittest.TestCase):
             self.assertEqual(saved_args, arguments)
             self.assertRegex(proxy_url, r"^http://dlp-[0-9a-f]{32}:[A-Za-z0-9_-]+@127\.0\.0\.1:19080$")
             self.assertEqual(ca_bundle, str(bundle))
-            self.assertEqual(list(sessions_dir(root).glob("*.json")), [])
+            self.assertEqual(
+                [p for p in sessions_dir(root).glob("*.json") if p.name != ".agent-dlp-sessions.json"], [],
+            )
             with (patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
                   patch.object(agent_dlp, "_agent_command", return_value=command)):
                 shared_options = ["--state-dir", str(root), "--proxy-port", "19080", "--vault-scope", "shared"]

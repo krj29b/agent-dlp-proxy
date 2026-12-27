@@ -18,11 +18,29 @@ import re
 import secrets
 import stat
 from tempfile import NamedTemporaryFile
+from typing import Any
 
 
 SESSION_USER_PREFIX = "dlp-"
 SESSION_DIR_NAME = "sessions"
+REGISTRY_MARKER = ".agent-dlp-sessions.json"
+REGISTRY_KIND = "agent_dlp_session_registry"
+SESSION_RECORD_KIND = "agent_dlp_session"
+SESSION_SCHEMA_VERSION = 2
+MAX_SESSION_RECORD_BYTES = 4096
 SCOPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+TOKEN_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_REGISTRY_KEYS = frozenset({"kind", "schema_version", "registry_id"})
+_SESSION_KEYS = frozenset({"kind", "schema_version", "registry_id", "scope_id", "token_hash", "pid"})
+
+
+@dataclass(frozen=True)
+class ClearSessionsResult:
+    """Summary of a session cleanup pass without exposing paths or record contents."""
+
+    removed: int
+    preserved: int
+    trusted: bool
 
 
 @dataclass(frozen=True)
@@ -54,6 +72,95 @@ def _session_path(state_dir: Path, scope_id: str) -> Path | None:
     return sessions_dir(state_dir) / f"{scope_id}.json"
 
 
+def _is_reparse_or_link(info: os.stat_result) -> bool:
+    """Return True if ``info`` describes a symbolic link or Windows reparse point."""
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse_flag)
+
+
+def _current_uid() -> int | None:
+    """Return the effective UID on POSIX platforms, or None on Windows."""
+    geteuid = getattr(os, "geteuid", None)
+    if not callable(geteuid):
+        return None
+    uid = geteuid()
+    return uid if isinstance(uid, int) else None
+
+
+def _is_owned_dir(directory: Path) -> bool:
+    """Return True if ``directory`` is an owned, non-link, private session directory."""
+    try:
+        info = directory.lstat()
+    except OSError:
+        return False
+    if _is_reparse_or_link(info) or not stat.S_ISDIR(info.st_mode):
+        return False
+    uid = _current_uid()
+    if uid is None:
+        return True
+    return info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700
+
+
+def _read_fd_bounded(fd: int) -> bytes | None:
+    """Validate an open POSIX file descriptor and read up to ``MAX_SESSION_RECORD_BYTES``."""
+    uid = _current_uid()
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (uid is not None and info.st_uid != uid):
+            return None
+        if stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MAX_SESSION_RECORD_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(MAX_SESSION_RECORD_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return data if len(data) <= MAX_SESSION_RECORD_BYTES else None
+
+
+def _read_owned_bytes_posix(path: Path) -> bytes | None:
+    """Read a bounded, owned, non-symlink regular file on POSIX via ``O_NOFOLLOW``."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    return _read_fd_bounded(fd)
+
+
+def _read_owned_bytes_windows(path: Path) -> bytes | None:
+    """Read a bounded, non-reparse regular file on Windows."""
+    try:
+        info = path.lstat()
+        if _is_reparse_or_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SESSION_RECORD_BYTES:
+            return None
+        with path.open("rb") as handle:
+            data = handle.read(MAX_SESSION_RECORD_BYTES + 1)
+    except OSError:
+        return None
+    return data if len(data) <= MAX_SESSION_RECORD_BYTES else None
+
+
+def _read_owned_bytes(path: Path) -> bytes | None:
+    """Read a bounded, owned, non-symlink regular file without following links."""
+    return _read_owned_bytes_windows(path) if os.name == "nt" else _read_owned_bytes_posix(path)
+
+
+def _read_owned_json(path: Path) -> dict[str, Any] | None:
+    """Decode an owned JSON object file within the session record size limit."""
+    raw = _read_owned_bytes(path)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _chmod_owner(path: Path, mode: int) -> None:
     """Enforce owner-only file type and permission mode on non-Windows platforms."""
     if os.name == "nt":
@@ -69,53 +176,207 @@ def _chmod_owner(path: Path, mode: int) -> None:
         raise PermissionError("Session storage requires owner-only permissions")
 
 
-def create_session(state_dir: Path) -> SessionCredentials:
-    """Create and persist a hashed local session record, returning bearer credentials."""
-    directory = sessions_dir(state_dir)
+def _ensure_private_dir(directory: Path) -> None:
+    """Create ``directory`` if absent and reject symlinks, reparse points, or unsafe owners."""
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if _is_reparse_or_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise PermissionError("Unsafe session storage owner or file type")
     _chmod_owner(directory, 0o700)
-    scope_id = secrets.token_hex(16)
-    token = secrets.token_urlsafe(24)
-    token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
-    payload = json.dumps({"scope_id": scope_id, "token_hash": token_hash, "pid": os.getpid()}, sort_keys=True)
-    target = directory / f"{scope_id}.json"
+
+
+def _write_json_private(directory: Path, target: Path, payload: dict[str, Any], prefix: str) -> None:
+    """Atomically write a JSON object into ``directory`` with owner-only permissions."""
+    encoded = json.dumps(payload, sort_keys=True)
     temporary: Path | None = None
     try:
         with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=directory, prefix=f".{scope_id}.", suffix=".tmp", delete=False,
+            mode="w", encoding="utf-8", dir=directory, prefix=prefix, suffix=".tmp", delete=False,
         ) as file:
             temporary = Path(file.name)
             _chmod_owner(temporary, 0o600)
-            file.write(payload)
+            file.write(encoded)
         temporary.replace(target)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _read_registry_marker(directory: Path) -> str | None:
+    """Return the verified v2 ``registry_id`` for ``directory``, or None if untrusted."""
+    if not _is_owned_dir(directory):
+        return None
+    marker = directory / REGISTRY_MARKER
+    data = _read_owned_json(marker)
+    if data is None or set(data) != _REGISTRY_KEYS:
+        return None
+    registry_id = data.get("registry_id")
+    if (
+        data.get("kind") != REGISTRY_KIND
+        or type(data.get("schema_version")) is not int
+        or data.get("schema_version") != SESSION_SCHEMA_VERSION
+        or not isinstance(registry_id, str)
+        or not SCOPE_ID_RE.fullmatch(registry_id)
+    ):
+        return None
+    return registry_id
+
+
+def _write_registry_marker(directory: Path, registry_id: str) -> None:
+    """Atomically write the v2 registry ownership marker in ``directory``."""
+    _write_json_private(
+        directory,
+        directory / REGISTRY_MARKER,
+        {"kind": REGISTRY_KIND, "schema_version": SESSION_SCHEMA_VERSION, "registry_id": registry_id},
+        ".registry.",
+    )
+
+
+def _scope_from_filename(directory: Path, path: Path) -> str | None:
+    """Return the scope ID if ``path`` sits directly in ``directory`` as ``<scope>.json``."""
+    if path.parent != directory or path.suffix != ".json":
+        return None
+    scope_id = path.stem
+    return scope_id if SCOPE_ID_RE.fullmatch(scope_id) else None
+
+
+def _valid_session_fields(data: dict[str, Any], scope_id: str, expected_registry_id: str) -> bool:
+    """Validate v2 session record schema, identity binding, and field types."""
+    token_hash = data.get("token_hash")
+    pid = data.get("pid")
+    return (
+        set(data) == _SESSION_KEYS
+        and data.get("kind") == SESSION_RECORD_KIND
+        and type(data.get("schema_version")) is int
+        and data.get("schema_version") == SESSION_SCHEMA_VERSION
+        and data.get("registry_id") == expected_registry_id
+        and data.get("scope_id") == scope_id
+        and isinstance(token_hash, str)
+        and TOKEN_HASH_RE.fullmatch(token_hash) is not None
+        and type(pid) is int
+        and pid > 0
+    )
+
+
+def _read_owned_record(directory: Path, path: Path, expected_registry_id: str) -> dict[str, Any] | None:
+    """Read and validate one owned v2 session record inside ``directory``."""
+    scope_id = _scope_from_filename(directory, path)
+    if scope_id is None:
+        return None
+    data = _read_owned_json(path)
+    if data is None or not _valid_session_fields(data, scope_id, expected_registry_id):
+        return None
+    return data
+
+
+def _count_non_marker_entries(directory: Path) -> int:
+    """Count non-marker entries in ``directory`` without modifying or opening them."""
+    try:
+        return sum(1 for entry in directory.iterdir() if entry.name != REGISTRY_MARKER)
+    except OSError:
+        return 0
+
+
+def prepare_session_registry(state_dir: Path) -> tuple[str, bool]:
+    """Rotate the session registry for a starting stack, preserving any unowned files."""
+    directory = sessions_dir(state_dir)
+    _ensure_private_dir(directory)
+    old_id = _read_registry_marker(directory)
+    if old_id is not None:
+        had_unowned = clear_sessions(state_dir, expected_registry_id=old_id, remove_marker=False).preserved > 0
+    else:
+        had_unowned = _count_non_marker_entries(directory) > 0
+    registry_id = secrets.token_hex(16)
+    _write_registry_marker(directory, registry_id)
+    return registry_id, had_unowned
+
+
+def create_session(state_dir: Path) -> SessionCredentials:
+    """Create and persist a hashed local session record, returning bearer credentials."""
+    directory = sessions_dir(state_dir)
+    _ensure_private_dir(directory)
+    registry_id = _read_registry_marker(directory)
+    if registry_id is None:
+        registry_id = secrets.token_hex(16)
+        _write_registry_marker(directory, registry_id)
+    scope_id = secrets.token_hex(16)
+    token = secrets.token_urlsafe(24)
+    token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+    payload: dict[str, Any] = {
+        "kind": SESSION_RECORD_KIND,
+        "schema_version": SESSION_SCHEMA_VERSION,
+        "registry_id": registry_id,
+        "scope_id": scope_id,
+        "token_hash": token_hash,
+        "pid": os.getpid(),
+    }
+    _write_json_private(directory, directory / f"{scope_id}.json", payload, f".{scope_id}.")
     return SessionCredentials(scope_id=scope_id, token=token)
 
 
-def delete_session(state_dir: Path, scope_id: str) -> None:
-    """Delete a local session record if present."""
+def delete_session(state_dir: Path, scope_id: str) -> bool:
+    """Delete an owned local session record if valid and present."""
     path = _session_path(state_dir, scope_id)
-    if path is not None:
-        path.unlink(missing_ok=True)
-
-
-def clear_sessions(state_dir: Path) -> None:
-    """Remove all local session records for a stopped or starting stack."""
+    if path is None:
+        return False
     directory = sessions_dir(state_dir)
-    if not directory.is_dir():
-        return
-    for entry in directory.glob("*.json"):
-        entry.unlink(missing_ok=True)
-    with suppress(OSError):
-        directory.rmdir()
+    registry_id = _read_registry_marker(directory)
+    if registry_id is None or _read_owned_record(directory, path, registry_id) is None:
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
+def _unlink_owned_entries(directory: Path, registry_id: str) -> tuple[int, int]:
+    """Delete only validated v2 records belonging to ``registry_id``; count preserved entries."""
+    removed = 0
+    preserved = 0
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return 0, 0
+    for entry in entries:
+        if entry.name == REGISTRY_MARKER:
+            continue
+        if _read_owned_record(directory, entry, registry_id) is not None:
+            with suppress(OSError):
+                entry.unlink(missing_ok=True)
+                removed += 1
+        else:
+            preserved += 1
+    return removed, preserved
+
+
+def clear_sessions(
+    state_dir: Path,
+    *,
+    expected_registry_id: str | None = None,
+    remove_marker: bool = True,
+) -> ClearSessionsResult:
+    """Remove owned session records for the verified registry, preserving unknown files."""
+    directory = sessions_dir(state_dir)
+    if not (directory.exists() or directory.is_symlink()):
+        return ClearSessionsResult(0, 0, True)
+    registry_id = _read_registry_marker(directory)
+    if registry_id is None or (expected_registry_id is not None and registry_id != expected_registry_id):
+        return ClearSessionsResult(0, _count_non_marker_entries(directory), False)
+    removed, preserved = _unlink_owned_entries(directory, registry_id)
+    if remove_marker:
+        with suppress(OSError):
+            (directory / REGISTRY_MARKER).unlink(missing_ok=True)
+        with suppress(OSError):
+            directory.rmdir()
+    return ClearSessionsResult(removed, preserved, True)
 
 
 def session_exists(state_dir: Path, scope_id: str) -> bool:
-    """Return whether a valid, non-symlink session record exists for scope_id."""
+    """Return whether a valid, owned, non-link v2 session record exists for ``scope_id``."""
     path = _session_path(state_dir, scope_id)
-    return path is not None and not path.is_symlink() and path.is_file()
+    if path is None:
+        return False
+    directory = sessions_dir(state_dir)
+    registry_id = _read_registry_marker(directory)
+    return registry_id is not None and _read_owned_record(directory, path, registry_id) is not None
 
 
 def _parse_basic_auth(header: str | None) -> tuple[str, str] | None:
@@ -137,22 +398,20 @@ def _parse_basic_auth(header: str | None) -> tuple[str, str] | None:
 
 
 def verify_proxy_authorization(state_dir: Path, header: str | None) -> str | None:
-    """Validate Proxy-Authorization Basic credentials against the local session registry."""
+    """Validate Proxy-Authorization Basic credentials against the owned local session registry."""
     parsed = _parse_basic_auth(header)
     if parsed is None:
         return None
     scope_id, token = parsed
     path = _session_path(state_dir, scope_id)
-    if path is None or path.is_symlink() or not path.is_file():
+    if path is None:
         return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    directory = sessions_dir(state_dir)
+    registry_id = _read_registry_marker(directory)
+    if registry_id is None:
         return None
-    if not isinstance(data, dict) or data.get("scope_id") != scope_id:
-        return None
-    stored_hash = data.get("token_hash")
-    if not isinstance(stored_hash, str):
+    data = _read_owned_record(directory, path, registry_id)
+    if data is None:
         return None
     actual_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    return scope_id if hmac.compare_digest(actual_hash, stored_hash) else None
+    return scope_id if hmac.compare_digest(actual_hash, str(data["token_hash"])) else None

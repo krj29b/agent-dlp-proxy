@@ -502,3 +502,80 @@ class LifecycleTests(unittest.TestCase):
         ):
             legacy = stack_health.components(dlp_cfg, legacy_state, {10: legacy_owner}, probe=True)
         self.assertEqual(legacy, [{"name": "mitmdump", "port": dlp_cfg.proxy_port, "state": "ready"}])
+
+    def test_stop_binds_cleanup_to_started_registry_across_config_changes(self) -> None:
+        from agent_dlp.proxy.session import create_session, session_exists, sessions_dir
+
+        with tempfile.TemporaryDirectory() as folder_a, tempfile.TemporaryDirectory() as folder_b:
+            cfg_a = replace(DEFAULT_CONFIG, state_dir=Path(folder_a), mode=Mode.DLP_ONLY)
+            cfg_b = replace(DEFAULT_CONFIG, state_dir=Path(folder_b), mode=Mode.DLP_ONLY)
+            cfg_a.ca_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_a.ca_dir / "mitmproxy-ca-cert.pem").write_text("cert", encoding="utf-8")
+            cfg_b.ca_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_b.ca_dir / "mitmproxy-ca-cert.pem").write_text("cert", encoding="utf-8")
+            foreign_b = sessions_dir(cfg_b.state_dir) / "foreign.json"
+            foreign_b.parent.mkdir(parents=True, exist_ok=True)
+            foreign_b.write_bytes(b'{"owner":"b"}')
+            creds_b = create_session(cfg_b.state_dir)
+
+            with (
+                patch.object(stack, "protect_ca_directory"),
+                patch.object(stack, "service_environment", return_value={}),
+                patch.object(stack, "service_commands", return_value=[]),
+                patch.object(stack, "launch_services", return_value=[]) as launch,
+                patch.object(stack, "wait_until_ready"),
+                patch.object(stack_health, "listening", return_value=False),
+                redirect_stdout(StringIO()),
+            ):
+                def write_starting(*_args: object, **kwargs: object) -> list[Any]:
+                    write_state(self.path, StackState(
+                        processes=[self.record],
+                        config=cfg_a.fingerprint(),
+                        policy=Policy().fingerprint(),
+                        mode=cfg_a.mode,
+                        phase=Phase.STARTING,
+                        session_registry=cast(dict[str, str] | None, kwargs.get("session_registry")),
+                    ))
+                    return []
+
+                launch.side_effect = write_starting
+                stack.start(cfg_a)
+
+            creds_a = create_session(cfg_a.state_dir)
+            unrelated_a = sessions_dir(cfg_a.state_dir) / "keep.json"
+            unrelated_a.write_bytes(b'{"owner":"other"}')
+
+            # Stop using config B must retire only A's owned records and preserve B completely.
+            with patch.object(stack_health, "owned_processes", return_value={}):
+                stack.stop(cfg_b)
+            self.assertFalse(session_exists(cfg_a.state_dir, creds_a.scope_id))
+            self.assertEqual(unrelated_a.read_bytes(), b'{"owner":"other"}')
+            self.assertTrue(session_exists(cfg_b.state_dir, creds_b.scope_id))
+            self.assertEqual(foreign_b.read_bytes(), b'{"owner":"b"}')
+
+            # Repeated stop with no running stack is a silent no-op.
+            with redirect_stderr(err := StringIO()):
+                stack.stop(cfg_b)
+            self.assertEqual(err.getvalue(), "")
+            self.assertTrue(session_exists(cfg_b.state_dir, creds_b.scope_id))
+
+            # Legacy process state without session_registry must never bulk-delete config.state_dir.
+            write_state(self.path, StackState(processes=[self.record], config=cfg_b.fingerprint(), phase=Phase.READY))
+            with patch.object(stack_health, "owned_processes", return_value={}), redirect_stderr(legacy_err := StringIO()):
+                stack.stop(cfg_b)
+            self.assertTrue(session_exists(cfg_b.state_dir, creds_b.scope_id))
+            self.assertIn("session files", legacy_err.getvalue())
+
+            # Interrupted startup retires only the started registry's owned records.
+            creds_a2 = create_session(cfg_a.state_dir)
+            reg_id = json.loads((sessions_dir(cfg_a.state_dir) / ".agent-dlp-sessions.json").read_text(encoding="utf-8"))["registry_id"]
+            write_state(self.path, StackState(
+                processes=[self.record],
+                config=cfg_a.fingerprint(),
+                phase=Phase.STARTING,
+                session_registry={"state_dir": str(cfg_a.state_dir.resolve()), "registry_id": reg_id},
+            ))
+            with patch.object(stack_health, "owned_processes", return_value={}):
+                stack.stop(cfg_b)
+            self.assertFalse(session_exists(cfg_a.state_dir, creds_a2.scope_id))
+            self.assertTrue(session_exists(cfg_b.state_dir, creds_b.scope_id))
