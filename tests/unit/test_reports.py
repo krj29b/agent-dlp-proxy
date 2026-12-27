@@ -508,12 +508,22 @@ class SessionReportTests(unittest.TestCase):
             cfg.ca_bundle.parent.mkdir(parents=True, exist_ok=True)
             cfg.ca_bundle.write_text("dummy", encoding="utf-8")
             sample_stats = {"uses_headroom": True, "headroom": None, "dlp": None}
+            import subprocess as real_subprocess
+            real_popen = real_subprocess.Popen
+
+            def fake_popen(rc: int) -> Any:
+                def _popen(cmd: list[str], *a: Any, **k: Any) -> Any:
+                    if cmd and cmd[0] == "claude":
+                        return SimpleNamespace(wait=lambda: rc, poll=lambda: rc)
+                    return real_popen(cmd, *a, **k)
+                return _popen
+
             with (
                 patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
                 patch.object(stack, "stack_lock", return_value=nullcontext()),
                 patch.object(stack, "ensure"),
                 patch.object(stack_stats, "stats_report", return_value=sample_stats),
-                patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=7)),
+                patch.object(agent_dlp.subprocess, "Popen", side_effect=fake_popen(7)),
                 redirect_stderr(err_out := StringIO()),
             ):
                 rc = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=report_path)
@@ -530,7 +540,7 @@ class SessionReportTests(unittest.TestCase):
                 patch.object(stack, "ensure"),
                 patch.object(stack_stats, "stats_report", side_effect=OSError("unavailable")),
                 patch("agent_dlp.stack.report.write_session_report", side_effect=OSError("disk full")),
-                patch.object(agent_dlp.subprocess, "run", return_value=SimpleNamespace(returncode=3)),
+                patch.object(agent_dlp.subprocess, "Popen", side_effect=fake_popen(3)),
                 redirect_stderr(fail_err := StringIO()),
             ):
                 rc_fail = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=report_path)
@@ -900,19 +910,25 @@ class SessionReportTests(unittest.TestCase):
                     case_sr.write_text("# Outcome\nOK\n", encoding="utf-8")
                     return SimpleNamespace(returncode=0, stdout="")
 
+                def _popen_claude(*args: Any, **kwargs: Any) -> Any:
+                    res = fake_run(*args, **kwargs)
+                    return SimpleNamespace(wait=lambda: res.returncode, poll=lambda: 0)
+
                 with (
                     patch("agent_dlp.stack.hook_state.eval_artifacts_dir", return_value=case_dir),
                     patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
                     patch.object(stack, "stack_lock", return_value=nullcontext()),
                     patch.object(stack, "ensure"),
                     patch.object(stack_stats, "stats_report", side_effect=lambda **_kw: next(seq)),
+                    patch.object(agent_dlp.subprocess, "Popen", side_effect=_popen_claude) as popen_mock,
                     patch.object(agent_dlp.subprocess, "run", side_effect=fake_run) as run_mock,
                     patch.object(Path, "home", return_value=case_home),
                     redirect_stderr(StringIO()),
                 ):
                     rc = agent_dlp._run_agent("claude", [], cfg, legacy_wrapper=False, save_report=case_report, self_report=with_sr)
                 self.assertEqual(rc, main_rc)
-                self.assertEqual(len([c for c in run_mock.call_args_list if c.args[0][0] == "claude"]), 2 if with_sr else 1)
+                total_claude = len([c for c in [*popen_mock.call_args_list, *run_mock.call_args_list] if c.args[0][0] == "claude"])
+                self.assertEqual(total_claude, 2 if with_sr else 1)
                 return json.loads(case_report.read_text(encoding="utf-8"))
 
             import subprocess

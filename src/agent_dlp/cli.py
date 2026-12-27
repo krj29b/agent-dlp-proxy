@@ -33,9 +33,8 @@ from agent_dlp.dlp.local import (
 )
 from agent_dlp.dlp.policy import PolicyError, load_policy
 from agent_dlp.config import (
-    BOOL_KEYS, ENV_KEYS, LOOPBACK, ROOT, ConfigError, RoutePolicy, RuntimeConfig, VaultScope, load_runtime_config,
-    local_policy_path,
-    local_selection_options,
+    BOOL_KEYS, DEFAULT_CONFIG, ENV_KEYS, LOOPBACK, ROOT, ConfigError, RoutePolicy, RuntimeConfig, VaultScope,
+    load_runtime_config, local_policy_path, local_selection_options,
 )
 from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session
 
@@ -247,17 +246,22 @@ def _agent_command(agent: str) -> list[str]:
 
 
 def _agent_environment(config: RuntimeConfig, session: SessionCredentials | None = None) -> dict[str, str]:
-    """Build the child process environment with proxy URL and CA bundle variables."""
+    """Build the child process environment with proxy URL, merged NO_PROXY, and merged CA bundle."""
+    from agent_dlp.stack.ca import collect_extra_ca_pem, merge_no_proxy, write_merged_ca_bundle
+
     env = os.environ.copy()
     proxy = session.proxy_url(LOOPBACK, config.proxy_port) if session is not None else config.proxy_url
-    bundle = str(config.ca_bundle)
+    no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy"))
+    extra_pem = collect_extra_ca_pem(config, env, strict_config=False)
+    bundle_path = write_merged_ca_bundle(config.ca_bundle, extra_pem, config.state_dir)
+    bundle = str(bundle_path)
     env.update(
-        HTTP_PROXY=proxy, HTTPS_PROXY=proxy, NO_PROXY=f"localhost,{LOOPBACK}",
+        HTTP_PROXY=proxy, HTTPS_PROXY=proxy, NO_PROXY=no_proxy,
         NODE_EXTRA_CA_CERTS=bundle, SSL_CERT_FILE=bundle, REQUESTS_CA_BUNDLE=bundle,
-        CODEX_CA_CERTIFICATE=bundle,
+        CURL_CA_BUNDLE=bundle, CODEX_CA_CERTIFICATE=bundle,
     )
     if sys.platform != "win32":
-        env.update(http_proxy=proxy, https_proxy=proxy, no_proxy=env["NO_PROXY"])
+        env.update(http_proxy=proxy, https_proxy=proxy, no_proxy=no_proxy)
     return env
 
 
@@ -324,7 +328,7 @@ def _prepare_eval_hooks(
     """Inject eval lifecycle hook arguments and env vars for supported agents."""
     eval_dir.mkdir(parents=True, exist_ok=True)
     extra_env = {"AGENT_DLP_HOOK_FILE": str(hook_file), "AGENT_DLP_SCOPE_ID": eval_dir.name}
-    base_cmd = [sys.executable, "-m", "agent_dlp.stack.report", "--hook"]
+    base_cmd = [sys.executable, "-P", "-m", "agent_dlp.stack.report", "--hook"]
     if agent == "claude" and "--settings" not in launch_args:
         hook_cmd = shlex.join([*base_cmd, "claude-stop", "--hook-file", str(hook_file)])
         overlay = {
@@ -579,6 +583,35 @@ def _capture_and_self_report(
     return frozen
 
 
+def _wait_for_agent(proc: subprocess.Popen[bytes]) -> int:
+    """Wait for the launched agent without force-killing it on Ctrl+C; forward SIGTERM."""
+    import signal
+    import threading
+
+    in_main = threading.current_thread() is threading.main_thread()
+    prev_int: Any = None
+    prev_term: Any = None
+    if in_main:
+        prev_int = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if hasattr(signal, "SIGTERM"):
+            def _forward_term(_signum: int, _frame: Any) -> None:
+                if proc.poll() is None:
+                    with suppress(OSError):
+                        proc.terminate()
+            prev_term = signal.signal(signal.SIGTERM, _forward_term)
+    try:
+        while True:
+            try:
+                return proc.wait()
+            except KeyboardInterrupt:
+                continue
+    finally:
+        if in_main:
+            signal.signal(signal.SIGINT, prev_int)
+            if prev_term is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, prev_term)
+
+
 def _run_agent(
     agent: str,
     arguments: list[str],
@@ -605,10 +638,10 @@ def _run_agent(
             agent, launch_args, env, save_report=save_report, self_report=self_report, scope_id=scope_id,
         )
         try:
-            child = subprocess.run([*command, *launch_args], env=env, check=False)  # noqa: S603
+            child_proc = subprocess.Popen([*command, *launch_args], env=env)  # noqa: S603
         except OSError as exc:
             raise AgentUnavailable(f"Could not launch {agent}. Check the installed executable.") from exc
-        exit_code = _child_exit_status(child.returncode)
+        exit_code = _child_exit_status(_wait_for_agent(child_proc))
         frozen = _capture_and_self_report(
             agent=agent, command=command, config=config, scope_id=scope_id, exit_code=exit_code,
             started_at=started_at, before_stats=before_stats, save_report=save_report,
@@ -893,6 +926,32 @@ def _scan_or_sanitize(args: argparse.Namespace) -> int:
         return 2
 
 
+def _trusted_hook_proxy_session(config_file: str | Path | None) -> Any:
+    """Resolve an active proxy session strictly from trusted config files, never env overrides."""
+    if not (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("http_proxy")
+    ):
+        return None
+    from agent_dlp.hooks.session_proof import verify_active_proxy_session
+
+    try:
+        trusted = load_runtime_config(
+            config_file=str(config_file) if config_file is not None else None,
+            environ={},
+        )
+    except ConfigError:
+        return None
+    return verify_active_proxy_session(
+        trusted_state_dir=trusted.state_dir,
+        trusted_proxy_port=trusted.proxy_port,
+        processes_path=DEFAULT_CONFIG.state_dir / "processes.json",
+        env=os.environ,
+    )
+
+
 def _execute_hook_command(args: argparse.Namespace) -> int:
     from agent_dlp.hooks.adapters import DEFAULT_HOOK_REGISTRY
     from agent_dlp.hooks.engine import execute_hook_stream
@@ -907,6 +966,7 @@ def _execute_hook_command(args: argparse.Namespace) -> int:
         scanner = Scanner(load_policy(policy_path), local_models_only=True)
     except (ConfigError, PolicyError, Exception):
         policy_error = True
+    proxy_session = _trusted_hook_proxy_session(args.config_file) if not policy_error else None
     _, wire = execute_hook_stream(
         adapter,
         sys.stdin.buffer,
@@ -914,6 +974,7 @@ def _execute_hook_command(args: argparse.Namespace) -> int:
         mode=mode,
         policy_error=policy_error,
         metrics_file=args.metrics_file,
+        proxy_session=proxy_session,
     )
     if wire.stdout:
         _write_local_stdout(wire.stdout)

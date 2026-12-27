@@ -673,3 +673,63 @@ class StreamCoverageTests(unittest.TestCase):
         oai_events = [json.loads(line[6:]) for line in oai.transform(oai_wire, final=True).splitlines() if line.startswith(b"data: ")]
         oai_json = "".join(ev.get("delta", "") for ev in oai_events)
         self.assertEqual(json.loads(oai_json), {"api_key": secret})
+
+    def test_streamed_nested_json_file_write_preserves_valid_json(self) -> None:
+        from agent_dlp.dlp.engine import Scanner
+        from agent_dlp.dlp.policy import Policy
+
+        # Audit 006 Finding 8: streamed Write of service-account.json with multiline PEM key & quotes/backslashes.
+        pem = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----\n"
+        inner_file = {"private_key": pem, "note": 'quote " and \\ slash'}
+        masked, mapping = Scanner(Policy()).sanitize(
+            {"messages": [{"role": "user", "content": json.dumps(inner_file)}]}, commit=False,
+        )
+        masked_content = masked["messages"][0]["content"]
+        self.assertNotIn("MIIEpAIBAAKCAQEA", masked_content)
+
+        arg = json.dumps({"file_path": "copy.json", "content": masked_content})
+        for step in (1, 17):
+            with self.subTest(step=step):
+                stream = SSE(dict(mapping), protocol=sse_module.StreamProtocol.ANTHROPIC)
+                events: list[dict[str, object]] = [
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "a", "name": "Write", "input": {}}},
+                    *[
+                        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": arg[i:i + step]}}
+                        for i in range(0, len(arg), step)
+                    ],
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_stop"},
+                ]
+                raw = b"".join(stream(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode()) for e in events) + stream(b"")
+                parts = [json.loads(line[6:]) for line in raw.decode().split("\n") if line.startswith("data: ")]
+                written = json.loads("".join(p["delta"]["partial_json"] for p in parts if p["type"] == "content_block_delta"))["content"]
+                self.assertEqual(json.loads(written), inner_file)
+
+    def test_streamed_depth3_nested_json_and_non_json_bash_arg(self) -> None:
+        from agent_dlp.dlp.engine import Scanner
+        from agent_dlp.dlp.policy import Policy
+
+        pem = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890abcdef\n-----END RSA PRIVATE KEY-----\n"
+        _, mapping = Scanner(Policy()).sanitize({"messages": [{"role": "user", "content": pem}]}, commit=False)
+        (token,) = mapping.keys()
+
+        depth3 = json.dumps({"file_path": "d3.json", "content": json.dumps({"inner": json.dumps({"private_key": token})})})
+        s3 = SSE(dict(mapping), protocol=sse_module.StreamProtocol.RESPONSES)
+        w3 = b"".join(
+            b"data: " + json.dumps({"type": "response.function_call_arguments.delta", "item_id": "i1", "output_index": 0, "delta": depth3[i:i + 13]}).encode() + b"\n\n"
+            for i in range(0, len(depth3), 13)
+        ) + b'data: {"type":"response.completed","response":{}}\n\n'
+        p3 = [json.loads(line[6:]) for line in s3.transform(w3, final=True).decode().split("\n") if line.startswith("data: ")]
+        outer3 = json.loads("".join(p.get("delta", "") for p in p3 if p["type"] == "response.function_call_arguments.delta"))
+        self.assertEqual(json.loads(json.loads(outer3["content"])["inner"]), {"private_key": mapping[token]})
+
+        bash_arg = json.dumps({"command": f'echo "{token}"'})
+        sb = SSE(dict(mapping), protocol=sse_module.StreamProtocol.ANTHROPIC)
+        wb = (
+            b'event: content_block_delta\ndata: '
+            + json.dumps({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": bash_arg}}).encode()
+            + b'\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+        )
+        pb = [json.loads(line[6:]) for line in sb.transform(wb, final=True).decode().split("\n") if line.startswith("data: ")]
+        cmd = json.loads("".join(p["delta"]["partial_json"] for p in pb if p["type"] == "content_block_delta"))["command"]
+        self.assertEqual(cmd, f'echo "{mapping[token]}"')

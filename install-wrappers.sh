@@ -44,7 +44,7 @@ EOF
 }
 
 install_cmd_launcher() {
-    printf '@echo off\r\nif not exist "%s\\.venvs\\runtime\\Scripts\\python.exe" (\r\n    >&2 echo agent-dlp: The DLP runtime is missing. Run ./install.sh.\r\n    exit /b 3\r\n)\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -m agent_dlp %s%%*\r\n' \
+    printf '@echo off\r\nif not exist "%s\\.venvs\\runtime\\Scripts\\python.exe" (\r\n    >&2 echo agent-dlp: The DLP runtime is missing. Run ./install.sh.\r\n    exit /b 3\r\n)\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -P -m agent_dlp %s%%*\r\n' \
         "$win_stack" "$win_stack" "$*${1:+ }"
     printf '\0'
 }
@@ -64,10 +64,10 @@ render_launchers() {
         for agent in codex claude opencode; do
             install_cmd_launcher run --legacy-wrapper "$agent" --
         done
-        printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -m agent_dlp.stack.manager stats %%*\r\n' \
+        printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -P -m agent_dlp.stack.manager stats %%*\r\n' \
             "$win_stack"
         printf '\0'
-        printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -m agent_dlp.stack.manager stop %%*\r\n' \
+        printf '@echo off\r\n"%s\\.venvs\\runtime\\Scripts\\python.exe" -P -m agent_dlp.stack.manager stop %%*\r\n' \
             "$win_stack"
         printf '\0'
     fi

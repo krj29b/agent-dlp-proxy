@@ -23,7 +23,7 @@ from agent_dlp.dlp.types import TOKEN
 
 
 SCHEMA_VERSION = 1
-CORPUS_REVISIONS = {"evaluation": 3, "regression": 6}
+CORPUS_REVISIONS = {"evaluation": 3, "regression": 7}
 ANNOTATION = re.compile(r"⟦([A-Z][A-Z0-9_]*):([^⟦⟧]+)⟧")
 DEFAULT_CATEGORIES = frozenset({
     "SECRET", "IP_ADDRESS", "EMAIL_ADDRESS", "IBAN_CODE", "CREDIT_CARD", "PESEL",
@@ -195,6 +195,9 @@ def _international_pii_regressions() -> tuple[Fixture, ...]:
         fixture("us-phone-parenthesized", "prose", "Fixture telephone: ⟦PHONE_NUMBER:+1 (202) 555-0100⟧."),
         fixture("intl-phone-short", "log", "Dial prefix: +61 12 345."),
         fixture("intl-phone-build-id", "log", "Build tag: release+447700900123"),
+        fixture("diff-iso-timestamp", "log", "+2024-01-16 14:02:11 job ok"),
+        fixture("diff-unix-epoch", "log", "+1700000000"),
+        fixture("signed-byte-offset", "log", "offset +1234567890 bytes"),
     )
 
 

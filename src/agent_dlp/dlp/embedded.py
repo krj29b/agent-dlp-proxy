@@ -23,7 +23,17 @@ type EmbeddedPreservedCallback = Callable[[str, str, EmbeddedPreservedField], No
 type EmbeddedRawScanner = Callable[[str], Sequence[Span]]
 type EmbeddedSpanMasker = Callable[[str, Span], str]
 type TextEdit = tuple[int, int, str]
-type PlainRange = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class _StringToken:
+    """One unedited JSON string token eligible for raw-context span overlay."""
+
+    start: int
+    end: int
+    inner_start: int
+    inner_end: int
+    raw_token: str
 
 _JSON_TOKEN = re.compile(r'\s*(?:("(?:[^"\\]|\\.)*")|([{}[\]:,])|([^"\s{}\[\]:,]+))')
 _OPEN_JSON_FENCE = re.compile(r"^[ \t]*(`{3,})[ \t]*json[ \t]*\r?\n$", re.IGNORECASE | re.ASCII)
@@ -45,6 +55,8 @@ class EmbeddedJsonBudget:
     bytes_used: int = 0
     nodes_used: int = 0
     blocks_used: int = 0
+    skip_initial_blocks: int = 0
+    skipped: int = 0
 
 
 @dataclass
@@ -141,19 +153,25 @@ def _count_nodes_within(root: Any, max_nodes: int, max_struct_depth: int) -> int
 
 def _reserve_json_budget(raw: str, depth: int, budget: EmbeddedJsonBudget) -> bool:
     """Validate container shape, strict JSON syntax, and reserve byte/node budgets."""
-    if depth >= budget.max_depth or not looks_like_json_container(raw):
+    if not looks_like_json_container(raw):
+        return False
+    if depth >= budget.max_depth:
+        budget.skipped += 1
         return False
     remaining_bytes = budget.max_bytes - budget.bytes_used
     if len(raw) > remaining_bytes:
+        budget.skipped += 1
         return False
     raw_bytes = len(raw.encode("utf-8"))
     if raw_bytes > remaining_bytes:
+        budget.skipped += 1
         return False
     parsed = _parse_strict_json(raw)
     if parsed is None:
         return False
     nodes = _count_nodes_within(parsed, budget.max_nodes - budget.nodes_used, budget.max_struct_depth)
     if nodes is None:
+        budget.skipped += 1
         return False
     budget.bytes_used += raw_bytes
     budget.nodes_used += nodes
@@ -226,7 +244,7 @@ def _handle_key_token(
     top: _ContainerFrame,
     opts: _WalkOptions,
     edits: list[TextEdit],
-    plain_ranges: list[PlainRange],
+    tokens: list[_StringToken],
 ) -> None:
     """Process one JSON object key token."""
     decoded = _decode_json_string(token_raw)
@@ -239,7 +257,7 @@ def _handle_key_token(
         if replaced != decoded:
             edits.append((start, end, json.dumps(replaced, ensure_ascii=False)))
         return
-    plain_ranges.append((start + 1, end - 1))
+    tokens.append(_StringToken(start, end, start + 1, end - 1, token_raw))
 
 
 def _handle_value_token(
@@ -249,18 +267,18 @@ def _handle_value_token(
     parent_key: str,
     opts: _WalkOptions,
     edits: list[TextEdit],
-    plain_ranges: list[PlainRange],
+    tokens: list[_StringToken],
 ) -> None:
-    """Process one JSON string value token, keeping unescaped plain ranges for raw-context scanning."""
+    """Process one JSON string value token, keeping unedited tokens for raw-context scanning."""
     decoded = _decode_json_string(token_raw)
     if _is_special_value(decoded, parent_key, token_raw) and opts.transform_value is not None:
         replaced = opts.transform_value(decoded, parent_key, opts.depth + 1)
         if replaced != decoded:
             edits.append((start, end, json.dumps(replaced, ensure_ascii=False)))
             return
-        if "\\" in token_raw or is_secret_value(parent_key, decoded):
+        if is_secret_value(parent_key, decoded):
             return
-    plain_ranges.append((start + 1, end - 1))
+    tokens.append(_StringToken(start, end, start + 1, end - 1, token_raw))
 
 
 def _handle_scalar_token(scalar: str, stack: list[_ContainerFrame], opts: _WalkOptions) -> None:
@@ -271,11 +289,11 @@ def _handle_scalar_token(scalar: str, stack: list[_ContainerFrame], opts: _WalkO
     opts.check_preserved(scalar, stack[-1].current_key if in_object else _governing_key(stack), "number")
 
 
-def _walk_json_tokens(raw: str, opts: _WalkOptions) -> tuple[list[TextEdit], list[PlainRange]]:
-    """Scan tokens of validated JSON ``raw``, collecting special-leaf edits and plain string ranges."""
+def _walk_json_tokens(raw: str, opts: _WalkOptions) -> tuple[list[TextEdit], list[_StringToken]]:
+    """Scan tokens of validated JSON ``raw``, collecting special-leaf edits and unedited string tokens."""
     stack: list[_ContainerFrame] = []
     edits: list[TextEdit] = []
-    plain_ranges: list[PlainRange] = []
+    tokens: list[_StringToken] = []
     for match in _JSON_TOKEN.finditer(raw):
         kind = match.lastindex
         if kind == 1:
@@ -283,35 +301,116 @@ def _walk_json_tokens(raw: str, opts: _WalkOptions) -> tuple[list[TextEdit], lis
             token_raw = raw[start:end]
             top = stack[-1] if stack else None
             if top is not None and top.kind == "object" and top.expecting_key:
-                _handle_key_token(token_raw, start, end, top, opts, edits, plain_ranges)
+                _handle_key_token(token_raw, start, end, top, opts, edits, tokens)
             else:
-                _handle_value_token(token_raw, start, end, _governing_key(stack), opts, edits, plain_ranges)
+                _handle_value_token(token_raw, start, end, _governing_key(stack), opts, edits, tokens)
         elif kind == 2:
             _advance_punct(stack, match.group(2))
         else:
             _handle_scalar_token(match.group(3), stack, opts)
-    return edits, plain_ranges
+    return edits, tokens
+
+
+def _escape_unit_len(raw_token: str, pos: int, limit: int) -> int:
+    """Return raw char length of one JSON escape or literal unit starting at ``pos``."""
+    if raw_token[pos] != "\\" or pos + 1 >= limit:
+        return 1
+    if raw_token[pos + 1] != "u":
+        return 2
+    if pos + 12 <= limit and raw_token[pos + 6 : pos + 8] == "\\u":
+        high = int(raw_token[pos + 2 : pos + 6], 16)
+        low = int(raw_token[pos + 8 : pos + 12], 16)
+        if 0xD800 <= high <= 0xDBFF and 0xDC00 <= low <= 0xDFFF:
+            return 12
+    return 6
+
+
+def _raw_to_decoded_bounds(raw_token: str, rel_start: int, rel_end: int) -> tuple[int, int]:
+    """Map raw offsets inside a JSON string literal to character offsets in its decoded value."""
+    pos, dec_pos, limit = 1, 0, len(raw_token) - 1
+    d_start: int | None = None
+    d_end = 0
+    while pos < limit:
+        step = _escape_unit_len(raw_token, pos, limit)
+        next_pos, next_dec = pos + step, dec_pos + 1
+        if d_start is None and next_pos > rel_start:
+            d_start = dec_pos
+        if next_pos >= rel_end:
+            d_end = next_dec if rel_end > pos else dec_pos
+            break
+        pos, dec_pos = next_pos, next_dec
+    if d_start is None:
+        return dec_pos, dec_pos
+    return d_start, max(d_start, d_end)
+
+
+def _apply_escaped_token_overlays(
+    tok: _StringToken,
+    overlays: list[tuple[int, int, Span]],
+    edits: list[TextEdit],
+    mask_span: EmbeddedSpanMasker,
+) -> None:
+    """Mask non-overlapping decoded sub-spans inside an escaped JSON string token."""
+    decoded = _decode_json_string(tok.raw_token)
+    sub_edits: list[TextEdit] = []
+    cursor = 0
+    for d_start, d_end, span in sorted(overlays, key=lambda item: (item[0], -item[1])):
+        d_start = max(d_start, cursor)
+        while d_end > d_start and decoded[d_end - 1] in "\r\n":
+            d_end -= 1
+        if d_start >= d_end or not decoded[d_start:d_end].strip():
+            continue
+        sub_span = replace(span, start=d_start, end=d_end)
+        sub_edits.append((d_start, d_end, mask_span(decoded, sub_span)))
+        cursor = d_end
+    if sub_edits:
+        rebuilt = _splice_replacements(decoded, sub_edits)
+        edits.append((tok.start, tok.end, json.dumps(rebuilt, ensure_ascii=False)))
+
+
+def _record_raw_overlap(
+    raw: str,
+    idx: int,
+    tok: _StringToken,
+    span: Span,
+    edits: list[TextEdit],
+    escaped_overlays: dict[int, list[tuple[int, int, Span]]],
+    mask_span: EmbeddedSpanMasker,
+) -> None:
+    """Record one raw-span overlap against an unescaped or cross-token escaped JSON string."""
+    ov_start = max(tok.inner_start, span.start)
+    ov_end = min(tok.inner_end, span.end)
+    if ov_start >= ov_end:
+        return
+    if "\\" not in tok.raw_token:
+        if raw[ov_start:ov_end].strip():
+            edits.append((ov_start, ov_end, mask_span(raw, replace(span, start=ov_start, end=ov_end))))
+    elif span.start < tok.start or span.end > tok.end:
+        # Single-token escaped strings were already decoded and scanned by transform_value;
+        # only raw spans crossing token boundaries (e.g. multi-line PEM arrays) apply here.
+        d_start, d_end = _raw_to_decoded_bounds(
+            tok.raw_token, ov_start - tok.start, ov_end - tok.start,
+        )
+        escaped_overlays.setdefault(idx, []).append((d_start, d_end, span))
 
 
 def _merge_raw_spans(
     raw: str,
-    plain_ranges: list[PlainRange],
+    tokens: list[_StringToken],
     edits: list[TextEdit],
     scan_raw: EmbeddedRawScanner,
     mask_span: EmbeddedSpanMasker,
 ) -> None:
-    """Scan original ``raw`` once for label-context detections and keep spans inside plain ranges."""
-    starts = [pair[0] for pair in plain_ranges]
+    """Scan original ``raw`` once for label/multi-line detections across all overlapped JSON strings."""
+    inner_starts = [tok.inner_start for tok in tokens]
+    escaped_overlays: dict[int, list[tuple[int, int, Span]]] = {}
     for span in scan_raw(raw):
-        idx = bisect_right(starts, span.start) - 1
-        if idx < 0:
-            continue
-        inner_start, inner_end = plain_ranges[idx]
-        if not inner_start <= span.start < inner_end:
-            continue
-        # An unquoted value can run into the closing quote. Everything before the quote still has to be masked.
-        clipped = span if span.end <= inner_end else replace(span, end=inner_end)
-        edits.append((clipped.start, clipped.end, mask_span(raw, clipped)))
+        idx = max(0, bisect_right(inner_starts, span.start) - 1)
+        while idx < len(tokens) and tokens[idx].inner_start < span.end:
+            _record_raw_overlap(raw, idx, tokens[idx], span, edits, escaped_overlays, mask_span)
+            idx += 1
+    for idx, overlays in escaped_overlays.items():
+        _apply_escaped_token_overlays(tokens[idx], overlays, edits, mask_span)
 
 
 def _splice_replacements(raw: str, replacements: list[TextEdit]) -> str:
@@ -361,9 +460,9 @@ def _is_closing_fence(line: str, min_ticks: int) -> bool:
     return not tail.strip(" \t")
 
 
-def find_json_fences(text: str, max_blocks: int) -> list[tuple[int, int]]:
-    """Locate ``(body_start, body_end)`` spans for up to ``max_blocks`` fenced JSON blocks."""
-    if "```" not in text or max_blocks <= 0:
+def find_json_fences(text: str, max_blocks: int | None = None) -> list[tuple[int, int]]:
+    """Locate ``(body_start, body_end)`` spans for fenced JSON blocks (up to ``max_blocks`` if given)."""
+    if "```" not in text or (max_blocks is not None and max_blocks <= 0):
         return []
     fences: list[tuple[int, int]] = []
     offset = 0
@@ -379,7 +478,7 @@ def find_json_fences(text: str, max_blocks: int) -> list[tuple[int, int]]:
         elif _is_closing_fence(line, open_ticks):
             fences.append((body_start, offset))
             open_ticks = 0
-            if len(fences) >= max_blocks:
+            if max_blocks is not None and len(fences) >= max_blocks:
                 break
         offset = line_end
     return fences
@@ -414,6 +513,28 @@ def _transform_one_fence(
     return new_body if new_body is not None else _apply_fallback(body, fallback_text)
 
 
+def _select_fences_for_budget(
+    all_fences: list[tuple[int, int]], budget: EmbeddedJsonBudget,
+) -> list[tuple[int, int]]:
+    """Select the newest fenced JSON blocks within ``budget``, skipping oldest excess blocks."""
+    fences = all_fences
+    if budget.skip_initial_blocks > 0:
+        drop = min(len(fences), budget.skip_initial_blocks)
+        budget.skip_initial_blocks -= drop
+        fences = fences[drop:]
+        if not fences:
+            return []
+    remaining = budget.max_blocks - budget.blocks_used
+    if remaining <= 0:
+        budget.skipped += len(fences)
+        return []
+    if len(fences) > remaining:
+        budget.skipped += len(fences) - remaining
+        fences = fences[-remaining:]
+    budget.blocks_used += len(fences)
+    return fences
+
+
 def transform_fenced_json(
     text: str,
     *,
@@ -426,12 +547,17 @@ def transform_fenced_json(
     fallback_text: Callable[[str], str] | None = None,
 ) -> str | None:
     """Transform fenced ``json`` code blocks inside ``text``, preserving unchanged text verbatim."""
-    if depth >= budget.max_depth or "```" not in text:
+    if "```" not in text:
         return None
-    fences = find_json_fences(text, budget.max_blocks - budget.blocks_used)
+    all_fences = find_json_fences(text)
+    if not all_fences:
+        return None
+    if depth >= budget.max_depth:
+        budget.skipped += len(all_fences)
+        return None
+    fences = _select_fences_for_budget(all_fences, budget)
     if not fences:
         return None
-    budget.blocks_used += len(fences)
     parts: list[str] = []
     cursor = 0
     changed = False
@@ -505,6 +631,18 @@ def _restore_one_fence(
     return restored_body if restored_body is not None else fallback_text(body)
 
 
+def _select_restore_fences(text: str, depth: int, budget: EmbeddedJsonBudget) -> list[tuple[int, int]]:
+    """Select newest fenced JSON blocks within remaining budget when restoration is possible."""
+    if depth >= budget.max_depth or "```" not in text or "[REDACTED_" not in text:
+        return []
+    remaining = budget.max_blocks - budget.blocks_used
+    if remaining <= 0:
+        return []
+    fences = find_json_fences(text)[-remaining:]
+    budget.blocks_used += len(fences)
+    return fences
+
+
 def restore_fenced_json(
     text: str,
     *,
@@ -515,12 +653,9 @@ def restore_fenced_json(
     encode_token: Callable[[str], str] | None = None,
 ) -> str | None:
     """Restore placeholders inside fenced ``json`` blocks and surrounding prose verbatim."""
-    if depth >= budget.max_depth or "```" not in text or "[REDACTED_" not in text:
-        return None
-    fences = find_json_fences(text, budget.max_blocks - budget.blocks_used)
+    fences = _select_restore_fences(text, depth, budget)
     if not fences:
         return None
-    budget.blocks_used += len(fences)
     parts: list[str] = []
     cursor = 0
     changed = False

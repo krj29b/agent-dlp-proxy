@@ -13,10 +13,11 @@ from http.client import HTTPException, HTTPResponse
 from importlib.util import find_spec
 import json
 from pathlib import Path
+import sys
 from typing import TYPE_CHECKING, Literal
 
 from agent_dlp.dlp.policy import PolicyError, load_policy
-from agent_dlp.config import ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
+from agent_dlp.config import ROOT, ConfigError, Mode, RoutePolicy, RuntimeConfig, load_runtime_config
 from agent_dlp.stack import manager as stack
 
 if TYPE_CHECKING:
@@ -219,10 +220,18 @@ def _strict_route_probe(services: RunningStack) -> Diagnostic:
                   "Check that strict route policy blocks unregistered requests before forwarding.")
 
 
+def _ensure_checkout_root_on_path() -> None:
+    """Expose the trusted checkout root for ``tests.test_integration`` under ``python -P``."""
+    root = str(ROOT)
+    if (ROOT / "tests" / "test_integration.py").is_file() and root not in sys.path:
+        sys.path.append(root)
+
+
 def _protocol_probe(config: RuntimeConfig) -> tuple[list[Diagnostic], list[RouteResult]]:
     checks: list[Diagnostic] = []
     results: list[RouteResult] = []
     try:
+        _ensure_checkout_root_on_path()
         from tests.test_integration import running_stack
 
         with running_stack(mode=config.mode, route_policy=config.route_policy, protocol_probe=True) as services:

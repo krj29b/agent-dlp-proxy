@@ -241,3 +241,42 @@ class RuntimeConfigTests(unittest.TestCase):
             problems.raise_if_any()
         self.assertEqual(len(exc_info.exception.errors), 3)
         self.assertIn("Additional configuration errors omitted (limit 3).", str(exc_info.exception))
+
+    def test_upstream_proxy_and_extra_ca_bundle_config_and_wiring(self) -> None:
+        from types import SimpleNamespace
+        from typing import Any, cast
+        from agent_dlp.proxy.addon import DLP
+        from agent_dlp.stack import manager as stack
+
+        cfg = load_runtime_config(
+            overrides={"upstream_proxy": "http://egress.corp:3128", "mode": "dlp-only"},
+            environ={},
+        )
+        self.assertEqual(cfg.upstream_proxy, "http://egress.corp:3128")
+        cmds = {name: cmd for name, _, cmd in stack.service_commands(cfg)}
+        self.assertIn("upstream:http://egress.corp:3128", cmds["mitmdump"])
+
+        combined = load_runtime_config(
+            overrides={"upstream_proxy": "http://egress.corp:3128", "mode": "combined"},
+            environ={},
+        )
+        env = stack.service_environment(combined)
+        self.assertEqual(env["HTTPS_PROXY"], "http://egress.corp:3128")
+        self.assertIn("localhost,127.0.0.1", env["NO_PROXY"])
+        addon = DLP()
+        addon.config = combined
+        ext_data = SimpleNamespace(server=SimpleNamespace(address=("api.openai.com", 443), via=None))
+        addon.server_connect(cast(Any, ext_data))
+        self.assertEqual(ext_data.server.via, ("http", ("egress.corp", 3128)))
+        local_data = SimpleNamespace(server=SimpleNamespace(address=("127.0.0.1", 8781), via=None))
+        addon.server_connect(cast(Any, local_data))
+        self.assertIsNone(local_data.server.via)
+
+        for bad in (
+            "http://user:pass@egress.corp:3128",
+            "http://127.0.0.1:8080",
+            "socks5://egress.corp:1080",
+            "http://egress.corp:3128/path",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                load_runtime_config(overrides={"upstream_proxy": bad}, environ={})

@@ -25,7 +25,7 @@ from agent_dlp.dlp.policy import POLICY_FINGERPRINT_ENV, load_policy
 from agent_dlp.proxy.routes import BACKEND_DEFAULT_ORIGINS, RouteRegistry
 from agent_dlp.proxy.session import clear_sessions, prepare_session_registry
 from agent_dlp.stack import health, stats as stack_stats
-from agent_dlp.stack.ca import protect_ca_directory
+from agent_dlp.stack.ca import collect_extra_ca_pem, merge_no_proxy, protect_ca_directory
 from agent_dlp.stack.state import Phase, StackState, read_state, write_state
 
 if TYPE_CHECKING:
@@ -187,7 +187,7 @@ def _bounded_command(name: str, command: list[str], log: Path) -> list[str]:
     if not Path(command[0]).is_file():
         raise FileNotFoundError
     env, entry_point = (".venvs/runtime", "mitmdump") if name == "mitmdump" else (".venvs/headroom", "headroom")
-    return [executable(env, "python"), str(PACKAGE_ROOT / "stack" / "runner.py"), str(log), entry_point, *command[1:]]
+    return [executable(env, "python"), "-P", str(PACKAGE_ROOT / "stack" / "runner.py"), str(log), entry_point, *command[1:]]
 
 
 def _record_service(
@@ -271,9 +271,13 @@ def _sanitized_base_env() -> dict[str, str]:
 
 
 def service_environment(
-    config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None, *, policy_fingerprint: str | None = None,
+    config: RuntimeConfig = DEFAULT_CONFIG,
+    routes: RouteRegistry | None = None,
+    *,
+    policy_fingerprint: str | None = None,
+    upstream_ca: Path | None = None,
 ) -> dict[str, str]:
-    """Construct a sanitized subprocess environment with offline and snapshot flags."""
+    """Construct a sanitized subprocess environment with offline, proxy, CA, and snapshot flags."""
     env = _sanitized_base_env()
     env.update(
         HEADROOM_OFFLINE="1", HEADROOM_TELEMETRY="off", HF_HUB_OFFLINE="1",
@@ -281,6 +285,18 @@ def service_environment(
         HF_HUB_DISABLE_TELEMETRY="1", PYTHONUTF8="1", OMP_NUM_THREADS="2",
         HEADROOM_DISABLE_KOMPRESS="1", HEADROOM_KOMPRESS_WARMUP="0",
     )
+    if upstream_ca is not None:
+        env["SSL_CERT_FILE"] = str(upstream_ca)
+        env["REQUESTS_CA_BUNDLE"] = str(upstream_ca)
+    if config.upstream_proxy is not None:
+        no_proxy = merge_no_proxy(os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))
+        env["HTTP_PROXY"] = config.upstream_proxy
+        env["HTTPS_PROXY"] = config.upstream_proxy
+        env["NO_PROXY"] = no_proxy
+        if sys.platform != "win32":
+            env["http_proxy"] = config.upstream_proxy
+            env["https_proxy"] = config.upstream_proxy
+            env["no_proxy"] = no_proxy
     registry = routes if routes is not None else config.routes
     if registry.allowed_base_urls():
         env["HEADROOM_ALLOWED_BASE_URLS"] = ",".join(registry.allowed_base_urls())
@@ -305,18 +321,26 @@ def _headroom_commands(config: RuntimeConfig) -> list[tuple[str, int, list[str]]
 
 
 def service_commands(
-    config: RuntimeConfig = DEFAULT_CONFIG, routes: RouteRegistry | None = None,
+    config: RuntimeConfig = DEFAULT_CONFIG,
+    routes: RouteRegistry | None = None,
+    *,
+    upstream_ca: Path | None = None,
 ) -> list[tuple[str, int, list[str]]]:
     """Assemble launch commands for mitmdump and any mode-enabled Headroom backends."""
     registry = routes if routes is not None else config.routes
     services = _headroom_commands(config) if config.mode.uses_headroom else []
     hosts = registry.allow_hosts_regex()
-    services.append(("mitmdump", config.proxy_port, [
+    mitm_cmd = [
         executable(".venvs/runtime", "mitmdump"), "-s", str(PACKAGE_ROOT / "proxy" / "addon.py"),
         "--listen-host", LOOPBACK, "--set", f"confdir={config.ca_dir}", "--allow-hosts", hosts,
         "--set", "connection_strategy=lazy", "--set", "ssl_insecure=false", "--set", "flow_detail=0",
         "--set", "termlog_verbosity=warn", "-p", str(config.proxy_port),
-    ]))
+    ]
+    if upstream_ca is not None:
+        mitm_cmd.extend(["--set", f"ssl_verify_upstream_trusted_ca={upstream_ca}"])
+    if config.upstream_proxy is not None and not config.mode.uses_headroom:
+        mitm_cmd.extend(["--mode", f"upstream:{config.upstream_proxy}"])
+    services.append(("mitmdump", config.proxy_port, mitm_cmd))
     return services
 
 
@@ -353,16 +377,23 @@ def start(config: RuntimeConfig = DEFAULT_CONFIG) -> None:
                 file=sys.stderr,
             )
         registry_meta = {"state_dir": str(config.state_dir.resolve()), "registry_id": registry_id}
-        env = service_environment(config, policy_fingerprint=policy_fp)
+        extra_pem = collect_extra_ca_pem(config, os.environ)
+        upstream_bytes = Path(certifi.where()).read_bytes() + (b"\n" + extra_pem + b"\n" if extra_pem else b"")
+        upstream_ca: Path | None = None
+        if extra_pem:
+            config.state_dir.mkdir(parents=True, exist_ok=True)
+            upstream_ca = config.state_dir / "upstream-ca-bundle.pem"
+            upstream_ca.write_bytes(upstream_bytes)
+        env = service_environment(config, policy_fingerprint=policy_fp, upstream_ca=upstream_ca)
         wait_until_ready(
             launch_services(
-                service_commands(config), env, config,
+                service_commands(config, upstream_ca=upstream_ca), env, config,
                 policy_fingerprint=policy_fp, session_registry=registry_meta,
             ),
             config,
         )
         ca = (config.ca_dir / "mitmproxy-ca-cert.pem").read_bytes()
-        config.ca_bundle.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + ca)
+        config.ca_bundle.write_bytes(upstream_bytes + b"\n" + ca)
         write_state(STATE, replace(read_state(STATE), phase=Phase.READY, operator=None))
         print(f"Listening on {LOOPBACK} ports", *config.ports)
         print(config.mode.summary)

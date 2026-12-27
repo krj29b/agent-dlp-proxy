@@ -82,10 +82,11 @@ class CapabilityManifest:
     crash_fail_closed: Literal["supported", "unverified", "unsupported"]
     settings_relpath: tuple[str, ...]
     events: tuple[EventCapability, ...]
+    install_supported: bool = True
 
     def supports_strict(self) -> bool:
         """Return whether this runtime verifies fail-closed crash/timeout enforcement."""
-        return self.qualification_tier == "qualified" and self.crash_fail_closed == "supported"
+        return self.install_supported and self.qualification_tier == "qualified" and self.crash_fail_closed == "supported"
 
     def event_capability(self, event: EventKind) -> EventCapability | None:
         """Return the declared capability for ``event``, or ``None`` if unsupported."""
@@ -102,6 +103,7 @@ class CapabilityManifest:
             "qualification_tier": self.qualification_tier,
             "min_qualified_version": self.min_qualified_version,
             "crash_fail_closed": self.crash_fail_closed,
+            "install_supported": self.install_supported,
             "supports_strict": self.supports_strict(),
             "events": [
                 {"event": item.event.value, "can_block": item.can_block, "coverage": item.coverage}
@@ -121,6 +123,7 @@ class NormalizedEvent:
     texts: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
     has_secret_field: bool = False
+    secret_field_values: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

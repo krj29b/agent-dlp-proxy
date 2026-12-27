@@ -253,7 +253,7 @@ class AgentCliTests(unittest.TestCase):
             with (chdir(workspace),
                   patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
                   patch.object(agent_dlp, "_agent_command", return_value=["test-agent"]),
-                  patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=23)) as launch):
+                  patch.object(agent_dlp.subprocess, "Popen", return_value=Mock(wait=Mock(return_value=23))) as launch):
                 self.assertEqual(agent_dlp.main([*options, "codex", "--", *forwarded]), 23)
                 self.assertEqual(launch.call_args.args[0], ["test-agent", *forwarded])
                 for directory, flags in (
@@ -316,7 +316,7 @@ class AgentCliTests(unittest.TestCase):
             with (self.subTest(status=status), redirect_stderr(StringIO()),
                   patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
                   patch.multiple(stack, stack_lock=nullcontext, ensure=Mock(side_effect=error)),
-                  patch.object(agent_dlp.subprocess, "run") as launch):
+                  patch.object(agent_dlp.subprocess, "Popen") as launch):
                 self.assertEqual(agent_dlp.main(["run", "codex"]), status)
                 launch.assert_not_called()
         with redirect_stderr(StringIO()), patch.object(agent_dlp, "which", return_value=None), patch.object(stack, "ensure") as ensure:
@@ -327,7 +327,7 @@ class AgentCliTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as folder, redirect_stderr(StringIO()),
               patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
-              patch.object(agent_dlp.subprocess, "run", side_effect=KeyboardInterrupt) as launch):
+              patch.object(agent_dlp.subprocess, "Popen", side_effect=KeyboardInterrupt) as launch):
             args = ["--state-dir", folder, "run", "codex"]
             self.assertEqual(agent_dlp.main(args), 1)
             launch.assert_not_called()
@@ -342,7 +342,7 @@ class AgentCliTests(unittest.TestCase):
             args = ["--mode", "compression-only", "--state-dir", folder, "run", "codex"]
             with (redirect_stderr(output), patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
                   patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
-                  patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
+                  patch.object(agent_dlp.subprocess, "Popen", return_value=Mock(wait=Mock(return_value=0))) as launch):
                 self.assertEqual(agent_dlp.main(args), 0)
                 self.assertEqual(agent_dlp.main([*args[:-1], "--legacy-wrapper", "codex"]), 2)
                 launch.assert_called_once()
@@ -362,7 +362,7 @@ class AgentCliTests(unittest.TestCase):
               patch.object(agent_dlp, "_agent_command", return_value=["claude"]),
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
               patch.object(stack_stats, "format_stats_snapshot", side_effect=["session stats", OSError()]) as stats,
-              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=27)) as launch):
+              patch.object(agent_dlp.subprocess, "Popen", return_value=Mock(wait=Mock(return_value=27))) as launch):
             (Path(folder) / "ca-bundle.pem").touch()
             args = ["--state-dir", folder, "run", "--legacy-wrapper", "claude", "--", "--", "two words"]
             self.assertEqual(agent_dlp.main(args), 27)
@@ -376,7 +376,7 @@ class AgentCliTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as folder, patch.object(agent_dlp.sys, "platform", "win32"),
               patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
-              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0xC000013A))):
+              patch.object(agent_dlp.subprocess, "Popen", return_value=Mock(wait=Mock(return_value=0xC000013A)))):
             (Path(folder) / "ca-bundle.pem").touch()
             self.assertEqual(agent_dlp.main(["--state-dir", folder, "run", "codex"]), -1073741510)
 
@@ -386,7 +386,7 @@ class AgentCliTests(unittest.TestCase):
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock()),
               patch.object(stack_stats, "format_stats_snapshot", return_value="session stats"),
               redirect_stderr(StringIO()),
-              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=23)) as launch):
+              patch.object(agent_dlp.subprocess, "Popen", return_value=Mock(wait=Mock(return_value=23))) as launch):
             (Path(folder) / "ca-bundle.pem").touch()
             options = ["--state-dir", folder, "run"]
             forwarded = ["run", "--model", "openai/gpt-4o", "two words"]
@@ -410,7 +410,7 @@ class AgentCliTests(unittest.TestCase):
               patch.multiple(stack, stack_lock=nullcontext, ensure=Mock(side_effect=lambda _: print("stack ready"))),
               patch.object(stack_stats, "format_stats_snapshot", return_value="session stats"),
               redirect_stdout(stdout := StringIO()), redirect_stderr(stderr := StringIO()),
-              patch.object(agent_dlp.subprocess, "run", return_value=Mock(returncode=0)) as launch):
+              patch.object(agent_dlp.subprocess, "Popen", return_value=Mock(wait=Mock(return_value=0))) as launch):
             (Path(folder) / "ca-bundle.pem").touch()
             options = ["--state-dir", folder, "run"]
             api = ["api", "get", "/openapi.json"]
@@ -481,19 +481,81 @@ class AgentCliTests(unittest.TestCase):
             self._copy_installer(root)
             python = root / ".venvs/runtime/bin/python"
             python.parent.mkdir(parents=True)
-            python.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nif [[ "$3" == run ]]; then exit 27; fi\n')
+            python.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\nif [[ "$4" == run ]]; then exit 27; fi\n')
             python.chmod(0o755)
             self._check_bash_launcher(bash, root, ["install-wrappers.sh", "--bin-dir", "wrapper bin", "--no-path-update"], 0)
             version = self._check_bash_launcher(bash, root, ["wrapper bin/agent-dlp", "--version"], 0)
-            self.assertEqual(version, ["-m", "agent_dlp", "--version"])
+            self.assertEqual(version, ["-P", "-m", "agent_dlp", "--version"])
             args = ["--", "two words", "zażółć", ""]
             for agent in ("codex", "claude", "opencode"):
                 with self.subTest(agent=agent):
                     lines = self._check_bash_launcher(bash, root, [f"wrapper bin/safe-{agent}", *args], 27)
-                    self.assertEqual(lines, ["-m", "agent_dlp", "run", "--legacy-wrapper", agent, "--", *args])
+                    self.assertEqual(lines, ["-P", "-m", "agent_dlp", "run", "--legacy-wrapper", agent, "--", *args])
                     cmd = root / "wrapper bin" / f"safe-{agent}.cmd"
                     if cmd.is_file():
-                        self.assertIn(f'-m agent_dlp run --legacy-wrapper {agent} -- %*', cmd.read_text())
+                        self.assertIn(f'-P -m agent_dlp run --legacy-wrapper {agent} -- %*', cmd.read_text())
+
+    def test_launchers_ignore_planted_cwd_module_and_upgrade_legacy_cmd(self) -> None:
+        bash = which("bash")
+        if bash is None:
+            self.skipTest("Bash is unavailable")
+        with tempfile.TemporaryDirectory(prefix="dlp safe-p ") as folder:
+            untrusted = Path(folder).resolve() / "untrusted"
+            untrusted.mkdir()
+            (untrusted / "tomllib.py").write_text("raise SystemExit(99)\n", encoding="utf-8")
+            lines = self._check_bash_launcher(bash, untrusted, [str(ROOT / "agent-dlp.sh"), "--version"], 0)
+            self.assertTrue(lines)
+            self.assertRegex(lines[0], r"^agent-dlp \d+\.\d+\.\d+")
+            # Verify scripts/installation.py recognizes and upgrades legacy pre-(-P) .cmd wrappers.
+            bin_dir = Path(folder).resolve() / "bin"
+            bin_dir.mkdir()
+            current_cmd = b'@echo off\r\n"C:\\rt\\python.exe" -P -m agent_dlp %*\r\n'
+            legacy_cmd = b'@echo off\r\n"C:\\rt\\python.exe" -m agent_dlp %*\r\n'
+            cmd_path = bin_dir / "agent-dlp.cmd"
+            cmd_path.write_bytes(legacy_cmd)
+            self.assertTrue(installation.matches(cmd_path, current_cmd))
+            installation.install(bin_dir, {cmd_path: current_cmd})
+            self.assertEqual(cmd_path.read_bytes(), current_cmd)
+
+    def test_audit_006_ctrl_c_waits_for_graceful_child_and_merges_corp_env(self) -> None:
+        # Finding 11: _wait_for_agent does not kill child on KeyboardInterrupt; lets it finish and returns status.
+        calls = [0]
+
+        def slow_wait() -> int:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise KeyboardInterrupt
+            return 17
+
+        fake_proc = Mock(wait=Mock(side_effect=slow_wait), poll=Mock(return_value=None))
+        self.assertEqual(agent_dlp._wait_for_agent(fake_proc), 17)
+        fake_proc.kill.assert_not_called()
+        self.assertEqual(calls[0], 2)
+
+        # Finding 12: _agent_environment merges NO_PROXY and valid user PEM CAs, rejecting private keys.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            base_bundle = root / "ca-bundle.pem"
+            base_bundle.write_text("-----BEGIN CERTIFICATE-----\nBASE\n-----END CERTIFICATE-----\n", encoding="utf-8")
+            corp_ca = root / "corp-ca.pem"
+            corp_ca.write_text("-----BEGIN CERTIFICATE-----\nCORP\n-----END CERTIFICATE-----\n", encoding="utf-8")
+            bad_key = root / "priv.pem"
+            bad_key.write_text("-----BEGIN " + "PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+            cfg = replace(DEFAULT_CONFIG, state_dir=root)
+            with patch.dict(
+                os.environ,
+                {"NO_PROXY": "git.corp, localhost, .internal.corp", "SSL_CERT_FILE": str(corp_ca), "CURL_CA_BUNDLE": str(bad_key)},
+                clear=False,
+            ), redirect_stderr(StringIO()):
+                env = agent_dlp._agent_environment(cfg)
+            self.assertEqual(env["NO_PROXY"], "localhost,127.0.0.1,git.corp,.internal.corp")
+            merged_path = Path(env["SSL_CERT_FILE"])
+            self.assertEqual(env["REQUESTS_CA_BUNDLE"], str(merged_path))
+            self.assertEqual(env["NODE_EXTRA_CA_CERTS"], str(merged_path))
+            merged_text = merged_path.read_text(encoding="utf-8")
+            self.assertIn("BASE", merged_text)
+            self.assertIn("CORP", merged_text)
+            self.assertNotIn("PRIVATE KEY", merged_text)
 
     def _copy_installer(self, root: Path) -> None:
         (root / "scripts").mkdir(parents=True)

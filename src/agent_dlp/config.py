@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import tomllib
+from urllib.parse import SplitResult, urlsplit
 
 from agent_dlp.proxy.routes import DEFAULT_ROUTES, RouteError, RouteRegistry, load_route_registry, validate_routes_for_mode
 
@@ -22,12 +23,21 @@ DEFAULT_CONFIG_FILE = ROOT / "agent-dlp.toml"
 LOOPBACK = "127.0.0.1"
 SNAPSHOT_ENV = "_AGENT_DLP_RUNTIME_SNAPSHOT"
 SECTIONS = {
-    "proxy": {"port": "proxy_port", "vault_scope": "vault_scope", "route_policy": "route_policy"},
+    "proxy": {
+        "port": "proxy_port",
+        "vault_scope": "vault_scope",
+        "route_policy": "route_policy",
+        "upstream_proxy": "upstream_proxy",
+    },
     "headroom": {"anthropic_port": "anthropic_port", "openai_port": "openai_port", "google_port": "google_port"},
     "lifecycle": {"startup_timeout_seconds": "startup_timeout_seconds", "shutdown_timeout_seconds": "shutdown_timeout_seconds"},
     "observability": {"event_log": "event_log"},
     "paths": {
-        "state_dir": "state_dir", "ca_dir": "ca_dir", "routes_files": "routes_files", "dlp_policy_file": "dlp_policy_file",
+        "state_dir": "state_dir",
+        "ca_dir": "ca_dir",
+        "routes_files": "routes_files",
+        "dlp_policy_file": "dlp_policy_file",
+        "extra_ca_bundle": "extra_ca_bundle",
     },
 }
 BOOL_KEYS = frozenset({"event_log"})
@@ -152,6 +162,8 @@ class RuntimeConfig:
     routes_files: tuple[Path, ...] = ()
     routes: RouteRegistry = DEFAULT_ROUTES
     dlp_policy_file: Path | None = None
+    upstream_proxy: str | None = None
+    extra_ca_bundle: Path | None = None
 
     @property
     def policy_path(self) -> Path | None:
@@ -196,6 +208,7 @@ class RuntimeConfig:
         fields["state_dir"], fields["ca_dir"] = str(self.state_dir), str(self.ca_dir)
         fields["routes_files"] = [str(path) for path in self.routes_files]
         fields["dlp_policy_file"] = None if self.dlp_policy_file is None else str(self.dlp_policy_file)
+        fields["extra_ca_bundle"] = None if self.extra_ca_bundle is None else str(self.extra_ca_bundle)
         return fields
 
     def snapshot(self) -> str:
@@ -221,8 +234,46 @@ def _path(value: object, field: str) -> Path:
         raise ConfigError(f"{field} is not a usable local path.") from None
 
 
-def _optional_path(value: object) -> Path | None:
-    return None if value is None else _path(value, "paths.dlp_policy_file")
+def _optional_path(value: object, field: str = "paths.dlp_policy_file") -> Path | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return _path(value, field)
+
+
+def _validate_upstream_endpoint(parsed: SplitResult, port: int | None) -> tuple[str, str, int]:
+    """Validate scheme, host, port, and absence of path/query/fragment."""
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname or port is None or not (1 <= port <= 65535):
+        raise ConfigError("proxy.upstream_proxy must be an http(s)://host:port URL.")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ConfigError("proxy.upstream_proxy must be an http(s)://host:port URL.")
+    return scheme, parsed.hostname.lower(), port
+
+
+def _validate_upstream_parts(parsed: SplitResult, port: int | None, proxy_port: int) -> tuple[str, str, int]:
+    """Validate parsed ``urlsplit`` components of ``proxy.upstream_proxy``."""
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError("proxy.upstream_proxy must not embed credentials.")
+    scheme, host, valid_port = _validate_upstream_endpoint(parsed, port)
+    if host in (LOOPBACK, "localhost", "::1") and valid_port == proxy_port:
+        raise ConfigError("proxy.upstream_proxy must not point to this proxy's own port.")
+    return scheme, host, valid_port
+
+
+def _upstream_proxy(value: object, proxy_port: int) -> str | None:
+    """Validate an optional credential-free ``http(s)://host:port`` upstream proxy URL."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str) or any(ch in value for ch in "\0\r\n"):
+        raise ConfigError("proxy.upstream_proxy must be a single-line http(s)://host:port URL.")
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError:
+        raise ConfigError("proxy.upstream_proxy must be a valid http(s)://host:port URL.") from None
+    scheme, host, valid_port = _validate_upstream_parts(parsed, port, proxy_port)
+    formatted_host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{formatted_host}:{valid_port}"
 
 
 def _directory(value: object, field: str) -> Path:
@@ -417,6 +468,12 @@ def _resolve(
         values, mode, mode_ok, preloaded_routes, collector, skip_keys,
     )
     dlp_policy_file = collector.collect(lambda: _optional_path(values["dlp_policy_file"]), None)
+    extra_ca_bundle = collector.collect(
+        lambda: _optional_path(values.get("extra_ca_bundle"), "paths.extra_ca_bundle"), None,
+    )
+    upstream_proxy = collector.collect(
+        lambda: _upstream_proxy(values.get("upstream_proxy"), proxy_port), None,
+    )
     if mode_ok and ports_ok:
         active_ports = (anthropic_port, openai_port, google_port, proxy_port) if mode.uses_headroom else (proxy_port,)
         if len(set(active_ports)) != len(active_ports):
@@ -438,6 +495,8 @@ def _resolve(
         routes_files=routes_files,
         routes=routes,
         dlp_policy_file=dlp_policy_file,
+        upstream_proxy=upstream_proxy,
+        extra_ca_bundle=extra_ca_bundle,
     )
 
 

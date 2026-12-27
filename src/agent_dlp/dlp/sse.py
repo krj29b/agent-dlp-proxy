@@ -15,6 +15,9 @@ from time import monotonic
 from typing import Any
 
 from agent_dlp.dlp.embedded import (
+    MAX_EMBEDDED_JSON_BLOCKS,
+    MAX_EMBEDDED_JSON_DEPTH,
+    MAX_EMBEDDED_JSON_STRUCT_DEPTH,
     EmbeddedJsonBudget,
     looks_like_json_container,
     restore_embedded_json,
@@ -164,17 +167,18 @@ class OutputBudget:
     limit: int
     replacements: int = 0
 
-    def charge(self, original: str, nested: bool) -> None:
-        """Charge the escaped UTF-8 length of ``original`` or raise OutputLimit."""
+    def charge(self, original: str, escape_levels: int | bool = False) -> None:
+        """Charge the escaped UTF-8 length of ``original`` across ``escape_levels`` or raise OutputLimit."""
+        levels = int(escape_levels)
         if len(original) > self.limit - self.replacements:
             raise OutputLimit("restored text exceeds output limit")
         for offset in range(0, len(original), 4096):
-            escaped = json.dumps(original[offset:offset + 4096], ensure_ascii=False)[1:-1]
-            if nested:
+            escaped = original[offset:offset + 4096]
+            for _ in range(levels + 1):
                 escaped = json.dumps(escaped, ensure_ascii=False)[1:-1]
+                if len(escaped.encode()) > self.limit - self.replacements:
+                    raise OutputLimit("restored text exceeds output limit")
             self.replacements += len(escaped.encode())
-            if self.replacements > self.limit:
-                raise OutputLimit("restored text exceeds output limit")
 
 
 _ACTIVE: ContextVar[OutputBudget | None] = ContextVar("restore_budget", default=None)
@@ -247,6 +251,326 @@ class ReplacementCount:
     total: int = 0
     expected_missing: frozenset[str] = frozenset()
     missing: int = 0
+    on_restore: Callable[[str], None] | None = None
+
+
+_SIMPLE_JSON_ESCAPES: dict[str, str] = {
+    '"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+}
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_JSON_WS = frozenset(" \t\r\n")
+_JSON_NUM_CHARS = frozenset("0123456789+-eE.")
+_JSON_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})[ \t]*json[ \t]*$", re.IGNORECASE | re.ASCII)
+
+
+class _StringDecoder:
+    """Incrementally decode one JSON string literal level and forward decoded chars to a child tracker."""
+
+    def __init__(self, depth: int) -> None:
+        self.depth = depth
+        self.escaped = False
+        self.unicode_buf: list[str] | None = None
+        self.child: _EmbeddedJsonTracker | None = (
+            _EmbeddedJsonTracker(depth + 1) if depth < MAX_EMBEDDED_JSON_DEPTH else None
+        )
+
+    def feed_char(self, ch: str) -> bool:
+        """Consume one raw character inside quotes; return True when the closing quote closes this string."""
+        if self.unicode_buf is not None:
+            return self._feed_unicode(ch)
+        if self.escaped:
+            self.escaped = False
+            if ch == "u":
+                self.unicode_buf = []
+                return False
+            decoded = _SIMPLE_JSON_ESCAPES.get(ch)
+            if decoded is not None and self.child is not None:
+                self.child.feed_char(decoded)
+            return False
+        if ch == "\\":
+            self.escaped = True
+            return False
+        if ch == '"':
+            return True
+        if self.child is not None:
+            self.child.feed_char(ch)
+        return False
+
+    def _feed_unicode(self, ch: str) -> bool:
+        buf = self.unicode_buf
+        if buf is None:
+            return False
+        if ch not in _HEX_CHARS:
+            self.unicode_buf = None
+            return ch == '"'
+        buf.append(ch)
+        if len(buf) == 4:
+            code = int("".join(buf), 16)
+            self.unicode_buf = None
+            if self.child is not None:
+                self.child.feed_char(chr(code))
+        return False
+
+    def active_levels(self) -> int:
+        return 1 + (self.child.active_levels() if self.child is not None else 0)
+
+    def feed_placeholder(self) -> None:
+        if self.child is not None:
+            self.child.feed_placeholder()
+
+
+class _EmbeddedJsonTracker:
+    """Incrementally validate strict JSON (or fenced JSON) inside a decoded string value."""
+
+    def __init__(self, depth: int) -> None:
+        self.depth = depth
+        self.mode = "decide"
+        self.phase = "value"
+        self.stack: list[bool] = []
+        self.in_key = False
+        self.key_escaped = False
+        self.decoder: _StringDecoder | None = None
+        self.fence_ticks = 0
+        self.blocks_used = 0
+        self.line_buf = ""
+
+    def active_levels(self) -> int:
+        if self.mode == "json" and self.decoder is not None:
+            return self.decoder.active_levels()
+        return 0
+
+    def feed_placeholder(self) -> None:
+        if self.mode == "json" and self.decoder is not None:
+            self.decoder.feed_placeholder()
+        else:
+            self.feed_char("x")
+
+    def _abort_to_watch(self) -> None:
+        self.mode = "watch"
+        self.stack.clear()
+        self.in_key = False
+        self.key_escaped = False
+        self.decoder = None
+        self.fence_ticks = 0
+
+    def _enter_json(self, first_ch: str | None) -> None:
+        self.mode = "json"
+        self.phase = "value"
+        self.stack.clear()
+        self.in_key = False
+        self.key_escaped = False
+        self.decoder = None
+        if first_ch is not None:
+            self._feed_json(first_ch)
+
+    def feed_char(self, ch: str) -> None:
+        if self.mode == "decide":
+            if ch in _JSON_WS:
+                return
+            if ch in "{[":
+                self._enter_json(ch)
+                return
+            self.mode = "watch"
+            self.line_buf = ""
+        if self.mode == "watch":
+            self._feed_watch(ch)
+            return
+        if self.fence_ticks:
+            self._track_fence_close(ch)
+            if self.mode != "json":
+                return
+        self._feed_json(ch)
+
+    def _feed_watch(self, ch: str) -> None:
+        if ch in "\r\n":
+            line = self.line_buf
+            self.line_buf = ""
+            if (
+                line
+                and self.blocks_used < MAX_EMBEDDED_JSON_BLOCKS
+                and (match := _JSON_FENCE_OPEN_RE.match(line)) is not None
+            ):
+                self.blocks_used += 1
+                self.fence_ticks = len(match.group(1))
+                self._enter_json(None)
+        elif len(self.line_buf) < 40:
+            self.line_buf += ch
+
+    def _track_fence_close(self, ch: str) -> None:
+        if ch in "\r\n":
+            stripped = self.line_buf.lstrip(" \t")
+            ticks = len(stripped) - len(stripped.lstrip("`"))
+            tail = stripped[ticks:].strip(" \t")
+            self.line_buf = ""
+            if ticks >= self.fence_ticks and not tail:
+                self._abort_to_watch()
+        elif len(self.line_buf) < 40:
+            self.line_buf += ch
+
+    def _feed_json(self, ch: str) -> None:
+        if self.decoder is not None:
+            if self.decoder.feed_char(ch):
+                self.decoder = None
+                self.phase = "after"
+            return
+        if self.in_key:
+            if self.key_escaped:
+                self.key_escaped = False
+            elif ch == "\\":
+                self.key_escaped = True
+            elif ch == '"':
+                self.in_key = False
+                self.phase = "colon"
+            return
+        if self.phase in ("num", "lit") and self._continue_scalar(ch):
+            return
+        if ch in _JSON_WS:
+            return
+        self._dispatch_json_token(ch)
+
+    def _continue_scalar(self, ch: str) -> bool:
+        if self.phase == "num" and ch in _JSON_NUM_CHARS:
+            return True
+        if self.phase == "lit" and ch.isalpha():
+            return True
+        self.phase = "after"
+        return False
+
+    def _dispatch_json_token(self, ch: str) -> None:
+        if self.phase in ("value", "arr_start"):
+            self._handle_value_start(ch)
+        elif self.phase in ("obj_start", "obj_key"):
+            self._handle_object_key(ch)
+        elif self.phase == "colon":
+            if ch == ":":
+                self.phase = "value"
+            else:
+                self._abort_to_watch()
+        elif self.phase == "after":
+            self._handle_after_value(ch)
+        else:
+            self._abort_to_watch()
+
+    def _handle_value_start(self, ch: str) -> None:
+        if ch == "]" and self._can_close_empty_array():
+            self.stack.pop()
+            self.phase = "after" if self.stack else "done"
+        elif ch == "{":
+            self._push_container(True, "obj_start")
+        elif ch == "[":
+            self._push_container(False, "arr_start")
+        elif ch == '"':
+            self.decoder = _StringDecoder(self.depth)
+        else:
+            self._handle_scalar_start(ch)
+
+    def _can_close_empty_array(self) -> bool:
+        return self.phase == "arr_start" and bool(self.stack) and not self.stack[-1]
+
+    def _handle_scalar_start(self, ch: str) -> None:
+        if ch in "-0123456789":
+            self.phase = "num"
+        elif ch in "tfn":
+            self.phase = "lit"
+        else:
+            self._abort_to_watch()
+
+    def _push_container(self, is_obj: bool, next_phase: str) -> None:
+        if len(self.stack) >= MAX_EMBEDDED_JSON_STRUCT_DEPTH:
+            self._abort_to_watch()
+            return
+        self.stack.append(is_obj)
+        self.phase = next_phase
+
+    def _handle_object_key(self, ch: str) -> None:
+        if ch == "}" and self.phase == "obj_start" and self.stack and self.stack[-1]:
+            self.stack.pop()
+            self.phase = "after" if self.stack else "done"
+        elif ch == '"':
+            self.in_key = True
+        else:
+            self._abort_to_watch()
+
+    def _handle_after_value(self, ch: str) -> None:
+        if not self.stack:
+            self._abort_to_watch()
+            return
+        if ch == ",":
+            self.phase = "obj_key" if self.stack[-1] else "value"
+        elif (ch == "}" and self.stack[-1]) or (ch == "]" and not self.stack[-1]):
+            self.stack.pop()
+            self.phase = "after" if self.stack else "done"
+        else:
+            self._abort_to_watch()
+
+
+class _JsonStreamState:
+    """Track string nesting depth across streamed ``json_escaped=True`` tool-argument deltas."""
+
+    def __init__(self) -> None:
+        self._decoder: _StringDecoder | None = None
+
+    def feed(self, text: str) -> None:
+        for ch in text:
+            if self._decoder is not None:
+                if self._decoder.feed_char(ch):
+                    self._decoder = None
+            elif ch == '"':
+                self._decoder = _StringDecoder(1)
+
+    def feed_placeholder(self) -> None:
+        if self._decoder is not None:
+            self._decoder.feed_placeholder()
+
+    def escape_levels(self) -> int:
+        return max(1, self._decoder.active_levels()) if self._decoder is not None else 1
+
+
+def _escape_for_levels(original: str, levels: int) -> str:
+    value = original
+    for _ in range(levels):
+        value = dump(value)[1:-1].decode()
+    return value
+
+
+def _restore_stream_json(
+    text: str,
+    mapping: dict[str, str],
+    state: _JsonStreamState,
+    count: ReplacementCount | None = None,
+) -> str:
+    """Restore placeholders in a streamed JSON-escaped fragment while advancing ``state``."""
+    if _MASK_PREFIX not in text:
+        state.feed(text)
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for match in TOKEN.finditer(text):
+        prefix = text[cursor:match.start()]
+        state.feed(prefix)
+        parts.append(prefix)
+        token = match[0]
+        original = mapping.get(token)
+        if original is None:
+            if count is not None and token in count.expected_missing:
+                count.missing += 1
+            state.feed(token)
+            parts.append(token)
+        else:
+            levels = state.escape_levels()
+            if budget := _ACTIVE.get():
+                budget.charge(original, levels)
+            if count is not None:
+                count.total += 1
+                if count.on_restore is not None:
+                    count.on_restore(original)
+            parts.append(_escape_for_levels(original, levels))
+            state.feed_placeholder()
+        cursor = match.end()
+    tail = text[cursor:]
+    state.feed(tail)
+    parts.append(tail)
+    return "".join(parts)
 
 
 def restore(
@@ -268,6 +592,8 @@ def restore(
             budget.charge(original, json_escaped)
         if count is not None:
             count.total += 1
+            if count.on_restore is not None:
+                count.on_restore(original)
         return dump(original)[1:-1].decode() if json_escaped else original
 
     return TOKEN.sub(replace, text)
@@ -383,6 +709,21 @@ def _is_key_prefix(
     return any(len(tail) < len(key) and key.startswith(tail) for key in mapping)
 
 
+def _find_hold_index(
+    text: str,
+    mapping: dict[str, str],
+    max_key_len: int,
+    sorted_keys: Sequence[str] | None,
+) -> int:
+    scan_start = max(0, len(text) - max_key_len)
+    idx = text.find("[", scan_start)
+    while idx != -1:
+        if _is_key_prefix(text[idx:], mapping, sorted_keys):
+            return idx
+        idx = text.find("[", idx + 1)
+    return -1
+
+
 def split_safe_and_hold(
     text: str,
     mapping: dict[str, str],
@@ -395,14 +736,7 @@ def split_safe_and_hold(
     """Split text into a safe restored prefix and any trailing proper prefix of a mapping key."""
     if not text or not (mapping or (count and count.expected_missing)):
         return text, ""
-    scan_start = max(0, len(text) - max_key_len)
-    hold_at = -1
-    idx = text.find("[", scan_start)
-    while idx != -1:
-        if _is_key_prefix(text[idx:], mapping, sorted_keys):
-            hold_at = idx
-            break
-        idx = text.find("[", idx + 1)
+    hold_at = _find_hold_index(text, mapping, max_key_len, sorted_keys)
     if hold_at == -1:
         return restore(text, mapping, json_escaped=json_escaped, count=count), ""
     return restore(text[:hold_at], mapping, json_escaped=json_escaped, count=count), text[hold_at:]
@@ -736,6 +1070,7 @@ class SSE:
         max_pending_channels: int = MAX_PENDING_CHANNELS,
         max_pending_bytes: int = MAX_PENDING_BYTES,
         expected_missing: frozenset[str] = frozenset(),
+        on_restore: Callable[[str], None] | None = None,
     ) -> None:
         self.next_sequence = 0
         self.protocol = protocol
@@ -758,9 +1093,10 @@ class SSE:
         self.search_from = 0
         self.failed = False
         self.pending: dict[ChannelKey, PendingBuffer] = {}
+        self._json_states: dict[ChannelKey, _JsonStreamState] = {}
         self.pending_bytes = 0
         self.last_sep = b"\n\n"
-        self._replacements = ReplacementCount(expected_missing=expected_missing)
+        self._replacements = ReplacementCount(expected_missing=expected_missing, on_restore=on_restore)
         self.decode_fallbacks: int = 0
         self.aborted: bool = False
         self.limit_exceeded = False
@@ -872,6 +1208,7 @@ class SSE:
 
     def _clear_pending(self) -> None:
         self.pending.clear()
+        self._json_states.clear()
         self.pending_bytes = 0
 
     def _store_pending(self, slot: DeltaSlot, held: str, event_header: bytes) -> bool:
@@ -888,42 +1225,70 @@ class SSE:
         self.pending_bytes += size
         return True
 
+    def _restore_channel_text(
+        self, channel: ChannelKey, text: str, *, json_escaped: bool, count: ReplacementCount,
+    ) -> str:
+        if not json_escaped:
+            return restore(text, self.mapping, json_escaped=False, count=count)
+        state = self._json_states.get(channel)
+        if state is None:
+            if len(self._json_states) >= self.max_pending_channels:
+                return restore(text, self.mapping, json_escaped=True, count=count)
+            state = _JsonStreamState()
+            self._json_states[channel] = state
+        return _restore_stream_json(text, self.mapping, state, count)
+
     def _flush_channels(self, channels: list[ChannelKey], sep: bytes) -> list[bytes]:
         flushed: list[bytes] = []
         for channel in channels:
             pending = self._pop_pending(channel)
             if pending is None or not pending.held:
+                self._json_states.pop(channel, None)
                 continue
-            count = ReplacementCount(expected_missing=self._replacements.expected_missing)
-            restored = restore(pending.held, self.mapping, json_escaped=pending.json_escaped, count=count)
+            count = ReplacementCount(
+                expected_missing=self._replacements.expected_missing,
+                on_restore=self._replacements.on_restore,
+            )
+            restored = self._restore_channel_text(
+                channel, pending.held, json_escaped=pending.json_escaped, count=count,
+            )
+            self._json_states.pop(channel, None)
             payload = pending.flush_template.build_payload(restored)
             flushed.append(pending.event_header + b"data: " + dump(payload) + sep)
             self._replacements.total += count.total
             self._replacements.missing += count.missing
         return flushed
 
-    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes, count: ReplacementCount) -> None:
-        for slot in slots:
-            prev = self._pop_pending(slot.channel)
-            combined = (prev.held if prev is not None else "") + slot.text
-            safe, held = split_safe_and_hold(
-                combined,
-                self.mapping,
-                self.max_key_len,
-                json_escaped=slot.json_escaped,
-                sorted_keys=self._sorted_keys,
-                count=count,
-            )
-            if slot.flush_after and held:
-                safe += restore(held, self.mapping, json_escaped=slot.json_escaped, count=count)
+    def _process_one_slot(
+        self, slot: DeltaSlot, has_keys: bool, event_header: bytes, count: ReplacementCount,
+    ) -> None:
+        prev = self._pop_pending(slot.channel)
+        combined = (prev.held if prev is not None else "") + slot.text
+        if not combined or not has_keys:
+            safe, held = combined, ""
+        else:
+            hold_at = _find_hold_index(combined, self.mapping, self.max_key_len, self._sorted_keys)
+            work, held = (combined, "") if hold_at == -1 else (combined[:hold_at], combined[hold_at:])
+            safe = self._restore_channel_text(slot.channel, work, json_escaped=slot.json_escaped, count=count)
+        if slot.flush_after:
+            if held:
+                safe += self._restore_channel_text(slot.channel, held, json_escaped=slot.json_escaped, count=count)
                 held = ""
-            slot.set_text(safe)
-            if held and not self._store_pending(slot, held, event_header):
-                raise OutputLimit("pending buffer limit")
+            self._json_states.pop(slot.channel, None)
+        slot.set_text(safe)
+        if held and not self._store_pending(slot, held, event_header):
+            raise OutputLimit("pending buffer limit")
+
+    def _process_slots(self, slots: list[DeltaSlot], event_header: bytes, count: ReplacementCount) -> None:
+        has_keys = bool(self.mapping or count.expected_missing)
+        for slot in slots:
+            self._process_one_slot(slot, has_keys, event_header, count)
 
     def _can_bypass(self, event: bytes) -> bool:
         if not (self.mapping or self._replacements.expected_missing):
             return True
+        if self._json_states or b"input_json_delta" in event or b"arguments" in event:
+            return False
         return (
             not self.pending
             and _MASK_PREFIX_BYTES not in event
@@ -942,7 +1307,7 @@ class SSE:
             if self.protocol in (StreamProtocol.ANTHROPIC, StreamProtocol.GEMINI):
                 raise MalformedStream("unexpected completion sentinel")
             self.terminal = True
-            return b"".join(self._flush_channels(list(self.pending), sep)) + event
+            return b"".join(self._flush_channels(list(self.pending.keys() | self._json_states.keys()), sep)) + event
         return self._transform_json_event(event, lines, data, raw, sep)
 
     def _transform_slot_event(
@@ -953,10 +1318,14 @@ class SSE:
         raw: bytes,
         sep: bytes,
     ) -> tuple[bytes, bytes]:
-        count = ReplacementCount(expected_missing=self._replacements.expected_missing)
+        count = ReplacementCount(
+            expected_missing=self._replacements.expected_missing,
+            on_restore=self._replacements.on_restore,
+        )
         self._process_slots(slots, _extract_event_header(lines), count)
         handled = {slot.channel for slot in slots}
-        remaining = [ch for ch in _flush_channels_for_payload(payload, list(self.pending)) if ch not in handled]
+        active = list(self.pending.keys() | self._json_states.keys())
+        remaining = [ch for ch in _flush_channels_for_payload(payload, active) if ch not in handled]
         prefix_bytes = b"".join(self._flush_channels(remaining, sep))
         restored_payload = _restore_non_slot_payload(payload, slots, self.mapping, raw, count)
         transformed = dump(restored_payload)
@@ -967,7 +1336,10 @@ class SSE:
     def _transform_plain_event(self, payload: Any, raw: bytes) -> bytes | None:
         if _MASK_PREFIX_BYTES not in raw and b"\\u" not in raw:
             return None
-        count = ReplacementCount(expected_missing=self._replacements.expected_missing)
+        count = ReplacementCount(
+            expected_missing=self._replacements.expected_missing,
+            on_restore=self._replacements.on_restore,
+        )
         transformed = dump(restore_json(payload, self.mapping, count=count))
         self._replacements.total += count.total
         self._replacements.missing += count.missing
@@ -1032,7 +1404,8 @@ class SSE:
         if slots:
             prefix_bytes, transformed = self._transform_slot_event(payload, lines, slots, raw, sep)
         else:
-            prefix_bytes = b"".join(self._flush_channels(_flush_channels_for_payload(payload, list(self.pending)), sep))
+            active = list(self.pending.keys() | self._json_states.keys())
+            prefix_bytes = b"".join(self._flush_channels(_flush_channels_for_payload(payload, active), sep))
             transformed = self._transform_plain_event(payload, raw)
             if transformed is None:
                 return prefix_bytes + event

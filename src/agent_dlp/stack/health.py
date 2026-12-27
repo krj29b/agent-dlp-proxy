@@ -91,20 +91,31 @@ def ready(
         return False
 
 
-def process_identity(pid: int) -> dict[str, int | float]:
-    """Build a PID and creation-timestamp record to guard against PID reuse."""
+def process_identity(pid: int) -> dict[str, int | float | str]:
+    """Build a PID and creation-timestamp record (plus monotonic Linux start_id) against PID reuse."""
     import psutil
+    from agent_dlp.proxy.session import linux_monotonic_start
 
-    return {"pid": pid, "created": psutil.Process(pid).create_time()}
+    record: dict[str, int | float | str] = {"pid": pid, "created": psutil.Process(pid).create_time()}
+    if (start_id := linux_monotonic_start(pid)) is not None:
+        record["start_id"] = start_id
+    return record
 
 
 def owned_process(item: dict[str, Any]) -> Process | None:
-    """Resolve a live non-zombie process matching the recorded PID and start time."""
+    """Resolve a live non-zombie process matching the recorded PID and start identity."""
     import psutil
+    from agent_dlp.proxy.session import linux_monotonic_start
 
     try:
         process = psutil.Process(item["pid"])
-        if process.create_time() == item["created"] and process.status() != psutil.STATUS_ZOMBIE:
+        actual = process.create_time()
+        if process.status() == psutil.STATUS_ZOMBIE:
+            return None
+        recorded_start = item.get("start_id")
+        if isinstance(recorded_start, str) and (actual_start := linux_monotonic_start(item["pid"])) is not None:
+            return process if actual_start == recorded_start else None
+        if actual == item["created"]:
             return process
     except psutil.NoSuchProcess:
         pass

@@ -238,7 +238,7 @@ class PolicyLoadingTests(unittest.TestCase):
                 with (
                     redirect_stderr(StringIO()),
                     patch.object(agent_dlp, "_agent_command", return_value=["codex"]),
-                    patch.object(agent_dlp.subprocess, "run") as launch,
+                    patch.object(agent_dlp.subprocess, "Popen") as launch,
                 ):
                     self.assertEqual(agent_dlp.main(["--mode", "dlp-only", "--state-dir", str(root), "run", "codex"]), 1)
                     launch.assert_not_called()

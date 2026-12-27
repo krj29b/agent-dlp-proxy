@@ -129,18 +129,29 @@ URI_PASSWORD = re.compile(
     r"\b[a-z][a-z0-9+.-]{1,15}://[^/\s:@\"'`,{}\\]{0,128}:([^/\s@\"'`\\]{3,256})@[^\s/]{1,256}"
 )
 # JSON keys and text assignments share these credential names.
+_KEY_QUALIFIER = (
+    r"(?:prod(?:uction)?|stag(?:e|ing)|dev(?:elopment)?|test(?:ing)?|qa|uat|local|old|new|prev|next"
+    r"|bak|backup|rotat(?:e|ed)|primary|secondary|replica|fallback|main|alt|ro|rw|internal|external|live|v?\d{1,3})"
+)
+_KEY_SUFFIX = rf"(?:[-_.]{_KEY_QUALIFIER}){{0,2}}"
 _STRONG_NAMES = (
-    r"(?:pg)?password|passwd|hasło|haslo|api[-_]?key|client[-_]?secret|private[-_]?key|secret[-_]?(?:access[-_]?)?key|passphrase"
+    r"(?:pg)?password|passwd|hasło|haslo|api[-_]?key|client[-_]?secret|private[-_]?key"
+    r"|secret[-_]?(?:access[-_]?)?key(?:[-_]?base)?|passphrase"
+    r"|(?:signing|encryption|decryption|master|hmac|webhook)[-_]?key"
+    r"|(?:auth|bearer|bot|session|webhook)[-_]?secret"
 )
 _MODERATE_NAMES = r"secret|(?:access|auth|refresh|api)[-_]?token"
 # These names often hold harmless values, so the value has to look random.
-_WEAK_NAMES = r"token|pwd|credentials?"
+_WEAK_NAMES = r"token|pwd|credentials?|pass|auth"
 # Interface messages such as ``forgot_password`` hold text about a password.
 _MESSAGE_SCOPE = r"(?:.*[-_.])?(?:forgot|forgotten|invalid|incorrect|missing|wrong)[-_.]"
-_SECRET_KEY = re.compile(rf"(?!{_MESSAGE_SCOPE})(?:.*[-_.\s])?(?:{_STRONG_NAMES}|{_MODERATE_NAMES}|authorization)", re.DOTALL)
+_SECRET_KEY = re.compile(
+    rf"(?!{_MESSAGE_SCOPE})(?:.*[-_.\s])?(?:(?:{_STRONG_NAMES}|{_MODERATE_NAMES}|authorization){_KEY_SUFFIX})",
+    re.DOTALL,
+)
 # The scope pattern can take the first word of ``access_token``.
 _TOKEN_SCOPE = re.compile(r"(?:access|auth|refresh|api)[-_]?\Z", re.IGNORECASE)
-_WEAK_KEY = re.compile(rf"(?:.*[-_.\s])?(?:{_WEAK_NAMES})", re.DOTALL)
+_WEAK_KEY = re.compile(rf"(?:.*[-_.\s])?(?:(?:{_WEAK_NAMES}){_KEY_SUFFIX})", re.DOTALL)
 _MESSAGE_NAME = re.compile(_MESSAGE_SCOPE, re.IGNORECASE)
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 # Fields that describe a credential object instead of holding its value.
@@ -219,24 +230,24 @@ _ASSIGN_VALUE = (
 )
 STRONG_ASSIGN = re.compile(
     _ASSIGN_PREFIX
-    + rf"(?P<name>{_STRONG_NAMES})"
+    + rf"(?P<name>(?:{_STRONG_NAMES}){_KEY_SUFFIX})"
     + _ASSIGN_SEP
     + f"(?P<val>{_ASSIGN_VALUE})"
 )
 MODERATE_ASSIGN = re.compile(
     _ASSIGN_PREFIX
-    + rf"(?P<name>{_MODERATE_NAMES}|klucz|(?P<weak>{_WEAK_NAMES}))"
+    + rf"(?P<name>(?:{_MODERATE_NAMES}|klucz|(?P<weak>{_WEAK_NAMES})){_KEY_SUFFIX})"
     + _ASSIGN_SEP
     + f"(?P<val>{_ASSIGN_VALUE})"
 )
 # Every ASCII spelling of the names above contains one of these. "identified" belongs to SQL.
-_CREDENTIAL_WORD = re.compile(r"pass|haslo|key|secret|token|klucz|pwd|credential|identified")
+_CREDENTIAL_WORD = re.compile(r"pass|haslo|key|secret|token|klucz|pwd|credential|auth|identified")
 _QUOTED_VALUE = (
     r'(?P<val>\\"(?:[^"\\\r\n]|\\[^"\r\n]){1,512}\\"'
     r'|"(?:[^"\\\r\n]|\\[^\r\n]){1,512}"'
     r"|'(?:[^'\\\r\n]|\\[^\r\n]){1,512}')"
 )
-_CREDENTIAL_NAME = rf"(?:{_STRONG_NAMES}|{_MODERATE_NAMES})"
+_CREDENTIAL_NAME = rf"(?:(?:{_STRONG_NAMES}|{_MODERATE_NAMES}){_KEY_SUFFIX})"
 _QUOTED_NAME = rf"\\?[\"'][\w.:-]{{0,64}}?{_CREDENTIAL_NAME}\\?[\"']"
 # Code that keeps the name and the value apart, so that the assignment patterns do not apply.
 CODE_VALUES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -261,7 +272,7 @@ TERRAFORM_VARIABLE = re.compile(
 # A name and its value as two fields, as in a Kubernetes manifest or an ECS task definition. The second field can
 # be on the next line, with a line number or a diff sign before it.
 NAMED_FIELD = re.compile(
-    rf"(?i)\bname[\"']?[ \t]*:[ \t]*[\"']?[\w.-]{{0,64}}?(?:{_CREDENTIAL_NAME}|(?P<weak>{_WEAK_NAMES}))[\"']?"
+    rf"(?i)\bname[\"']?[ \t]*:[ \t]*[\"']?[\w.-]{{0,64}}?(?:{_CREDENTIAL_NAME}|(?P<weak>{_WEAK_NAMES}){_KEY_SUFFIX})[\"']?"
     r"[ \t]*,?[ \t]*(?:\r?\n[ \t]*(?:\d{1,6}[ \t]*[:|\u2192\t])?[ \t|+>-]{0,64})?"
     rf"[\"']?\bvalue[\"']?[ \t]*:[ \t]*(?P<val>{_ASSIGN_VALUE})"
 )
@@ -805,7 +816,7 @@ def _may_have_assignment(text: str) -> bool:
     return _CREDENTIAL_WORD.search(text.lower()) is not None
 
 
-_ASSIGNMENT = Prefilter("assignment", 2, _may_have_assignment)
+_ASSIGNMENT = Prefilter("assignment", 3, _may_have_assignment)
 _COOKIE = Prefilter("cookie", 1, lambda text: "cookie" in text.lower())
 _CLI_FLAG = Prefilter("cli_flag", 3, _may_have_cli_flag)
 _PGPASS = Prefilter("pgpass", 1, _may_have_pgpass)
@@ -846,7 +857,7 @@ DETECTORS: tuple[Detector[[str]], ...] = (
         constants=("non_secret_literals", "non_secret_prefixes",
             "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var"),
         prefilter=_ASSIGNMENT,
-        validator_revision=3,
+        validator_revision=4,
     ),
     Detector(
         "moderate_assign", lambda text: _scan_assignments(text, MODERATE_ASSIGN, accept=_is_moderate_secret),
@@ -855,7 +866,7 @@ DETECTORS: tuple[Detector[[str]], ...] = (
         constants=("random_shape", "non_secret_literals", "non_secret_prefixes",
             "reference_value", "unquoted_reference", "template_part", "call_value", "windows_env_var", "hex_sha"),
         prefilter=_ASSIGNMENT,
-        validator_revision=3,
+        validator_revision=4,
     ),
     Detector(
         "code_values", _scan_code_values,
