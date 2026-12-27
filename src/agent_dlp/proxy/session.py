@@ -9,9 +9,11 @@ import base64
 import binascii
 from contextlib import suppress
 from dataclasses import dataclass
+from enum import StrEnum
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -31,7 +33,26 @@ MAX_SESSION_RECORD_BYTES = 4096
 SCOPE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 TOKEN_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _REGISTRY_KEYS = frozenset({"kind", "schema_version", "registry_id"})
-_SESSION_KEYS = frozenset({"kind", "schema_version", "registry_id", "scope_id", "token_hash", "pid"})
+_SESSION_KEYS = frozenset({"kind", "schema_version", "registry_id", "scope_id", "token_hash", "pid", "created"})
+
+
+class OwnerStatus(StrEnum):
+    """Result of checking a session launcher's PID and creation timestamp."""
+
+    ALIVE = "alive"
+    DEAD = "dead"
+    UNVERIFIABLE = "unverifiable"
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    """Validated v2 session metadata persisted on disk."""
+
+    scope_id: str
+    token_hash: str
+    pid: int
+    created: float
+    registry_id: str
 
 
 @dataclass(frozen=True)
@@ -240,10 +261,28 @@ def _scope_from_filename(directory: Path, path: Path) -> str | None:
     return scope_id if SCOPE_ID_RE.fullmatch(scope_id) else None
 
 
-def _valid_session_fields(data: dict[str, Any], scope_id: str, expected_registry_id: str) -> bool:
-    """Validate v2 session record schema, identity binding, and field types."""
+def _valid_created(value: object) -> bool:
+    """Return True if ``value`` is a finite positive process creation timestamp."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return math.isfinite(value) and 0 < value < 1e12
+
+
+def _valid_owner_fields(data: dict[str, Any]) -> bool:
+    """Return True if ``data`` contains valid owner PID, timestamp, and token hash fields."""
     token_hash = data.get("token_hash")
     pid = data.get("pid")
+    return (
+        isinstance(token_hash, str)
+        and TOKEN_HASH_RE.fullmatch(token_hash) is not None
+        and type(pid) is int
+        and pid > 0
+        and _valid_created(data.get("created"))
+    )
+
+
+def _valid_session_fields(data: dict[str, Any], scope_id: str, expected_registry_id: str) -> bool:
+    """Validate v2 session record schema, identity binding, and field types."""
     return (
         set(data) == _SESSION_KEYS
         and data.get("kind") == SESSION_RECORD_KIND
@@ -251,11 +290,107 @@ def _valid_session_fields(data: dict[str, Any], scope_id: str, expected_registry
         and data.get("schema_version") == SESSION_SCHEMA_VERSION
         and data.get("registry_id") == expected_registry_id
         and data.get("scope_id") == scope_id
-        and isinstance(token_hash, str)
-        and TOKEN_HASH_RE.fullmatch(token_hash) is not None
-        and type(pid) is int
-        and pid > 0
+        and _valid_owner_fields(data)
     )
+
+
+def owner_process_created(pid: int) -> float:
+    """Return the process creation timestamp for ``pid`` using lazy ``psutil`` import."""
+    import psutil
+
+    return float(psutil.Process(pid).create_time())
+
+
+def check_owner_liveness(pid: int, created: float) -> OwnerStatus:
+    """Classify a session owner as ``ALIVE``, confirmed ``DEAD``, or ``UNVERIFIABLE``."""
+    import psutil
+
+    try:
+        process = psutil.Process(pid)
+        actual = process.create_time()
+        status = process.status()
+    except psutil.NoSuchProcess:
+        return OwnerStatus.DEAD
+    except (psutil.AccessDenied, OSError):
+        return OwnerStatus.UNVERIFIABLE
+    return OwnerStatus.ALIVE if actual == created and status != psutil.STATUS_ZOMBIE else OwnerStatus.DEAD
+
+
+def _record_from_data(data: dict[str, Any]) -> SessionRecord:
+    return SessionRecord(
+        scope_id=str(data["scope_id"]),
+        token_hash=str(data["token_hash"]),
+        pid=int(data["pid"]),
+        created=float(data["created"]),
+        registry_id=str(data["registry_id"]),
+    )
+
+
+def _valid_entry_stat(info: os.stat_result, uid: int | None) -> bool:
+    """Validate regular non-link file type, size cap, and POSIX owner-only mode."""
+    if _is_reparse_or_link(info) or not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SESSION_RECORD_BYTES:
+        return False
+    return uid is None or (info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o600)
+
+
+def _cached_or_load_record(
+    directory: Path,
+    entry: os.DirEntry[str],
+    registry_id: str,
+    uid: int | None,
+    cache: dict[str, tuple[int, int, str, SessionRecord]],
+) -> SessionRecord | None:
+    """Return a cached validated SessionRecord when stat metadata matches, else re-read."""
+    if entry.name == REGISTRY_MARKER or not entry.name.endswith(".json"):
+        return None
+    scope_id = entry.name[:-5]
+    if not SCOPE_ID_RE.fullmatch(scope_id):
+        return None
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if not _valid_entry_stat(info, uid):
+        cache.pop(scope_id, None)
+        return None
+    stamp = (info.st_mtime_ns, info.st_size, registry_id)
+    cached = cache.get(scope_id)
+    if cached is not None and cached[:3] == stamp:
+        return cached[3]
+    data = _read_owned_record(directory, Path(entry.path), registry_id)
+    if data is None:
+        cache.pop(scope_id, None)
+        return None
+    record = _record_from_data(data)
+    cache[scope_id] = (*stamp, record)
+    return record
+
+
+def scan_owned_sessions(
+    state_dir: Path,
+    cache: dict[str, tuple[int, int, str, SessionRecord]],
+) -> list[SessionRecord]:
+    """Scan ``state_dir`` once, reusing validated records whose stat metadata is unchanged."""
+    directory = sessions_dir(state_dir)
+    registry_id = _read_registry_marker(directory)
+    if registry_id is None:
+        cache.clear()
+        return []
+    uid = _current_uid()
+    records: list[SessionRecord] = []
+    seen: set[str] = set()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                record = _cached_or_load_record(directory, entry, registry_id, uid, cache)
+                if record is not None:
+                    records.append(record)
+                    seen.add(record.scope_id)
+    except OSError:
+        return []
+    for stale in [scope for scope in cache if scope not in seen]:
+        cache.pop(stale, None)
+    return records
 
 
 def _read_owned_record(directory: Path, path: Path, expected_registry_id: str) -> dict[str, Any] | None:
@@ -291,7 +426,9 @@ def prepare_session_registry(state_dir: Path) -> tuple[str, bool]:
     return registry_id, had_unowned
 
 
-def create_session(state_dir: Path) -> SessionCredentials:
+def create_session(
+    state_dir: Path, *, pid: int | None = None, created: float | None = None,
+) -> SessionCredentials:
     """Create and persist a hashed local session record, returning bearer credentials."""
     directory = sessions_dir(state_dir)
     _ensure_private_dir(directory)
@@ -299,6 +436,8 @@ def create_session(state_dir: Path) -> SessionCredentials:
     if registry_id is None:
         registry_id = secrets.token_hex(16)
         _write_registry_marker(directory, registry_id)
+    owner_pid = os.getpid() if pid is None else pid
+    owner_created = owner_process_created(owner_pid) if created is None else float(created)
     scope_id = secrets.token_hex(16)
     token = secrets.token_urlsafe(24)
     token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
@@ -308,7 +447,8 @@ def create_session(state_dir: Path) -> SessionCredentials:
         "registry_id": registry_id,
         "scope_id": scope_id,
         "token_hash": token_hash,
-        "pid": os.getpid(),
+        "pid": owner_pid,
+        "created": owner_created,
     }
     _write_json_private(directory, directory / f"{scope_id}.json", payload, f".{scope_id}.")
     return SessionCredentials(scope_id=scope_id, token=token)
@@ -398,7 +538,7 @@ def _parse_basic_auth(header: str | None) -> tuple[str, str] | None:
 
 
 def verify_proxy_authorization(state_dir: Path, header: str | None) -> str | None:
-    """Validate Proxy-Authorization Basic credentials against the owned local session registry."""
+    """Validate Proxy-Authorization Basic credentials and owner liveness against the registry."""
     parsed = _parse_basic_auth(header)
     if parsed is None:
         return None
@@ -414,4 +554,11 @@ def verify_proxy_authorization(state_dir: Path, header: str | None) -> str | Non
     if data is None:
         return None
     actual_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    return scope_id if hmac.compare_digest(actual_hash, str(data["token_hash"])) else None
+    if not hmac.compare_digest(actual_hash, str(data["token_hash"])):
+        return None
+    status = check_owner_liveness(int(data["pid"]), float(data["created"]))
+    if status == OwnerStatus.ALIVE:
+        return scope_id
+    if status == OwnerStatus.DEAD:
+        delete_session(state_dir, scope_id)
+    return None

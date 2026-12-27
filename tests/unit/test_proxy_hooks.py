@@ -1938,6 +1938,105 @@ class DlpHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             asyncio.run(exercise(Path(folder)))
 
+    def test_orphaned_launcher_sessions_and_unverifiable_owner_policy(self) -> None:
+        from agent_dlp.proxy import session as session_mod
+
+        now = [100.0]
+        statuses: dict[tuple[int, float], session_mod.OwnerStatus] = {}
+        liveness_calls: list[tuple[int, float]] = []
+
+        def fake_liveness(pid: int, created: float) -> session_mod.OwnerStatus:
+            liveness_calls.append((pid, created))
+            return statuses.get((pid, created), session_mod.OwnerStatus.DEAD)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            addon = DLP(root / "stats.json")
+            addon.config = replace(DEFAULT_CONFIG, state_dir=root)
+            addon._clock = lambda: now[0]
+            scanner = Scanner(Policy())
+            addon.scanner = scanner
+
+            with patch.object(session_mod, "check_owner_liveness", side_effect=fake_liveness):
+                healthy = create_session(root, pid=101, created=10.0)
+                dead_vault = create_session(root, pid=102, created=20.0)
+                dead_no_vault = create_session(root, pid=103, created=30.0)
+                reused_pid = create_session(root, pid=104, created=40.0)
+                unverifiable = create_session(root, pid=105, created=50.0)
+                statuses[(101, 10.0)] = session_mod.OwnerStatus.ALIVE
+                statuses[(102, 20.0)] = session_mod.OwnerStatus.DEAD
+                statuses[(103, 30.0)] = session_mod.OwnerStatus.DEAD
+                statuses[(104, 40.0)] = session_mod.OwnerStatus.DEAD  # simulates PID reuse
+                statuses[(105, 50.0)] = session_mod.OwnerStatus.UNVERIFIABLE
+
+                for creds in (healthy, dead_vault, reused_pid, unverifiable):
+                    scanner.commit_mappings({f"[REDACTED_SECRET_{creds.scope_id[:4]}]": "synthetic"}, scope=creds.scope_id)
+
+                # Admission rejects dead and unverifiable; dead record is deleted, unverifiable is preserved.
+                self.assertEqual(verify_proxy_authorization(root, healthy.proxy_auth_header()), healthy.scope_id)
+                self.assertIsNone(verify_proxy_authorization(root, dead_no_vault.proxy_auth_header()))
+                self.assertFalse(session_exists(root, dead_no_vault.scope_id))
+                self.assertIsNone(verify_proxy_authorization(root, unverifiable.proxy_auth_header()))
+                self.assertTrue(session_exists(root, unverifiable.scope_id))
+
+                # Recreate no-vault orphan so the sweep itself retires it.
+                orphan_only = create_session(root, pid=106, created=60.0)
+                statuses[(106, 60.0)] = session_mod.OwnerStatus.DEAD
+
+                addon._sweep_deleted_scopes()
+                self.assertIn(healthy.scope_id, scanner.active_scopes())
+                self.assertTrue(session_exists(root, healthy.scope_id))
+                self.assertNotIn(dead_vault.scope_id, scanner.active_scopes())
+                self.assertFalse(session_exists(root, dead_vault.scope_id))
+                self.assertNotIn(reused_pid.scope_id, scanner.active_scopes())
+                self.assertFalse(session_exists(root, reused_pid.scope_id))
+                self.assertFalse(session_exists(root, orphan_only.scope_id))
+
+                # Unverifiable owner: withheld immediately, disk file preserved.
+                self.assertFalse(addon._scope_live(unverifiable.scope_id))
+                self.assertTrue(session_exists(root, unverifiable.scope_id))
+
+                # Temporary lookup failure can recover if ALIVE returns before retry limit.
+                statuses[(105, 50.0)] = session_mod.OwnerStatus.ALIVE
+                now[0] += 2.0
+                addon._sweep_deleted_scopes()
+                self.assertTrue(addon._scope_live(unverifiable.scope_id))
+
+                # Persistent UNVERIFIABLE retires in-memory vault after bounded retries while keeping disk file.
+                statuses[(105, 50.0)] = session_mod.OwnerStatus.UNVERIFIABLE
+                for _ in range(3):
+                    now[0] += 2.0
+                    addon._sweep_deleted_scopes()
+                self.assertNotIn(unverifiable.scope_id, scanner.active_scopes())
+                self.assertTrue(session_exists(root, unverifiable.scope_id))
+                self.assertTrue(addon._scope_live(healthy.scope_id))
+
+                # Per-chunk _scope_live checks must NOT invoke check_owner_liveness.
+                before_calls = len(liveness_calls)
+                for _ in range(10):
+                    self.assertTrue(addon._scope_live(healthy.scope_id))
+                self.assertEqual(len(liveness_calls), before_calls)
+
+                # Long healthy run across many intervals keeps healthy session alive.
+                for _ in range(5):
+                    now[0] += 10.0
+                    addon._sweep_deleted_scopes()
+                self.assertIn(healthy.scope_id, scanner.active_scopes())
+                self.assertTrue(session_exists(root, healthy.scope_id))
+
+            # Direct check_owner_liveness coverage with mocked psutil.Process.
+            import psutil
+
+            with patch.object(psutil, "Process", return_value=SimpleNamespace(create_time=lambda: 12.0, status=lambda: psutil.STATUS_RUNNING)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.ALIVE)
+                self.assertEqual(session_mod.check_owner_liveness(1, 99.0), session_mod.OwnerStatus.DEAD)
+            with patch.object(psutil, "Process", return_value=SimpleNamespace(create_time=lambda: 12.0, status=lambda: psutil.STATUS_ZOMBIE)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.DEAD)
+            with patch.object(psutil, "Process", side_effect=psutil.NoSuchProcess(1)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.DEAD)
+            with patch.object(psutil, "Process", side_effect=psutil.AccessDenied(1)):
+                self.assertEqual(session_mod.check_owner_liveness(1, 12.0), session_mod.OwnerStatus.UNVERIFIABLE)
+
     def test_scope_eviction_refreshes_stats_snapshot(self) -> None:
         async def flush(stats: DLPStats) -> None:
             if stats._background_flush is not None:
