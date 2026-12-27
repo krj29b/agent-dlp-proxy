@@ -599,3 +599,59 @@ class LocalScannerTests(unittest.TestCase):
             self.assertTrue(result.stdout.startswith(prefix))
             report = json.loads(result.stdout[len(prefix):].decode("utf-8"))
             self.assertEqual((report["status"], report["transformed"], report["matches"]), ("completed", False, 0))
+
+    def test_inspect_preserves_caller_owned_vaults_on_all_exit_paths(self) -> None:
+        from agent_dlp.dlp.engine import DEFAULT_SCOPE
+
+        policy = Policy(block_terms=(("RESTRICTED", "InspectBlockedTerm"),), media_images="block")
+        scanner = Scanner(policy, max_original_bytes=256)
+        seeded = {
+            "scope_a": "sk-proj-" + ("A" * 24),
+            "scope_b": "sk-proj-" + ("B" * 24),
+            DEFAULT_SCOPE: "sk-proj-" + ("C" * 24),
+        }
+        expected_tokens: dict[str, str] = {}
+        for scope, secret in seeded.items():
+            masked, mapping = scanner.sanitize({"input": secret}, scope=scope)
+            self.assertEqual(len(mapping), 1)
+            expected_tokens[scope] = masked["input"]
+
+        entries_before = scanner.vault_metrics().entries
+        fresh_secret = "sk-proj-" + ("D" * 24)
+        inputs = [
+            '{"text":"harmless"}',
+            json.dumps({"text": fresh_secret}),
+            "{invalid-json",
+            '["array-root"]',
+            '{"text":"InspectBlockedTerm"}',
+            '{"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}',
+            json.dumps({"password": "x" * 300}),
+        ]
+        for index, raw in enumerate(inputs):
+            with self.subTest(case=index):
+                try:
+                    report = local_dlp.inspect_json_input(scanner, raw)
+                    serialized = json.dumps(report.to_dict())
+                except local_dlp.UnsupportedInputError as exc:
+                    self.assertEqual(exc.code, "invalid_json")
+                    serialized = ""
+                self.assertEqual(set(scanner.active_scopes()), {"scope_a", "scope_b"})
+                self.assertEqual(scanner.vault_metrics().entries, entries_before)
+                # Ensure no reverse mapping or stored original leaks in the report.
+                for scope, secret in seeded.items():
+                    snap, _, _ = scanner.restoration_snapshot(scope=scope)
+                    tok = expected_tokens[scope]
+                    self.assertTrue(tok in snap and snap[tok] == secret, f"vault lost for {scope}")
+                    self.assertFalse(secret in serialized, f"report leaked secret for {scope}")
+                    for other_scope, other_tok in expected_tokens.items():
+                        if other_scope != scope:
+                            self.assertFalse(other_tok in snap, f"cross-scope leak {other_scope} -> {scope}")
+                self.assertFalse(fresh_secret in serialized)
+                for scope in seeded:
+                    snap, _, _ = scanner.restoration_snapshot(scope=scope)
+                    self.assertFalse(fresh_secret in snap.values())
+
+        # Fresh-scanner CLI control still works cleanly.
+        status, out, err = self._invoke("inspect", "--stdin", "--json", data=b'{"text":"clean"}')
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(json.loads(out)["status"], "completed")

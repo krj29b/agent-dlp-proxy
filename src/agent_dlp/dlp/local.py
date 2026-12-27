@@ -414,7 +414,6 @@ def inspect_json_input(
         return _inspect_failure_report(scanner, exc, strict=strict, input_id=input_id)
     finally:
         mapping.clear()
-        scanner.clear_vault()
 
 
 def format_inspect_report(report: InspectReport) -> str:
