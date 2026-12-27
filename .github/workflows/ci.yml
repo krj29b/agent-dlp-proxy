@@ -197,8 +197,6 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
     env:
-      UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
-      UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/uv-python
       DLP_TEST_REUSE_UV_CACHE: '1'
       UPGRADE_INCLUDE_LEGACY: ${{ github.event_name == 'pull_request' && '0' || '1' }}
     outputs:
@@ -222,6 +220,12 @@ jobs:
         shell: bash
         run: |
           git rev-parse HEAD
+          export UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python"
+          {
+            printf 'UV_CACHE_DIR=%s\n' "$UV_CACHE_DIR"
+            printf 'UV_PYTHON_INSTALL_DIR=%s\n' "$UV_PYTHON_INSTALL_DIR"
+          } >> "$GITHUB_ENV"
           mkdir -p "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
           uv python install 3.12
           git worktree add --detach "$RUNNER_TEMP/privacy" HEAD
