@@ -40,7 +40,13 @@ from agent_dlp.proxy.addon import DLP
 from agent_dlp.proxy.response_handler import unwrap_stream
 from agent_dlp.proxy.transport import ENDPOINTS, route
 from agent_dlp.proxy.routes import load_route_registry
-from agent_dlp.proxy.session import SessionCredentials, create_session, delete_session, session_exists
+from agent_dlp.proxy.session import (
+    SessionCredentials,
+    create_session,
+    delete_session,
+    prepare_session_registry,
+    session_exists,
+)
 from agent_dlp.stack import dlp_stats as stack_dlp_stats
 from agent_dlp.stack import fs as stack_fs
 from agent_dlp.stack import health as stack_health
@@ -636,9 +642,11 @@ def running_stack(
                     env["DLP_TEST_PRIVACY_CANARY"] = privacy_canary
                 env["DLP_TEST_MEASURE_TOKENS"] = str(int(quiet))
                 env["DLP_TEST_FAIL_SCAN"] = str(int(scanner_failure))
+                registry_id, _ = prepare_session_registry(config.state_dir)
+                session_registry = {"state_dir": str(config.state_dir.resolve()), "registry_id": registry_id}
                 processes = stack.launch_services(
                     commands, env, config, quiet=quiet, cwd=folder if quiet else privacy_dir or stack.ROOT,
-                    bounded_logs=False,
+                    bounded_logs=False, session_registry=session_registry,
                 )
                 wait_for_fixture(processes, config)
                 yield RunningStack(
