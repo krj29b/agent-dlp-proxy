@@ -40,7 +40,7 @@ class LifecycleTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.path: Path = Path(folder.name) / "processes.json"
-        self.config = replace(DEFAULT_CONFIG, state_dir=self.path.parent, mode=Mode.DLP_ONLY)
+        self.config = replace(DEFAULT_CONFIG, state_dir=self.path.parent, ca_dir=self.path.parent / "ca", mode=Mode.DLP_ONLY)
         self.record: dict[str, Any] = {"pid": 42, "created": 100.0, "name": "mitmdump", "port": self.config.proxy_port}
         state_patch = patch.object(stack, "STATE", self.path)
         state_patch.start()
@@ -507,12 +507,10 @@ class LifecycleTests(unittest.TestCase):
         from agent_dlp.proxy.session import create_session, session_exists, sessions_dir
 
         with tempfile.TemporaryDirectory() as folder_a, tempfile.TemporaryDirectory() as folder_b:
-            cfg_a = replace(DEFAULT_CONFIG, state_dir=Path(folder_a), mode=Mode.DLP_ONLY)
-            cfg_b = replace(DEFAULT_CONFIG, state_dir=Path(folder_b), mode=Mode.DLP_ONLY)
+            cfg_a = replace(DEFAULT_CONFIG, state_dir=Path(folder_a), ca_dir=Path(folder_a) / "ca", mode=Mode.DLP_ONLY)
+            cfg_b = replace(DEFAULT_CONFIG, state_dir=Path(folder_b), ca_dir=Path(folder_b) / "ca", mode=Mode.DLP_ONLY)
             cfg_a.ca_dir.mkdir(parents=True, exist_ok=True)
             (cfg_a.ca_dir / "mitmproxy-ca-cert.pem").write_text("cert", encoding="utf-8")
-            cfg_b.ca_dir.mkdir(parents=True, exist_ok=True)
-            (cfg_b.ca_dir / "mitmproxy-ca-cert.pem").write_text("cert", encoding="utf-8")
             foreign_b = sessions_dir(cfg_b.state_dir) / "foreign.json"
             foreign_b.parent.mkdir(parents=True, exist_ok=True)
             foreign_b.write_bytes(b'{"owner":"b"}')

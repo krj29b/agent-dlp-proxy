@@ -112,6 +112,20 @@ def _selected_suite(
     return suite
 
 
+def _ca_dir_snapshot(path: Path) -> tuple[bool, dict[str, tuple[int, int]]]:
+    if not (path.exists() or path.is_symlink()):
+        return False, {}
+    entries: dict[str, tuple[int, int]] = {}
+    if path.is_dir() and not path.is_symlink():
+        for child in sorted(path.iterdir()):
+            try:
+                stat = child.lstat()
+            except OSError:
+                continue
+            entries[child.name] = (stat.st_mtime_ns, stat.st_size)
+    return True, entries
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--transport-only", action="store_true")
@@ -141,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
         "DLP_PROSE_EN_MODEL", "DLP_PROSE_PL_MODEL",
     }
     env = {key: value for key, value in os.environ.items() if key not in operational_keys}
+    default_ca = runtime_config.DEFAULT_CONFIG.ca_dir
+    ca_before = _ca_dir_snapshot(default_ca)
     with (
         tempfile.TemporaryDirectory() as folder,
         patch.dict(os.environ, env, clear=True),
@@ -148,7 +164,14 @@ def main(argv: list[str] | None = None) -> int:
         patch.object(policy_module, "ROOT", Path(folder)),
     ):
         runner = unittest.TextTestRunner(verbosity=0 if args.quiet else 2, buffer=args.quiet)
-        return int(not runner.run(tests).wasSuccessful())
+        passed = runner.run(tests).wasSuccessful()
+    if _ca_dir_snapshot(default_ca) != ca_before:
+        print(
+            f"ERROR: unit tests modified default CA directory {default_ca}; override ca_dir to a temporary directory.",
+            file=sys.stderr,
+        )
+        return 1
+    return int(not passed)
 
 
 if __name__ == "__main__":
