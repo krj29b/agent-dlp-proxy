@@ -27,7 +27,7 @@ Write **Python 3.12+ typed modern Python** across all project modules (`requires
 - **Modern stdlib idioms**: Prefer `@dataclass(frozen=True)` for immutable value objects, `pathlib.Path` over `os.path`, `tomllib` for TOML, and `match`/structural patterns only when clearer than simple dispatch.
 - **Zero-ML default path**: Keep default scanning layers (`src/agent_dlp/dlp/` excluding `src/agent_dlp/dlp/prose.py`) strictly on the Python 3.12+ standard library so startup stays instant and dependency-free.
 - **Simplicity & structure**: Keep every function/method at cyclomatic complexity `CC <= 10` (decompose into small, cohesive helpers) and leave zero dead code (`unref`).
-- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/development/adr/ADR-005-deterministic-session-placeholders.md) and [ADR-006](docs/development/adr/ADR-006-session-scoped-vault-isolation.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `tests/test_dlp.py`.
+- **DLP safety invariants**: Never log, persist, or print raw secret values (`logs/dlp-stats.json` records categories and counts only). Keep placeholder restoration deterministic and ephemeral-keyed within the active `Scanner` session (`SessionVault`, `MAX_SESSION_MAPPINGS = 16384`, see [ADR-005](docs/development/adr/ADR-005-deterministic-session-placeholders.md) and [ADR-006](docs/development/adr/ADR-006-session-scoped-vault-isolation.md)) with strict per-flow mapping and per-response snapshot cleanup, and cover pattern/route changes with canary, clean-code false-positive, and ReDoS tests in `tests/unit/`.
 
 ## Workflow & testing
 
@@ -102,11 +102,11 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S603` | `src/agent_dlp/stack/report.py`, `_git_output` | Runs fixed read-only Git queries (`rev-parse`, `status`) without a shell to record run provenance. |
 | ruff | `S603` | `src/agent_dlp/cli.py`, `_run_agent` `(2x)` | Launches an allowlisted coding agent resolved from PATH, passing an argument list without a shell. |
 | ruff | `S603` | `src/agent_dlp/hooks/lifecycle.py`, `run_command_probe` | Runs the installed Agent DLP hook command with a synthetic prompt, without a shell. |
-| ruff | `S101,S105,S106` | `tests/test_dlp.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
-| ruff | `S603` | `tests/test_dlp.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
-| ruff | `S603` | `tests/test_dlp.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
-| ruff | `S603` | `tests/test_dlp.py`, `RuntimeHooksTests.test_hook_subprocess_runs_without_proxy_dependencies` | Runs the local Python interpreter with a fixed script and synthetic stdin event, without a shell. |
-| ruff | `S603` | `tests/test_dlp.py`, `RepositoryToolTests._fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
+| ruff | `S101,S105,S106` | `tests/unit/test_*.py`, `[tool.ruff.lint.per-file-ignores]` | Unit tests contain synthetic canary secret literals and assertions. |
+| ruff | `S603` | `tests/unit/test_cli.py`, `AgentCliTests._check_bash_launcher` | Runs repository launchers with synthetic local fixtures and fixed arguments. |
+| ruff | `S603` | `tests/unit/test_local.py`, `LocalScannerTests.test_standalone_subprocess_has_no_proxy_dependencies` | Runs the local Python interpreter with a fixed script and a synthetic filename, without a shell. |
+| ruff | `S603` | `tests/unit/test_runtime_hooks.py`, `RuntimeHooksTests.test_hook_subprocess_runs_without_proxy_dependencies` | Runs the local Python interpreter with a fixed script and synthetic stdin event, without a shell. |
+| ruff | `S603` | `tests/unit/support.py`, `fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
 | ruff | `S603` | `tests/docker/opencode_probe.py`, `client_turn` | Runs a fixed, version-checked OpenCode binary with synthetic prompts and test-owned arguments inside the network-isolated container. |
 | ruff | `S603` | `scripts/select_tests.py`, `_git` | Runs fixed Git operations without a shell. The user-supplied ref is verified as a commit with option parsing disabled. |
 | ruff | `S603` | `scripts/select_tests.py`, `run_plan` | Runs the repository test runner through the project runtime with validated test selectors and no shell. |

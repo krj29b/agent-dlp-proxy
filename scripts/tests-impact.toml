@@ -2,10 +2,23 @@
 
 # Exact repository-relative paths and directory prefixes ending in "/".
 # Leave uncertain or broadly shared changes unmapped to request the full unit suite.
+"src/agent_dlp/__main__.py" = ["AgentCliTests", "LocalScannerTests", "RuntimeHooksTests"]
+"src/agent_dlp/cli.py" = ["AgentCliTests", "LocalScannerTests", "RuntimeHooksTests", "LifecycleTests", "SessionReportTests", "CodexCompletionTests"]
+"src/agent_dlp/detectors.py" = ["DetectorIdentityTests", "LocalScannerTests", "PolicyLoadingTests"]
+"src/agent_dlp/diagnostics.py" = ["AgentCliTests", "LifecycleTests", "RuntimeConfigTests"]
+"src/agent_dlp/dlp/embedded.py" = ["CodeFirstScannerTests", "CredentialCoverageTests", "LocalScannerTests", "DlpHookTests"]
+"src/agent_dlp/dlp/encoded.py" = ["EncodedScanningTests", "NormalizationTests", "PolicyLoadingTests", "LocalScannerTests", "RuntimeHooksTests", "DlpHookTests"]
+"src/agent_dlp/dlp/identity.py" = ["DetectorIdentityTests", "DetectorConformanceTests", "PolicyLoadingTests", "SessionReportTests", "LocalScannerTests"]
+"src/agent_dlp/dlp/normalization.py" = ["NormalizationTests", "EncodedScanningTests", "CodeFirstScannerTests", "LocalScannerTests", "DetectorConformanceTests"]
+"src/agent_dlp/dlp/prose.py" = ["ProseNerTests", "CodeFirstScannerTests", "PolicyLoadingTests", "LocalScannerTests"]
+"src/agent_dlp/dlp/registry.py" = ["DetectorConformanceTests", "DetectorIdentityTests", "DetectorAccuracyTests", "CodeFirstScannerTests", "CredentialCoverageTests", "LeakCorpusTests"]
+"src/agent_dlp/dlp/types.py" = ["CodeFirstScannerTests", "CredentialCoverageTests", "LocalScannerTests", "DetectorConformanceTests", "NormalizationTests", "EncodedScanningTests", "DlpHookTests"]
+"src/agent_dlp/dlp/usage.py" = ["SessionReportTests", "TokenMetricTests", "CrossEventSseTests", "DlpHookTests"]
+"src/agent_dlp/proxy/session.py" = ["DlpHookTests", "AgentCliTests", "LifecycleTests", "SessionReportTests"]
 "src/agent_dlp/dlp/local.py" = ["LocalScannerTests", "AgentCliTests", "DetectorConformanceTests"]
 "src/agent_dlp/hooks/" = ["RuntimeHooksTests", "AgentCliTests", "DetectorConformanceTests"]
-"src/agent_dlp/dlp/policy.py" = ["PolicyLoadingTests", "CodeFirstScannerTests", "DlpHookTests", "LocalScannerTests", "DetectorConformanceTests"]
-"src/agent_dlp/dlp/provenance.py" = ["PolicyLoadingTests", "LocalScannerTests", "DetectorConformanceTests"]
+"src/agent_dlp/dlp/policy.py" = ["PolicyLoadingTests", "CodeFirstScannerTests", "DlpHookTests", "LocalScannerTests", "DetectorConformanceTests", "EncodedScanningTests", "NormalizationTests"]
+"src/agent_dlp/dlp/provenance.py" = ["PolicyLoadingTests", "LocalScannerTests", "DetectorConformanceTests", "DetectorIdentityTests", "SessionReportTests"]
 "src/agent_dlp/dlp/secrets.py" = ["CodeFirstScannerTests", "CredentialCoverageTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests", "LeakCorpusTests"]
 "src/agent_dlp/dlp/pii.py" = ["CodeFirstScannerTests", "CredentialCoverageTests", "DetectorAccuracyTests", "DetectorConformanceTests", "LocalScannerTests", "DlpHookTests", "LeakCorpusTests"]
 "src/agent_dlp/dlp/known.py" = ["CredentialCoverageTests", "CodeFirstScannerTests", "DlpHookTests", "LeakCorpusTests"]
@@ -32,6 +45,9 @@
 ]
 
 "src/agent_dlp/dlp/engine.py" = [
+    "NormalizationTests",
+    "EncodedScanningTests",
+    "RuntimeHooksTests",
     "CredentialCoverageTests",
     "CodeFirstScannerTests",
     "DlpHookTests",

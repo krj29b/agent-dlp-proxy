@@ -2,8 +2,11 @@
 useDefault = true
 
 [[allowlists]]
-description = "Synthetic OpenAI-shaped fixture used in tests/test_dlp.py"
+description = "Synthetic OpenAI-shaped fixture in the original and split unit suites"
 targetRules = ["generic-api-key"]
 condition = "AND"
-paths = ['''^(?:tests/)?test_dlp\.py$''']
+paths = [
+    '''^(?:tests/)?test_dlp\.py$''',
+    '''^tests/unit/test_(?:proxy_hooks|routes|scanner|transport)\.py$''',
+]
 regexes = ['''^sk-test1234567890abcdefghij$''']
