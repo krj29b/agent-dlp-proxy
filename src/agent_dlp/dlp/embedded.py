@@ -456,3 +456,86 @@ def transform_fenced_json(
     changed = changed or new_suffix != suffix
     parts.append(new_suffix)
     return "".join(parts) if changed else text
+
+
+def _default_encode_token(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def restore_embedded_json(
+    raw: str,
+    *,
+    depth: int,
+    budget: EmbeddedJsonBudget,
+    restore_value: Callable[[str, int], str],
+    encode_token: Callable[[str], str] | None = None,
+) -> str | None:
+    """Restore placeholders inside serialized JSON strings while preserving untouched bytes."""
+    if "[REDACTED_" not in raw or not _reserve_json_budget(raw, depth, budget):
+        return None
+    encoder = encode_token if encode_token is not None else _default_encode_token
+    edits: list[TextEdit] = []
+    for match in _JSON_TOKEN.finditer(raw):
+        if match.lastindex != 1:
+            continue
+        start, end = match.start(1), match.end(1)
+        token_raw = raw[start:end]
+        if "[REDACTED_" not in token_raw:
+            continue
+        decoded = _decode_json_string(token_raw)
+        restored = restore_value(decoded, depth + 1)
+        if restored != decoded:
+            edits.append((start, end, encoder(restored)))
+    return _splice_replacements(raw, edits) if edits else raw
+
+
+def _restore_one_fence(
+    body: str,
+    *,
+    depth: int,
+    budget: EmbeddedJsonBudget,
+    restore_value: Callable[[str, int], str],
+    fallback_text: Callable[[str], str],
+    encode_token: Callable[[str], str] | None,
+) -> str:
+    """Restore one fenced JSON body, falling back to plain-text restoration when unparsed."""
+    restored_body = restore_embedded_json(
+        body, depth=depth + 1, budget=budget, restore_value=restore_value, encode_token=encode_token,
+    )
+    return restored_body if restored_body is not None else fallback_text(body)
+
+
+def restore_fenced_json(
+    text: str,
+    *,
+    depth: int,
+    budget: EmbeddedJsonBudget,
+    restore_value: Callable[[str, int], str],
+    fallback_text: Callable[[str], str],
+    encode_token: Callable[[str], str] | None = None,
+) -> str | None:
+    """Restore placeholders inside fenced ``json`` blocks and surrounding prose verbatim."""
+    if depth >= budget.max_depth or "```" not in text or "[REDACTED_" not in text:
+        return None
+    fences = find_json_fences(text, budget.max_blocks - budget.blocks_used)
+    if not fences:
+        return None
+    budget.blocks_used += len(fences)
+    parts: list[str] = []
+    cursor = 0
+    changed = False
+    for start, end in fences:
+        prefix, body = text[cursor:start], text[start:end]
+        new_prefix = fallback_text(prefix)
+        new_body = _restore_one_fence(
+            body, depth=depth, budget=budget, restore_value=restore_value,
+            fallback_text=fallback_text, encode_token=encode_token,
+        )
+        changed = changed or new_prefix != prefix or new_body != body
+        parts.extend((new_prefix, new_body))
+        cursor = end
+    suffix = text[cursor:]
+    new_suffix = fallback_text(suffix)
+    changed = changed or new_suffix != suffix
+    parts.append(new_suffix)
+    return "".join(parts) if changed else text

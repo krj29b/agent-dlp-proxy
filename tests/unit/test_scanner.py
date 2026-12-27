@@ -880,6 +880,61 @@ class CodeFirstScannerTests(unittest.TestCase):
         with self.assertRaises(MediaBlocked):
             media_scanner.sanitize({"output": '{"img": "data:image/png;base64,iVBORw0KGgo="}'})
 
+    def test_embedded_json_round_trip_across_fields_and_escapes(self) -> None:
+        values = (
+            ("plain", "fixture-plain-value-42"),
+            ("quote", 'fixture "quoted" value'),
+            ("backslash", r"fixture\backslash\value"),
+            ("newline", "fixture-line-1\nfixture-line-2"),
+            ("unicode", 'zażółć "quoted" \\ path\nline2'),
+        )
+        for field in ("input", "arguments", "text"):
+            for label, value in values:
+                with self.subTest(field=field, label=label):
+                    inner = {"api_key": value}
+                    payload = {field: json.dumps(inner, ensure_ascii=False)}
+                    masked, mapping = self.scanner.sanitize(payload, commit=False)
+                    self.assertTrue(mapping)
+                    self.assertNotIn(value, json.dumps(masked, ensure_ascii=False))
+                    self.assertNotIn(json.dumps(value, ensure_ascii=False)[1:-1], masked[field])
+                    restored = restore_json(masked, mapping)
+                    self.assertEqual(json.loads(restored[field]), inner)
+
+        # Placeholder minted from embedded JSON in `input` must restore cleanly in every field shape.
+        secret = 'zażółć "quoted" \\ path\nline2'
+        _, mapping = self.scanner.sanitize({"input": json.dumps({"api_key": secret})}, commit=False)
+        (token,) = mapping.keys()
+        self.assertEqual(mapping[token], secret)
+        cross = {
+            "content": f"seen {token}",
+            "tool_use": {"input": {"api_key": token}},
+            "arguments": json.dumps({"api_key": token}),
+            "nested": json.dumps({"inner": json.dumps({"api_key": token})}),
+            "pretty": '{\n  "keep": 1,\n  "api_key": "' + token + '"\n}',
+        }
+        restored_cross = restore_json(cross, mapping)
+        self.assertEqual(restored_cross["content"], f"seen {secret}")
+        self.assertEqual(restored_cross["tool_use"]["input"]["api_key"], secret)
+        self.assertEqual(json.loads(restored_cross["arguments"]), {"api_key": secret})
+        self.assertEqual(json.loads(json.loads(restored_cross["nested"])["inner"]), {"api_key": secret})
+        self.assertEqual(json.loads(restored_cross["pretty"]), {"keep": 1, "api_key": secret})
+        self.assertIn('\n  "keep": 1,\n', restored_cross["pretty"])
+
+        # Clean formatted embedded JSON stays byte-for-byte identical.
+        clean = {"input": '{\n  "status": "ok",\n  "count": 2\n}'}
+        self.assertEqual(restore_json(clean, mapping), clean)
+
+        # OutputBudget must reject oversized restored embedded JSON tokens and preserve literal tokens.
+        from agent_dlp.dlp.sse import OutputLimit, output_budget
+
+        with output_budget(16), self.assertRaises(OutputLimit):
+            restore_json({"input": json.dumps({"api_key": token})}, {token: 'x"' * 20})
+        fenced = f'note\n```json\n{{"api_key": "{token}"}}\n```\ntail'
+        restored_fenced = restore_json({"input": fenced}, mapping)["input"]
+        self.assertIn(json.dumps(secret, ensure_ascii=False), restored_fenced)
+        self.assertTrue(restored_fenced.startswith("note\n```json\n"))
+        self.assertTrue(restored_fenced.endswith("\n```\ntail"))
+
     def test_cli_flags_pgpass_and_netrc_detectors(self) -> None:
         long_pw = "Fixture" + "Long42"
         key_val = "Fixture" + "Key42"
