@@ -1,4 +1,4 @@
-"""Offline evaluation. The optional Codex client runs only inside isolated Docker."""
+"""Coding evaluation with separate offline, rehearsal and subscription profiles."""
 
 import argparse
 from dataclasses import asdict
@@ -7,7 +7,7 @@ from pathlib import Path
 import uuid
 
 from .grading import verify
-from . import codex
+from . import codex, qualification
 from .report import report
 from .schedule import ARMS, Outcome, Row, Slot, load, manifest, run_slice, save
 from .tasks import TASKS
@@ -32,15 +32,20 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("--seed", type=int, default=1)
     run = actions.add_parser("run", allow_abbrev=False)
     mode = run.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--offline", action="store_true", help="scripted P04 on loopback")
+    mode.add_argument("--offline", action="store_true", help="scripted tasks on loopback")
     mode.add_argument("--simulate", action="store_true", help="exercise scheduling with synthetic results only")
+    mode.add_argument("--rehearse", action="store_true", help="exercise the guarded gateway without egress or login")
+    mode.add_argument("--live", action="store_true", help="interactive subscription slice")
+    run.add_argument("--model")
+    run.add_argument("--auth", choices=("subscription",))
+    run.add_argument("--max-turns", type=_positive, help="maximum model POSTs per task")
     run.add_argument("--client", choices=("scripted", "codex"), default="scripted")
-    run.add_argument("--task", choices=TASKS)
+    run.add_argument("--task", choices=(*TASKS, "all"))
     run.add_argument("--arm", choices=ARMS)
     run.add_argument("--seed", type=int)
     run.add_argument("--repeats", type=_positive)
-    run.add_argument("--max-attempts", type=_positive, default=64)
-    run.add_argument("--max-minutes", type=_positive, default=30)
+    run.add_argument("--max-attempts", type=_positive)
+    run.add_argument("--max-minutes", type=_positive)
     run.add_argument("--resume", type=Path)
     actions.add_parser("report").add_argument("folder", type=Path)
     return parser
@@ -58,15 +63,19 @@ def _scripted(slot: Slot, seed: int) -> Outcome:
                    integrity if valid else None, evidence.leak_hits, checks, asdict(evidence), count, count)
 
 
-def _new(args: argparse.Namespace) -> tuple[Path, Row]:
-    tasks = (args.task,) if args.task else tuple(TASKS) if args.simulate else (P04.task_id,)
-    if args.offline and tasks != (P04.task_id,):
+def _tasks(args: argparse.Namespace) -> tuple[str, ...]:
+    tasks = tuple(TASKS) if args.task == "all" or (args.simulate and not args.task) else (args.task or P04.task_id,)
+    if args.offline and args.client != "codex" and tasks != (P04.task_id,):
         raise ValueError("only P04 has a scripted provider")
+    return tasks
+
+
+def _new(args: argparse.Namespace) -> tuple[Path, Row]:
+    tasks = _tasks(args)
     arms = (args.arm,) if args.arm else ARMS
     seed = args.seed if args.seed is not None else 1
     config = manifest(seed, tasks, args.repeats or (2 if args.simulate else 1), arms, args.simulate)
-    if args.client == "codex":
-        config.update(codex.profile())
+    config.update(_profile(args))
     folder = ROOT / uuid.uuid4().hex
     folder.mkdir(parents=True)
     save(folder / "manifest.json", config)
@@ -79,29 +88,49 @@ def _resume(args: argparse.Namespace) -> tuple[Path, Row]:
     if folder.parent != ROOT.resolve() or any(v is not None for v in (args.task, args.seed, args.arm, args.repeats)):
         raise ValueError("resume requires the original batch directory and no schedule overrides")
     config, _ = load(folder)
-    if args.simulate != (config["profile"] == "simulation"):
-        raise ValueError("profile mismatch")
-    if (args.client == "codex") != (config["profile"] == "codex-loopback"):
-        raise ValueError("client mismatch")
-    if args.client == "codex" and config["images"] != codex.images():
-        raise ValueError("image mismatch")
+    expected = _profile(args)
+    if not expected:
+        expected = {"profile": "simulation" if args.simulate else "scripted-loopback"}
+    if any(config.get(k) != value for k, value in expected.items()):
+        raise ValueError("profile, limit or image mismatch")
     return folder, config
 
 
-def _run(args: argparse.Namespace) -> int:
+def _profile(args: argparse.Namespace) -> Row:
+    if args.live or args.rehearse:
+        return qualification.profile(args.live, args.max_turns or 32)
+    return codex.profile() if args.client == "codex" else {}
+
+
+def _validate(args: argparse.Namespace) -> None:
     if args.simulate and args.client != "scripted":
         raise ValueError("simulation has no client")
+    if (args.live or args.rehearse) and args.client != "codex":
+        raise ValueError("gateway requires --client codex")
+    if args.live:
+        qualification.validate_options(args)
+    elif any((args.auth, args.model, args.max_turns and not args.rehearse)):
+        raise ValueError("unexpected subscription options")
+
+
+def _run(args: argparse.Namespace) -> int:
+    _validate(args)
     folder, config = _resume(args) if args.resume else _new(args)
     print(folder, flush=True)
 
+    if args.live:
+        qualification.confirm(config, load(folder)[1], args.max_attempts, args.max_minutes)
+
     def perform(slot: Slot) -> Outcome:
+        if args.rehearse or args.live:
+            return qualification.evaluate(slot, config)
         if args.simulate:
             return Outcome("completed", True)
         if args.client == "codex":
             return codex.evaluate(slot, config["seed"], config["images"])
         return _scripted(slot, config["seed"])
 
-    status = run_slice(folder, perform, args.max_attempts, args.max_minutes * 60)
+    status = run_slice(folder, perform, args.max_attempts or 64, (args.max_minutes or 30) * 60)
     summary = report(*load(folder))
     print(json.dumps({"stop": status, **summary}, indent=2))
     if status != "finished":
@@ -131,8 +160,8 @@ def main() -> int:
             print(json.dumps(report(*load(args.folder)), indent=2))
             return 0
         return _run(args)
-    except (ValueError, KeyError, OSError, TypeError):
-        parser.error("invalid or inaccessible offline batch or options")
+    except (ValueError, KeyError, OSError, TypeError, EOFError):
+        parser.error("invalid or inaccessible batch or options")
     except RuntimeError as exc:
         parser.error(str(exc))
 

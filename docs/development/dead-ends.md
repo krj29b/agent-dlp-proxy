@@ -5,6 +5,7 @@ approach is abandoned, with enough detail that the next agent won't try it again
 
 | Date | Approach Tried | Why It Failed | Files Touched |
 |------|----------------|---------------|---------------|
+| 2026-12-29 | Return eight incident reports per P08 file read | The pinned offline client stopped after ten reads without writing the result. Four reports per read completed in both protected modes with seed 17. The precise failure cause remains unknown. | `tests/docker/coding_workspace.py`, `benchmarks/coding_eval/codex_provider.py` |
 | 2026-12-22 | Assume a path-limited Git stash left a clean checkout after printing a save confirmation. | Git for Windows reported index mismatches after creating the stash and left all selected paths staged. Check the exit status, compare the index and working tree with the saved snapshot and preserve both before switching. | F05b integration |
 | 2026-12-21 | Require consecutive decimal digits for every numeric PII detector. | The card regex permits a space or dash after every digit. The shared check must accept both separators. A regression test covers each. | `pii.py`, `tests/test_dlp.py` |
 | 2026-12-20 | Filter a JSON array directly after `ConvertFrom-Json` in Windows PowerShell to find the tag workflow. | The filter missed the tag run when main and the tag shared a commit. Assign the array to a variable first, then pipe its elements to `Where-Object` and match the exact tag. | v0.10.0 release monitoring |

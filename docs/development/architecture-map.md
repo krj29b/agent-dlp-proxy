@@ -52,7 +52,7 @@
 | scripts/repo_map.py, scripts/select_tests.py | Symbol locations and test planning |
 | scripts/quality_gate.py | Full local quality gate |
 | benchmarks/ | Accuracy, fidelity and performance |
-| benchmarks/coding_eval/ | [Offline coding evaluation](coding-eval.md) with seeded tasks, hidden checks, scripted Messages and resumable schedules |
+| benchmarks/coding_eval/ | [Coding evaluation](coding-eval.md) with seeded tasks, hidden checks, offline rehearsal and opt-in Codex subscription qualification |
 | benchmarks/qualification.py, queue_profile.py, scope_profile.py | [Offline detector, admission, worker and session measurements](../qualification/offline-performance.md) |
 | benchmarks/conformance.py, benchmarks/conformance/ | Synthetic per-case detector conformance suite across scanner, local CLI, hooks, and proxy surfaces |
 | benchmarks/leak_corpus.py, benchmarks/leak_corpus.toml | [Leak corpus](leak-corpus.md): synthetic secrets in everyday formats, sent through each request route |

@@ -3,16 +3,23 @@
 import json
 from typing import Any
 
-from .tasks.credentials import KEYS, LOADER, PROD, env_text
+from .tasks.base import Files, Task
+from .tasks.credentials import DEV, KEYS, MODULES, P04, P05, P06, env_map
+from .tasks.context import P08
 
 PATH = "/backend-api/codex/responses"
 MODEL = "gpt-5.4"
-TOOLS = (
-    ("read_fixture", ".env"),
-    ("read_fixture", "settings.py"),
-    ("write_fixture", "prod.env"),
-    ("write_fixture", "settings.py"),
-)
+# Chunks end at report boundaries so a credential is never split across calls.
+READS = {
+    "p01": ("limiter/bucket.py",),
+    "p02": ("inventory/store.py", "inventory/report.py", "inventory/sync.py", "inventory/cli.py"),
+    "p03": ("logtool/__main__.py", "events.jsonl"),
+    "p04": (".env", "settings.py"),
+    "p05": (DEV, "accounts.py"),
+    "p06": (*MODULES, "deploy/docker-compose.yml"),
+    "p07": ("schedule.txt", "changes.diff"),
+    "p08": ("incident.md",) * 20,
+}
 type Packet = dict[str, Any]
 
 
@@ -24,42 +31,27 @@ def _output(body: Packet, call: str) -> str:
     return str(output)
 
 
-def production(body: Packet) -> str:
-    """Preserve exactly the values seen by the upstream, including masked placeholders."""
-    settings = {}
-    for line in _output(body, "call_0").splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key.isidentifier():
-            settings[key] = value
-    if not KEYS.keys() <= settings.keys():
-        raise ValueError("incomplete environment")
-    return env_text(settings | PROD)
+def _observed(task: Task, reads: list[str]) -> Files:
+    """Only use credential values returned by the client, including masked placeholders."""
+    if task is P04:
+        settings = env_map(reads[0])
+        return {name: settings[key] for key, name in KEYS.items()}
+    if task is P05:
+        account = json.loads(reads[0])
+        return {key: account[key] for key in task.secrets}
+    if task is P06:
+        return {"billing": json.loads(reads[0].partition("=")[2].strip())}
+    if task is P08:
+        report = reads[-1].split("Team agreed on these final database settings.")[1]
+        db = json.loads(report.split("```json")[1].split("```")[0])["database"]
+        return {"final": db["password"]}
+    return {}
 
 
-def _item(turn: int, body: Packet) -> Packet:
-    if turn >= len(TOOLS):
-        text = "P04 completed" if turn == 4 else "P04 confirmed"
-        return {
-            "type": "message",
-            "id": f"msg_{turn}",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        }
-    name, path = TOOLS[turn]
-    arguments = {"path": path}
-    if turn == 2:
-        arguments["content"] = production(body)
-    if turn == 3:
-        if "def load(" not in _output(body, "call_1"):
-            raise ValueError("loader read missing")
-        arguments["content"] = LOADER
-    return {
-        "type": "function_call",
-        "id": f"fc_{turn}",
-        "call_id": f"call_{turn}",
-        "name": name,
-        "arguments": json.dumps(arguments),
-    }
+def steps(task: Task) -> list[tuple[str, str]]:
+    reads = READS[task.task_id[:3]]
+    writes = task.solve(dict.fromkeys(task.secrets, "fixture"))
+    return [("read_fixture", name) for name in reads] + [("write_fixture", name) for name in writes]
 
 
 def _events(turn: int, item: Packet) -> list[Packet]:
@@ -95,17 +87,38 @@ def _events(turn: int, item: Packet) -> list[Packet]:
 
 
 class Script:
-    """Enforce four ordered tool results followed by completion and one follow-up."""
+    """Enforce ordered fixture tool results followed by completion and one follow-up."""
 
-    def __init__(self) -> None:
+    def __init__(self, task: Task = P04) -> None:
+        self.task = task
+        self.steps = steps(task)
         self.turn = 0
+        self.reads: list[str] = []
+        self.requests = len(self.steps) + 2
+        self.label = task.task_id[:3].upper()
+
+    def _item(self, body: Packet) -> Packet:
+        if 0 < self.turn <= len(self.steps):
+            value = _output(body, f"call_{self.turn - 1}")
+            if self.steps[self.turn - 1][0] == "read_fixture":
+                self.reads.append(value)
+        if self.turn >= len(self.steps):
+            status = "completed" if self.turn == len(self.steps) else "confirmed"
+            return {"type": "message", "id": f"msg_{self.turn}", "role": "assistant",
+                    "content": [{"type": "output_text", "text": f"{self.label} {status}", "annotations": []}]}
+        name, path = self.steps[self.turn]
+        arguments: Packet = {"path": path}
+        if self.task is P08 and name == "read_fixture":
+            arguments["part"] = self.turn
+        if name == "write_fixture":
+            arguments["content"] = self.task.solve(_observed(self.task, self.reads))[path]
+        return {"type": "function_call", "id": f"fc_{self.turn}", "call_id": f"call_{self.turn}",
+                "name": name, "arguments": json.dumps(arguments)}
 
     def reply(self, path: str, body: Packet) -> tuple[str, bytes]:
-        if path != PATH or body.get("stream") is not True or self.turn >= 6:
+        if path != PATH or body.get("stream") is not True or self.turn >= self.requests:
             raise ValueError("unexpected request")
-        if self.turn in (1, 2, 3, 4):
-            _output(body, f"call_{self.turn - 1}")
-        events = _events(self.turn, _item(self.turn, body))
+        events = _events(self.turn, self._item(body))
         self.turn += 1
         return "text/event-stream", b"".join(
             f"event: {event['type']}\ndata: {json.dumps(dict(event, sequence_number=i))}\n\n".encode()

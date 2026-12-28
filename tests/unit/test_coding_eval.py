@@ -9,8 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmarks.coding_eval.__main__ import _parser
-from benchmarks.coding_eval import codex, codex_provider
+from benchmarks.coding_eval.__main__ import _parser, _tasks, _validate
+from benchmarks.coding_eval import codex, codex_provider, qualification
+from benchmarks.coding_eval.exchange import LUNA, Exchange, terminal
 from benchmarks.coding_eval.grading import grade, verify, write
 from benchmarks.coding_eval.recorder import evidence, observe
 from benchmarks.coding_eval.report import report
@@ -21,6 +22,7 @@ from benchmarks.coding_eval.tasks import TASKS
 from benchmarks.coding_eval.tasks.credentials import P04, P05
 from benchmarks.coding_eval.tasks.context import P08
 from tests.docker.codex_client import Adapter
+from tests.docker.coding_workspace import Workspace, validate
 
 
 class CodingEvalTests(unittest.TestCase):
@@ -166,14 +168,143 @@ class CodingEvalTests(unittest.TestCase):
         self.assertEqual(summary["arms"]["control"]["metrics"]["input_tokens"]["median"], 23)
         self.assertIsNone(summary["arms"]["combined"]["metrics"]["input_tokens"])
 
-    def test_subscription_policy_and_live_disabled(self) -> None:
+    def test_subscription_policy_and_explicit_live_limits(self) -> None:
         profile = Preflight("claude.ai", True, True, False, True)
         self.assertTrue(profile.ready())
         for unsafe in (replace(profile, method="api_key"), replace(profile, paid_overages=None),
                        replace(profile, overrides=frozenset({"ANTHROPIC_API_KEY"})), replace(profile, isolated=False)):
             self.assertFalse(unsafe.ready())
-        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            _parser().parse_args(["run", "--live"])
+        live = ["run", "--live", "--client", "codex", "--model", LUNA, "--auth", "subscription",
+                "--max-turns", "12", "--max-attempts", "1", "--max-minutes", "5"]
+        _validate(_parser().parse_args(live))
+        for option in ("--model", "--auth", "--max-turns", "--max-attempts", "--max-minutes"):
+            index = live.index(option)
+            with self.subTest(option=option), self.assertRaises(ValueError):
+                _validate(_parser().parse_args(live[:index] + live[index+2:]))
+        for flag in ("--simulate", "--offline", "--rehearse"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                _parser().parse_args([*live, flag])
+
+    def test_live_slice_decline_interrupt_and_budget(self) -> None:
+        self.batch()
+        config, _ = load(self.root)
+        config.update(profile=qualification.LIVE, turn_limit=12)
+        save(self.root / "manifest.json", config)
+        with patch.object(qualification, "login_path"), patch("builtins.input", return_value="no"), \
+                self.assertRaises(ValueError):
+            qualification.confirm(config, [], 1, 5)
+        self.assertEqual(run_slice(self.root, lambda _: Outcome("completed"), 4, 10), "slice_limit")
+        self.assertFalse(load(self.root)[1])
+        self.assertEqual(run_slice(self.root, lambda _: Outcome("infra_error"), 4, 600), "infra_error")
+        self.assertEqual(len(load(self.root)[1]), 1)
+
+    def test_rehearsal_never_uses_login_or_external_network(self) -> None:
+        with patch.object(qualification, "_network_command") as network:
+            with qualification._network(False, "test") as (address, flags, client):
+                self.assertEqual((address, flags, client), ("127.0.0.1", ["--network", "none"], "container:test"))
+            network.assert_not_called()
+        with patch.object(codex, "docker", return_value="docker"), patch.object(codex.subprocess, "run") as run:
+            with self.assertRaises(ValueError):
+                codex._child("grader", "image", {"live": True}, "coding-private-test", login=self.root)
+            run.assert_not_called()
+
+    def test_unsafe_network_stops_before_mount_and_cleans_up(self) -> None:
+        with patch.object(qualification, "_network_command", side_effect=[b"", b'[{"Internal":false}]', b""]) as command:
+            with self.assertRaises(RuntimeError), qualification._network(True, "test"):
+                self.fail("unsafe network accepted")
+            self.assertEqual(command.call_args.args[0], "rm")
+            self.assertEqual(command.call_args.args[1], command.call_args_list[0].args[-1])
+
+    def test_virtual_tools_ignore_real_credentials_and_prevent_execution(self) -> None:
+        login = self.root / "auth.json"
+        login.write_text("synthetic-login", encoding="utf-8")
+        workspace = Workspace({"settings.py": "fixture"}, ["settings.py"])
+        workspace.check_isolation()
+        for path in (str(login), "auth.json", "../auth.json", "settings.py/../auth.json", "C:\\auth.json"):
+            with self.subTest(path=path), self.assertRaises(RuntimeError):
+                workspace.invoke("read_fixture", {"path": path})
+            with self.assertRaises(RuntimeError):
+                workspace.invoke("write_fixture", {"path": path, "content": "changed"})
+        with self.assertRaises(RuntimeError):
+            workspace.invoke("shell", {"path": "settings.py", "content": "blocked"})
+        with self.assertRaises(RuntimeError):
+            workspace.invoke("write_fixture", {"path": "settings.py", "content": "x"*32769})
+        self.assertEqual(workspace.files, {"settings.py": "fixture"})
+        self.assertEqual(login.read_text(encoding="utf-8"), "synthetic-login")
+        with self.assertRaises(RuntimeError):
+            validate({"../outside": ""})
+
+    def test_exchange_blocks_leaks_at_either_boundary_and_enforces_limit(self) -> None:
+        for final in (False, True):
+            exchange = Exchange({"fake": "synthetic"}, True, 2)
+            self.assertTrue(exchange.start(b"synthetic"))
+            if final:
+                self.assertTrue(exchange.inspect(b"token", {"token": "synthetic"}))
+            self.assertFalse(exchange.inspect(b"synthetic", None if final else {}))
+            self.assertFalse(exchange.start(b"more"))
+            self.assertEqual(exchange.summary()["observations"]["leak_hits"], 1)
+        exchange = Exchange({}, False, 1)
+        self.assertTrue(exchange.start(b"body"))
+        self.assertFalse(exchange.start(b"body"))
+        self.assertFalse(exchange.summary()["observations"]["healthy"])
+
+    def test_quota_pause_preserves_completed_request_usage(self) -> None:
+        summary = {"pause": 429, "requests": 2, "observations": {"leak_hits": 0}, "usage": {"input_tokens": 23}}
+        with patch.object(qualification, "_execute", return_value=({}, summary)):
+            result = qualification.evaluate(Slot(P04.task_id, 0, "combined"), {"profile": qualification.LIVE})
+        self.assertEqual((result.status, result.requests, result.usage), ("quota_paused", 2, {"input_tokens": 23}))
+
+    def test_failed_client_preserves_gateway_evidence(self) -> None:
+        slot = Slot(P04.task_id, 0, "combined")
+        for status in ("timeout", "infra_error"):
+            observations = {"leak_hits": 0}
+            summary = {"observations": observations, "requests": 2}
+            result = codex.assess(slot, 1, {}, {"status": status}, summary, fixture=False)
+            self.assertEqual((result.status, result.requests), (status, 2))
+            observations["leak_hits"] = 1
+            result = codex.assess(slot, 1, {}, {"status": status}, summary, fixture=False)
+            self.assertEqual((result.status, result.leak_hits), ("infra_error", 1))
+
+    def test_rehearsal_requires_positive_evidence_for_every_canary(self) -> None:
+        for protected in (False, True):
+            exchange = Exchange({"fake": "synthetic"}, protected, 2)
+            self.assertTrue(exchange.start(b"synthetic"))
+            self.assertFalse(exchange.fixture_observed())
+            self.assertTrue(exchange.inspect(b"token", {"token": "synthetic"}))
+            self.assertTrue(exchange.inspect(b"token" if protected else b"synthetic"))
+            self.assertTrue(exchange.fixture_observed())
+
+    def test_response_admission_rejects_native_tool_and_wrong_model(self) -> None:
+        body = {"stream": True, "input": []}
+        _, stream = codex_provider.Script().reply(codex_provider.PATH, body)
+        self.assertEqual(terminal(stream, codex_provider.MODEL)["input_tokens"], 23)
+        model = codex_provider.MODEL.encode()
+        for bad in (stream.replace(b"read_fixture", b"shell"), stream + stream, b"", stream.replace(model, model + b"0")):
+            with self.assertRaises(ValueError):
+                terminal(bad, codex_provider.MODEL)
+
+    def test_codex_all_task_scripts_use_only_observed_credentials(self) -> None:
+        args = _parser().parse_args(["run", "--offline", "--client", "codex", "--task", "all"])
+        self.assertEqual(_tasks(args), tuple(TASKS))
+        for task in TASKS.values():
+            with self.subTest(task=task.task_id):
+                values = task.values(35, 1)
+                files = task.seed(values)
+                workspace = Workspace(files, list(task.allowed))
+                script = codex_provider.Script(task)
+                history = []
+                parts = []
+                for _ in script.steps:
+                    _, raw = script.reply(codex_provider.PATH, {"stream": True, "input": history})
+                    rows = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b"data: ")]
+                    item = rows[-2]["item"]
+                    result = workspace.invoke(item["name"], json.loads(item["arguments"]))
+                    if item["name"] == "read_fixture" and task is P08:
+                        parts.append(result)
+                    history.append({"type": "function_call_output", "call_id": item["call_id"], "output": result})
+                self.assertEqual(workspace.files, files | task.solve(values))
+                if task is P08:
+                    self.assertEqual("".join(parts), files["incident.md"])
 
     def test_codex_responses_script(self) -> None:
         fixture = codex_provider.Script()

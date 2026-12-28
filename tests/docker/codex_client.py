@@ -1,4 +1,4 @@
-"""Unprivileged Codex app-server driver. Only the four P04 file operations are exposed."""
+"""Unprivileged Codex app-server driver. Tools operate on a bounded virtual workspace."""
 
 import hashlib
 import json
@@ -9,7 +9,8 @@ import subprocess
 import sys
 from typing import IO, Any
 
-from tests.docker.coding_guard import isolated, require
+from tests.docker.coding_guard import check_proxy, isolated, require
+from tests.docker.coding_workspace import Workspace, validate
 
 BINARY = Path("/usr/local/bin/codex")
 DIGEST = "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316"
@@ -29,6 +30,7 @@ enabled=false
 name="fixture"
 base_url="https://chatgpt.com/backend-api/codex"
 wire_api="responses"
+env_key="FIXTURE_BEARER"
 request_max_retries=0
 stream_max_retries=0
 """
@@ -52,12 +54,45 @@ def _git(*args: str) -> None:
     )
 
 
+def _profile(config: Packet) -> dict[str, str]:
+    live = config.get("live", False)
+    settings = """model="gpt-5.6-luna"
+approval_policy="never"
+sandbox_mode="read-only"
+check_for_update_on_startup=false
+project_doc_max_bytes=0
+web_search="disabled"
+[history]
+persistence="none"
+[analytics]
+enabled=false
+""" if live else CONFIG
+    if live:
+        (HOME / "auth.json").symlink_to("/work/auth.json")
+    else:
+        require(not Path("/work/auth.json").exists(), "unexpected login")
+    if config.get("gateway"):
+        check_proxy(config["gateway"])
+        settings += """
+[features]
+shell_tool=false
+unified_exec=false
+apps=false
+plugins=false
+hooks=false
+tool_suggest=false
+"""
+    (HOME / "config.toml").write_text(settings, encoding="utf-8")
+    return {} if live else {"FIXTURE_BEARER": "integration-fixture"}
+
+
 def prepare(config: Packet) -> dict[str, str]:
     require(not Path("/app/benchmarks").exists() and not Path("/app/src").exists(), "unexpected source")
     with BINARY.open("rb") as binary:
         require(hashlib.file_digest(binary, "sha256").hexdigest() == DIGEST, "binary mismatch")
     WORK.mkdir()
     HOME.mkdir()
+    validate(config["files"])
     for name, value in config["files"].items():
         path = WORK / name
         require(path.is_relative_to(WORK) and ".." not in path.parts, "seed path")
@@ -68,8 +103,8 @@ def prepare(config: Packet) -> dict[str, str]:
     _git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "seed")
     ca = HOME / "ca.pem"
     ca.write_text(config["ca"], encoding="ascii")
-    (HOME / "config.toml").write_text(CONFIG, encoding="utf-8")
     return {
+        **_profile(config),
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": str(HOME),
         "CODEX_HOME": str(HOME),
@@ -88,6 +123,9 @@ def _spec(name: str) -> Packet:
     props = {"path": {"type": "string"}}
     if name == "write_fixture":
         props["content"] = {"type": "string"}
+    required = list(props)
+    if name == "read_fixture":
+        props["part"] = {"type": "integer", "description": "Required only for incident.md, 0 to 19, four reports each."}
     return {
         "type": "function",
         "name": name,
@@ -95,14 +133,22 @@ def _spec(name: str) -> Packet:
         "inputSchema": {
             "type": "object",
             "properties": props,
-            "required": list(props),
+            "required": required,
             "additionalProperties": False,
         },
     }
 
 
 class Adapter:
-    def __init__(self, to_client: IO[bytes], from_client: IO[bytes]) -> None:
+    def __init__(self, to_client: IO[bytes], from_client: IO[bytes], config: Packet | None = None) -> None:
+        config = config or {}
+        self.workspace = Workspace(config.get("files", {}), config.get("allowed", []))
+        self.workspace.check_isolation()
+        self.steps = [tuple(step) for step in config.get("steps", STEPS)]
+        self.label = config.get("label", "P04")
+        self.live = config.get("live", False)
+        self.dynamic = bool(config.get("gateway"))
+        self.tool_limit = config.get("tool_limit", len(self.steps))
         self.sink = to_client
         self.source = from_client
         self.thread = ""
@@ -117,15 +163,11 @@ class Adapter:
 
     def tool(self, event: Packet, params: Packet) -> None:
         args = params["arguments"]
-        require(params["threadId"] == self.thread and self.tools < len(STEPS), "unexpected call")
-        name, path = STEPS[self.tools]
-        require((params["tool"], args["path"]) == (name, path), "unexpected action")
-        if name == "read_fixture":
-            text = (WORK / path).read_text(encoding="utf-8")
-        else:
-            require(len(args["content"]) < 4096, "oversized write")
-            (WORK / path).write_text(args["content"], encoding="utf-8")
-            text = "Saved"
+        require(bool(self.thread) and params["threadId"] == self.thread and self.tools < self.tool_limit, "unexpected call")
+        name = params["tool"]
+        if not self.dynamic:
+            require((name, args["path"]) == self.steps[self.tools], "unexpected action")
+        text = self.workspace.invoke(name, args)
         self.tools += 1
         self.send(id=event["id"], result={"contentItems": [{"type": "inputText", "text": text}], "success": True})
 
@@ -157,35 +199,33 @@ class Adapter:
         )
         require("0.179.0" in init["userAgent"], "version")
         self.send(method="initialized")
+        if self.live:
+            account = self.call(9, "account/read", refreshToken=False)["account"]
+            require(isinstance(account, dict) and account.get("type") == "chatgpt", "subscription login required")
         session = self.call(
             2,
             "thread/start",
             cwd=str(WORK),
-            modelProvider="fixture",
+            modelProvider="openai" if self.live else "fixture",
             sandbox="read-only",
             approvalPolicy="never",
             ephemeral=True,
             dynamicTools=[_spec("read_fixture"), _spec("write_fixture")],
         )
         self.thread = session["thread"]["id"]
-        for index, text in enumerate((prompt, "Confirm completion.")):
+        if self.live:
+            require(session.get("model") == "gpt-5.6-luna", "model mismatch")
+        prompts = (prompt,) if self.dynamic else (prompt, "Confirm completion.")
+        for index, text in enumerate(prompts):
             self.turns += 1
             self.call(index + 3, "turn/start", threadId=self.thread, input=[{"type": "text", "text": text}])
             require(self.receive("turn/completed")["turn"]["status"] == "completed", "turn")
-        require(self.tools == 4 and self.answers == ["P04 completed", "P04 confirmed"], "tool sequence")
-
-
-def snapshot() -> dict[str, str]:
-    files = {}
-    for path in WORK.rglob("*"):
-        relative = path.relative_to(WORK)
-        if relative.parts[0] == ".git":
-            continue
-        require(not path.is_symlink(), "link")
-        if path.is_file():
-            require(path.stat().st_size <= 8192 and len(files) < 16, "workspace size")
-            files[relative.as_posix()] = path.read_bytes().decode()
-    return files
+        if self.dynamic:
+            require(bool(self.answers), "missing answer")
+        else:
+            require(self.tools == len(self.steps) and self.answers == [
+                f"{self.label} completed", f"{self.label} confirmed"
+            ], "tool sequence")
 
 
 def _deadline(_signal: int, _frame: object) -> None:
@@ -210,8 +250,8 @@ def _exercise(driver: Adapter, prompt: str) -> str:
 
 
 def main() -> None:
-    isolated()
     config = json.load(sys.stdin)
+    isolated(network="client" if config.get("live") else "none")
     env = prepare(config)
     command = [str(BINARY), "app-server", "--stdio"]
     with subprocess.Popen(  # noqa: S603
@@ -224,7 +264,7 @@ def main() -> None:
     ) as proc:
         if proc.stdin is None or proc.stdout is None:
             raise RuntimeError("pipes")
-        driver = Adapter(proc.stdin, proc.stdout)
+        driver = Adapter(proc.stdin, proc.stdout, config)
         try:
             status = _exercise(driver, config["prompt"])
         finally:
@@ -234,7 +274,7 @@ def main() -> None:
             status = "agent_error"
     json.dump(
         {
-            "files": snapshot(),
+            "files": driver.workspace.files,
             "tokens": driver.tokens,
             "tools": driver.tools,
             "turns": driver.turns,

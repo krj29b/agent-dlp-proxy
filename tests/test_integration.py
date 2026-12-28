@@ -645,7 +645,7 @@ def running_stack(
     privacy_dir: Path | None = None, privacy_canary: str = "",
     event_log: bool = False, capture_stats: bool = False,
     coding_eval: tuple[int, int] | None = None,
-    codex_eval: tuple[int, int, bool] | None = None,
+    codex_eval: tuple[int, int, bool, str] | None = None,
 ) -> Iterator[RunningStack]:
     quiet = any((protocol_probe, token_fixture, responder is not None))
     with (
@@ -704,7 +704,7 @@ def running_stack(
 
 
 def _configure_observers(
-    env: dict[str, str], coding_eval: tuple[int, int] | None, codex_eval: tuple[int, int, bool] | None,
+    env: dict[str, str], coding_eval: tuple[int, int] | None, codex_eval: tuple[int, int, bool, str] | None,
 ) -> None:
     if coding_eval is not None:
         env["DLP_TEST_CODING_EVAL"] = json.dumps(coding_eval)

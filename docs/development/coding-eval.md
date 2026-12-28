@@ -1,7 +1,7 @@
-# Offline coding evaluation
+# Coding evaluation
 
 Run from the checkout root with the Python 3.12+ runtime environment active.
-The CLI has no live mode. Only the explicit Codex client option starts a real coding agent.
+Only the explicit Codex client option starts a real coding agent. Subscription traffic requires the separate `--live` mode and interactive approval.
 
 ## Check the eight tasks
 
@@ -56,6 +56,26 @@ Workspace bytes pass through private process pipes to a fresh network-disabled g
 
 The [two-seed results](../qualification/evidence/2026-12-27/codex-p04.md) cover a fixed Responses workflow. This exercise does not qualify subscription OAuth, model discovery, native shell tools, WebSocket negotiation, live model quality or actual token savings. The model name and usage in the fixture are synthetic.
 
+## Rehearse the subscription gateway offline
+
+Build the same three images as above. Both Codex modes support `--task all`. The default task is P04. The following commands run the pinned app-server against a scripted TLS origin with Docker networking disabled and no account mount.
+
+```sh
+python -m benchmarks.coding_eval run --rehearse --client codex --seed 17 --max-attempts 4
+python -m benchmarks.coding_eval run --rehearse --client codex --seed 17 --task all --arm dlp-only --max-attempts 8
+python -m benchmarks.coding_eval run --rehearse --client codex --seed 17 --task all --arm combined --max-attempts 8
+```
+
+In compression modes the native Headroom client forwards to a restricted loopback relay. The mock origin checks the synthetic bearer. The gateway counts planted values before masking, after processing and at the final outbound boundary. Protected rehearsals require mapped placeholders for all planted values. Control and compression-only require clear values at the origin.
+
+Each task has one user turn. Each tool follow-up consumes another model request. The gateway buffers each SSE response to check the model, terminal event and tool names before release. Only `read_fixture` and `write_fixture` can access the in-memory file map. P08 splits its long incident report into 20 parts. A separate offline grader checks the returned files. See the [rehearsal results](../qualification/evidence/2026-12-29/codex-c-rehearsal.md).
+
+## Subscription qualification
+
+Obtain separate approval for every live slice, including resumes. Confirm the selected account has included usage remaining and paid overages disabled. The operator verifies billing settings manually. Only the client receives a read-only mount of the local Codex login file. The client must report ChatGPT authentication and have no default route. A temporary isolated Docker network connects it to the gateway. The gateway permits the account check and the Codex Responses route. There is no API fallback.
+
+The proposed first live slice uses `run --live --client codex --auth subscription --model gpt-5.6-luna --task p04-env-prod --arm dlp-only --seed 17 --max-attempts 1 --max-turns 8 --max-minutes 5`. This is a proposed budget. The maximum of eight model POSTs includes tool follow-ups. The 90-second client limit still applies. The slice clock reserves time for startup, grading and teardown. Live runs stop on an unsuccessful attempt and require fresh approval to resume. A protected leak blocks resume. Control and compression-only would send raw synthetic values to the provider.
+
 ## Exercise resume and reports
 
 ```sh
@@ -68,4 +88,4 @@ Use the directory printed at startup. Simulation schedules eight tasks, two repe
 
 The manifest fixes the order and revisions. The attempts file checkpoints before and after each run. Use one process per batch. Resume with the same profile and no seed, task, arm or repeat overrides. The attempt and minute limits apply to each invocation. Time is checked between attempts. Exit code 2 includes a paused slice, a safety stop or a CLI error. Exit code 1 indicates failed checks or missing outcomes after retries.
 
-Only transient infrastructure failures and interrupted attempts are automatically retried, up to three attempts total. Quota signals pause the schedule. A leak blocks resume. Timeouts and agent errors count as failed tasks. Reports compare control and combined only for complete pairs and retain safety counts from all attempts. Subscription preflight decisions are tested with synthetic state only.
+Offline runs retry transient infrastructure failures and interrupted attempts up to three attempts total. Quota signals pause the schedule. A leak blocks resume. Timeouts and agent errors count as failed tasks. Reports compare control and combined only for complete pairs and retain safety counts from all attempts.
