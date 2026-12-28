@@ -78,6 +78,7 @@ FLOW_EVENT_META = "agent_dlp_flow_event"
 COMPRESSION_FLOW = "agent_dlp_compression_only"
 PROTECTED_FLOW = "agent_dlp_protected"
 STREAM_PROTOCOL = "dlp_stream_protocol"
+CODEX_SSE_REQUEST = "dlp_codex_sse_request"
 SNAPSHOT_LIMIT_FLOW = "agent_dlp_snapshot_limit"
 SCOPE_SWEEP_SECONDS = 0.5
 OWNER_CHECK_INTERVAL_SECONDS = 1.0
@@ -103,6 +104,28 @@ def _client_conn_id(flow: http.HTTPFlow) -> str | None:
 
 def _response_status(response: http.Response | None) -> int:
     return int(getattr(response, "status_code", 0)) if response is not None else 0
+
+
+def _response_mime(flow: http.HTTPFlow) -> str:
+    """Codex can omit Content-Type on successful subscription streams."""
+    response = flow.response
+    if response is None:
+        return ""
+    if "content-type" in response.headers:
+        return content_type(response)
+    if _response_status(response) == 200 and flow.metadata.get(CODEX_SSE_REQUEST):
+        return "text/event-stream"
+    return ""
+
+
+def _codex_stream(flow: http.HTTPFlow, stream_requested: bool) -> bool:
+    request = flow.request
+    return (
+        stream_requested
+        and flow.metadata.get(STREAM_PROTOCOL) == StreamProtocol.RESPONSES
+        and request.host == "chatgpt.com"
+        and request.path.partition("?")[0] == "/backend-api/codex/responses"
+    )
 
 
 def _disable_script_reload() -> None:
@@ -604,7 +627,7 @@ class DLP:
             scope = self._resolve_flow_scope(flow)
             if scope is not None and scope != DEFAULT_SCOPE:
                 self._schedule_sweep()
-            content, mapping, size = await scan_request(
+            result = await scan_request(
                 scanner,
                 request.raw_content,
                 message_encoding(request),
@@ -613,9 +636,11 @@ class DLP:
                 strict=self.config.route_policy == RoutePolicy.STRICT,
                 telemetry=telemetry,
             )
-            req_bytes = size
+            mapping = result.mapping
+            req_bytes = result.decoded_size
+            flow.metadata[CODEX_SSE_REQUEST] = _codex_stream(flow, result.stream_requested)
             scan_ms = (time.perf_counter() - started) * 1000
-            self.stats.record_scan(size, scan_ms)
+            self.stats.record_scan(req_bytes, scan_ms)
             if not flow.metadata.get(PROTECTED_FLOW):
                 mapping.clear()
                 await self.stats.record_terminal_async()
@@ -624,14 +649,14 @@ class DLP:
             if not self._inflight_budget.reserve(map_bytes):
                 raise CapacityExceeded("In-flight mapping byte budget exceeded")
             self._flow_mapping_bytes[flow.id] = map_bytes
-            self.forward(request, port, content, spec)
+            self.forward(request, port, result.content, spec)
             if self._scope_live(scope):
                 scanner.commit_mappings(mapping, scope=scope)
             self.mappings[flow.id] = mapping
             self._flow_scopes[flow.id] = scope
             flow.metadata[FLOW_EVENT_META] = build_flow_meta(
                 endpoint=endpoint,
-                request_bytes=size,
+                request_bytes=req_bytes,
                 scan_ms=scan_ms,
                 mapping=mapping,
             )
@@ -686,7 +711,7 @@ class DLP:
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         """Attach streaming SSE restoration before body bytes arrive when eligible."""
-        if flow.response is None or content_type(flow.response) != "text/event-stream":
+        if flow.response is None or _response_mime(flow) != "text/event-stream":
             return
         if not self.config.mode.dlp_enabled and flow.metadata.get(COMPRESSION_FLOW):
             flow.response.stream = True
@@ -742,7 +767,7 @@ class DLP:
         if not owned and flow_mapping is None:
             return
         response = flow.response
-        mime = "" if response is None else content_type(response)
+        mime = _response_mime(flow)
         result = Restoration()
         if snapshot_limited:
             mime = "text/event-stream"
@@ -790,7 +815,7 @@ class DLP:
         discarded = self._discard_protection(flow)
         if discarded.owned or tracked:
             response = flow.response
-            mime = content_type(response) if tracked and response is not None else ""
+            mime = _response_mime(flow) if tracked else ""
             transport = TransportOutcome(
                 response_framing=response_framing(response),
                 flow_error=True,

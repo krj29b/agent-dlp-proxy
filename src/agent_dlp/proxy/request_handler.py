@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from mitmproxy import http
@@ -33,7 +34,12 @@ from agent_dlp.proxy.transport import (
 )
 
 
-type ScanResult = tuple[bytes, dict[str, str], int]
+@dataclass(frozen=True, repr=False)
+class ScanResult:
+    content: bytes
+    mapping: dict[str, str]
+    decoded_size: int
+    stream_requested: bool
 
 
 def rejection_reason(request: http.Request) -> str:
@@ -97,12 +103,12 @@ def sanitize_request(
 ) -> tuple[bytes, dict[str, str]]:
     """Decode, validate, and sanitize a JSON request body, returning ``(bytes, mapping)``."""
     decoded = decode_body(body, encoding, max_body=MAX_BODY)
-    return _sanitize_body(scanner, decoded, commit=commit, scope=scope)
+    return _sanitize_body(scanner, parse_json_object(decoded), commit=commit, scope=scope)
 
 
 def _sanitize_body(
     scanner: Scanner,
-    body: bytes,
+    body: dict[str, Any],
     *,
     commit: bool,
     scope: str | None = DEFAULT_SCOPE,
@@ -110,7 +116,7 @@ def _sanitize_body(
     telemetry: RequestScanTelemetry | None = None,
 ) -> tuple[bytes, dict[str, str]]:
     clean, mapping = scanner.sanitize(
-        parse_json_object(body),
+        body,
         commit=commit,
         scope=scope,
         strict=strict,
@@ -137,21 +143,21 @@ def scan_uncommitted(
 ) -> ScanResult:
     """Decode and sanitize a request body without committing mappings to the vault."""
     decoded = decode_body(body, encoding, max_body=MAX_BODY)
+    payload = parse_json_object(decoded)
     content, mapping = _sanitize_body(
         scanner,
-        decoded,
+        payload,
         commit=False,
         scope=scope,
         strict=strict,
         telemetry=telemetry,
     )
-    return content, mapping, len(decoded)
+    return ScanResult(content, mapping, len(decoded), payload.get("stream") is True)
 
 
 def _discard_scan(task: asyncio.Task[ScanResult]) -> None:
     if not task.cancelled() and task.exception() is None:
-        _, mapping, _ = task.result()
-        mapping.clear()
+        task.result().mapping.clear()
 
 
 async def scan_request(

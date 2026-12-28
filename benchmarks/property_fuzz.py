@@ -501,8 +501,7 @@ def _check_scan_failure(
     strict: bool = False,
 ) -> str | None:
     try:
-        _, mapping, _ = scan_uncommitted(scanner, raw, encoding, None, strict=strict)
-        mapping.clear()
+        scan_uncommitted(scanner, raw, encoding, None, strict=strict).mapping.clear()
     except Exception as exc:
         return _check_proxy_error_hygiene(exc, markers, label)
     return f"{label}:expected_failure"
