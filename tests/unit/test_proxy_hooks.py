@@ -79,6 +79,7 @@ from agent_dlp.proxy.request_handler import classify_request
 from agent_dlp.proxy.request_handler import scan_uncommitted as _scan_uncommitted
 from agent_dlp.proxy.routes import (
     DEFAULT_ROUTES,
+    RouteSpec,
 )
 from agent_dlp.proxy.session import (
     clear_sessions,
@@ -729,7 +730,7 @@ class DlpHookTests(unittest.TestCase):
                 assert worker is not None
                 started.set_result(worker)
                 await release.wait()
-                return b"{}", mapping, 2
+                return proxy_request_handler.ScanResult(b"{}", mapping, 2, False)
 
             real_to_thread = asyncio.to_thread
             with patch("agent_dlp.proxy.request_handler.asyncio.to_thread", new=finish_scan):
@@ -1044,6 +1045,90 @@ class DlpHookTests(unittest.TestCase):
             self.assertEqual(recent[0]["tokens"], [placeholder])
             self.assertNotIn("foo=1", json.dumps(recent))
             self.assertNotIn(secret, json.dumps(recent))
+
+    def _codex_request(
+        self, addon: DLP, *, stream: object = True, path: str = "/backend-api/codex/responses",
+        host: str = "chatgpt.com", text: str = "clean",
+    ) -> HTTPFlow:
+        route = RouteSpec("chatgpt.com", "/backend-api/codex/responses(?:/compact)?", "openai",
+                          forward_base_url="https://chatgpt.com", forward_original_path=True)
+        addon.routes = DEFAULT_ROUTES.merge([route], [])
+        body = json.dumps({"input": text, "stream": stream}).encode()
+        request = FakeRequest(host=host, path=path, content=body)
+        flow = cast(HTTPFlow, FakeFlow(request=request))
+        asyncio.run(addon.request(flow))
+        self.assertIsNone(flow.response)
+        return flow
+
+    def test_untyped_codex_stream_restores_and_records_usage(self) -> None:
+        secret = "sk-test1234567890abcdefghij"
+        for buffered in (False, True):
+            with self.subTest(buffered=buffered), tempfile.TemporaryDirectory() as folder:
+                addon = self._make_addon(folder)
+                flow = self._codex_request(addon, text=f"key={secret}")
+                token, = addon.mappings[flow.id]
+                usage = {"input_tokens": 23, "output_tokens": 7}
+                wire = encode_sse([
+                    ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "a", "delta": token}),
+                    ("response.completed", {"type": "response.completed", "response": {
+                        "status": "completed", "model": "fixture", "usage": usage,
+                    }}),
+                ])
+                response = Response.make(200, wire)
+                flow.response = response
+                if buffered:
+                    asyncio.run(addon.response(flow))
+                    output = response.content
+                else:
+                    addon.responseheaders(flow)
+                    stream_fn = response.stream
+                    assert callable(stream_fn)
+                    chunks, tail = stream_fn(wire), stream_fn(b"")
+                    assert not isinstance(chunks, bytes) and not isinstance(tail, bytes)
+                    output = b"".join((*chunks, *tail))
+                    asyncio.run(addon.response(flow))
+                assert output is not None
+                self.assertIn(secret.encode(), output)
+                self.assertNotIn(token.encode(), output)
+                self.assertNotIn(flow.id, addon.mappings)
+                stats = json.loads(addon.stats.path.read_text(encoding="utf-8"))
+                self.assertEqual(stats["restoration"]["responses_sse"], 1)
+                self.assertEqual(stats["upstream_usage"]["total"]["output_tokens"], 7)
+                self.assertNotIn("content-type", response.headers)
+
+    def test_untyped_codex_stream_counts_disconnect_once(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            addon = self._make_addon(folder)
+            flow = self._codex_request(addon)
+            response = Response.make(200, b"")
+            flow.response = response
+            addon.responseheaders(flow)
+            stream_fn = response.stream
+            assert callable(stream_fn)
+            stream_fn(encode_sse([("response.completed", {"type": "response.completed", "response": {"status": "completed"}})]))
+            addon.error(flow)
+            addon.error(flow)
+            self.assertEqual(addon.stats.data["restoration"]["responses_sse"], 1)
+            self.assertEqual(addon.stats.data["transport"]["disconnect_after_terminal"], 1)
+            self.assertNotIn(flow.id, addon.mappings)
+
+    def test_codex_sse_inference_requires_exact_route_stream_and_missing_header(self) -> None:
+        cases: list[tuple[dict[str, Any], int, dict[str, str]]] = [
+            ({"stream": False}, 200, {}), ({"stream": "true"}, 200, {}),
+            ({"path": "/backend-api/codex/responses/compact"}, 200, {}),
+            ({"host": "api.openai.com", "path": "/v1/responses"}, 200, {}),
+            ({}, 403, {}), ({}, 200, {"content-type": "application/json"}),
+            ({}, 200, {"content-type": "application/octet-stream"}),
+        ]
+        for request_args, status, headers in cases:
+            with self.subTest(request_args=request_args, status=status, headers=headers), tempfile.TemporaryDirectory() as folder:
+                addon = self._make_addon(folder)
+                flow = self._codex_request(addon, **request_args)
+                flow.response = Response.make(status, b"{}", headers)
+                addon.responseheaders(flow)
+                self.assertFalse(flow.response.stream)
+                asyncio.run(addon.response(flow))
+                self.assertEqual(addon.stats.data["restoration"]["responses_sse"], 0)
 
     def test_responseheaders_sets_sse_stream_and_error_clears_mapping(self):
         with tempfile.TemporaryDirectory() as folder:

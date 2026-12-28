@@ -85,8 +85,8 @@ async def burst(cases: Sequence[Fixture], warm: bool) -> list[Timing]:
     timings: list[Timing] = []
     for case, result in zip(cases, results, strict=True):
         if result is not None:
-            timing, (content, mapping, _) = result
-            case.verify(content, mapping)
+            timing, scan = result
+            case.verify(scan.content, scan.mapping)
             timings.append(timing)
     _check_counts(scanner, admission, expected, len(cases) - expected, len(timings), warm)
     return timings
