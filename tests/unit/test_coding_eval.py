@@ -1,5 +1,6 @@
 """No Docker, network, agent or account required."""
 
+import asyncio
 from contextlib import redirect_stderr
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
@@ -7,7 +8,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from mitmproxy.http import Request, Response
 
 from benchmarks.coding_eval.__main__ import _parser, _profile, _tasks, _validate
 from benchmarks.coding_eval import codex, codex_provider, qualification
@@ -22,6 +25,7 @@ from benchmarks.coding_eval.tasks import TASKS
 from benchmarks.coding_eval.tasks.credentials import P04, P05
 from benchmarks.coding_eval.tasks.context import P08
 from tests.docker.codex_client import Adapter, _function_profile
+from tests.docker.codex_gateway import HOST, RELAY, Gateway, RelayEvidence
 from tests.docker.coding_workspace import Workspace, validate
 
 
@@ -184,6 +188,59 @@ class CodingEvalTests(unittest.TestCase):
         for flag in ("--simulate", "--offline", "--rehearse"):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 _parser().parse_args([*live, flag])
+
+    def test_headroom_connect_requires_separate_scope_and_fixed_destination(self) -> None:
+        gate = Gateway("127.0.0.1", "combined", Exchange({}, True, 1), None)
+        gate.relay_scope = "relay"
+        for port, scope, host, expected in (
+            (RELAY, None, HOST, 407), (RELAY, "client", HOST, 407), (8080, "relay", HOST, 407),
+            (RELAY, "relay", "example.com", 403), (RELAY, "relay", HOST, 200),
+        ):
+            flow = Mock(response=None)
+            flow.client_conn.sockname = ("127.0.0.1", port)
+            flow.request = Request.make("CONNECT", f"https://{host}/", headers={"Proxy-Authorization": "fixture"})
+            with patch("tests.docker.codex_gateway.verify_proxy_authorization", return_value=scope):
+                gate.http_connect(flow)
+            self.assertEqual(flow.response.status_code if flow.response else 200, expected)
+            self.assertEqual(flow.client_conn.id in gate.verified, expected == 200)
+            if expected == 200:
+                self.assertNotIn("proxy-authorization", flow.request.headers)
+        self.assertEqual(gate.relay.tunnels, 1)
+        self.assertFalse(gate.negative)
+
+    def test_headroom_failure_before_relay_records_only_status_and_stage(self) -> None:
+        gate = Gateway("127.0.0.1", "combined", Exchange({}, True, 1), None)
+        flow = Mock(metadata={"model": True}, response=Response.make(502, b"private error text"))
+        gate.responseheaders(flow)
+        evidence = gate.summary()
+        relay = evidence["observations"]["relay"]
+        self.assertEqual((relay["headroom_status"], relay["stage"], relay["received"]), (502, "waiting", 0))
+        self.assertIsNone(relay["origin_status"])
+        self.assertFalse(evidence["checks"]["relay_paired"])
+        self.assertNotIn("private error text", json.dumps(evidence))
+
+    def test_headroom_relay_refuses_unverified_or_unauthorized_requests(self) -> None:
+        gate = Gateway("127.0.0.1", "combined", Exchange({}, True, 1), None)
+        gate.negative = True
+        for verified in (False, True):
+            flow = Mock(metadata={}, response=None)
+            flow.client_conn.sockname = ("127.0.0.1", RELAY)
+            flow.request = Request.make("POST", f"https://{HOST}{codex_provider.PATH}", b"{}", headers={"Host": HOST})
+            if verified:
+                gate.verified.add(flow.client_conn.id)
+            gate.requestheaders(flow)
+            asyncio.run(gate.request(flow))
+            self.assertEqual(flow.response.status_code, 403)
+            self.assertEqual(gate.relay.stage, "authorization" if verified else "headers")
+        self.assertEqual((gate.relay.received, gate.relay.admitted, gate.exchange.forwarded), (2, 0, 0))
+
+    def test_headroom_requires_complete_relay_evidence(self) -> None:
+        evidence = RelayEvidence(tunnels=1, received=2, admitted=2, replies=2, origin_status=200, headroom_status=200)
+        self.assertTrue(evidence.paired(2))
+        for key in ("tunnels", "received", "admitted", "replies", "origin_status", "headroom_status"):
+            self.assertFalse(replace(evidence, **{key: 0}).paired(2))
+        self.assertFalse(replace(evidence, relay_errors=1).paired(2))
+        self.assertFalse(replace(evidence, headroom_errors=1).paired(2))
 
     def test_gateway_tool_budget_is_independent_of_model_requests(self) -> None:
         args = ["run", "--rehearse", "--client", "codex", "--max-turns", "4"]

@@ -66,9 +66,15 @@ python -m benchmarks.coding_eval run --rehearse --client codex --seed 17 --task 
 python -m benchmarks.coding_eval run --rehearse --client codex --seed 17 --task all --arm combined --max-attempts 8
 ```
 
-In compression modes the native Headroom client forwards to a restricted loopback relay. The mock origin checks the synthetic bearer. The gateway counts planted values before masking, after processing and at the final outbound boundary. Protected rehearsals require mapped placeholders for all planted values. Control and compression-only require clear values at the origin.
+In compression modes the rehearsal supplies a synthetic ChatGPT account header to exercise Headroom's subscription route. The relay checks that header and the mock origin checks the synthetic bearer. The gateway counts planted values before masking, after processing and at the final outbound boundary. Protected rehearsals require mapped placeholders for all planted values. Control and compression-only require clear values at the origin.
 
 Each task has one user turn. A model response can request several fixture calls. The gateway buffers each SSE response to check the model, terminal event and tool names before release. Only `read_fixture` and `write_fixture` can access the in-memory file map. P08 splits its long incident report into 20 parts. A separate offline grader checks the returned files. See the [earlier single-call rehearsal results](../qualification/evidence/2026-12-29/codex-c-rehearsal.md).
+
+### Headroom relay diagnostics
+
+Headroom selects the ChatGPT endpoint for account-authenticated Codex requests even when a different base URL is configured. The evaluation service sets `HEADROOM_HTTP_PROXY` to a private CONNECT listener on loopback and supplies its temporary CA through `HEADROOM_CA_BUNDLE`. Headroom's direct network access remains restricted to loopback. The listener requires its own proxy session and accepts only the ChatGPT HTTPS destination. It validates the Responses POST, bearer, model, tools and outbound boundary before forwarding. In a rehearsal, the gateway sends that traffic to the local TLS mock.
+
+The `relay` object in each compression attempt records tunnel, request, admission, reply and transport error counts, the last stage reached and the latest HTTP status from each hop. A Headroom 502 with zero received requests indicates failure before relay HTTP processing. A missing origin status means the relay has no upstream HTTP response to report. Successful runs require matching request, admission, reply and completion counts. A tunnel can carry multiple requests. Diagnostics omit header values, bodies and exception text.
 
 ### Independent request and tool limits
 

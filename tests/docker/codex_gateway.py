@@ -1,6 +1,7 @@
 """Disposable subscription gateway. Offline rehearsal substitutes only the TLS origin and login."""
 
 import asyncio
+from dataclasses import asdict, dataclass
 from inspect import getsource
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import threading
 
 from mitmproxy import http, options
+from mitmproxy.certs import CertStore
 from mitmproxy.proxy.server_hooks import ServerConnectionHookData
 from mitmproxy.tools.dump import DumpMaster
 
@@ -27,7 +29,7 @@ from tests.test_integration import MockProvider, child_environment, enable_provi
 
 HOST = "chatgpt.com"
 RELAY = 8081
-ORIGIN = f"http://127.0.0.1:{RELAY}"
+ORIGIN = f"https://{HOST}"
 ROOT = Path("/work")
 
 
@@ -56,6 +58,26 @@ def _block(flow: http.HTTPFlow, status: int = 403) -> None:
     flow.response = http.Response.make(status, b"blocked")
 
 
+@dataclass
+class RelayEvidence:
+    """Fixed stage labels, counts and HTTP status codes only."""
+
+    received: int = 0
+    tunnels: int = 0
+    admitted: int = 0
+    replies: int = 0
+    stage: str = "waiting"
+    origin_status: int | None = None
+    headroom_status: int | None = None
+    relay_errors: int = 0
+    headroom_errors: int = 0
+
+    def paired(self, completed: int) -> bool:
+        return (self.tunnels > 0 and self.received == self.admitted == self.replies == completed > 0
+                and self.origin_status == self.headroom_status == 200
+                and self.relay_errors == self.headroom_errors == 0)
+
+
 class Gateway(DLP):
     def __init__(self, address: str, arm: str, exchange: Exchange, mock: MockProvider | None) -> None:
         super().__init__()
@@ -70,6 +92,8 @@ class Gateway(DLP):
         self.negative = False
         self.accounts = 0
         self.upgrades = 0
+        self.relay = RelayEvidence()
+        self.relay_scope: str | None = None
 
     def running(self) -> None:
         super().running()
@@ -79,14 +103,21 @@ class Gateway(DLP):
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
         request = flow.request
+        relay = flow.client_conn.sockname[1] == RELAY
         if (request.host, request.port) != (HOST, 443):
-            self.negative |= request.host == "example.com"
+            self.negative |= not relay and request.host == "example.com"
             _block(flow)
             return
-        if not verify_proxy_authorization(self.config.state_dir, request.headers.get("proxy-authorization")):
+        scope = verify_proxy_authorization(self.config.state_dir, request.headers.get("proxy-authorization"))
+        if not scope or relay != (scope == self.relay_scope):
             _block(flow, 407)
             return
         self.verified.add(flow.client_conn.id)
+        if relay:
+            request.headers.pop("proxy-authorization", None)
+            self.relay.tunnels += 1
+            self.relay.stage = "tunnel"
+            return
         super().http_connect(flow)
 
     def server_connect(self, data: ServerConnectionHookData) -> None:
@@ -98,17 +129,32 @@ class Gateway(DLP):
             data.server.error = "destination blocked"
 
     def requestheaders(self, flow: http.HTTPFlow) -> None:
+        if flow.client_conn.sockname[1] == RELAY:
+            self.relay.received += 1
+            self.relay.stage = "headers"
+            flow.metadata["relay_entry"] = True
         if flow.request.path != ACCOUNT:
             super().requestheaders(flow)
 
     def _relay(self, flow: http.HTTPFlow) -> None:
         request = flow.request
+        self.relay.stage = "authorization"
+        require(self.negative and _authorized(request), "authentication")
+        if self.mock:
+            require(request.headers.get_all("chatgpt-account-id") == ["synthetic-account"], "fixture account")
+        self.relay.stage = "route"
         require(self.config.mode.uses_headroom and request.method == "POST" and request.path == PATH, "relay")
+        self.relay.stage = "boundary"
         raw = request.get_content() or b""
         require(self.exchange.inspect(raw), "outbound boundary")
+        self.relay.stage = "body"
         body = json.loads(raw)
         require(body["model"] == self.model and body["stream"] is True, "changed model")
-        require(all(tool.get("name") in TOOLS and tool.get("type") == "function" for tool in body["tools"]), "tools")
+        self.relay.stage = "tools"
+        require({t.get("name") for t in body["tools"]} == TOOLS, "fixture tools")
+        require(all(t.get("type") == "function" for t in body["tools"]), "tools")
+        self.relay.admitted += 1
+        self.relay.stage = "admitted"
         flow.metadata["relay"] = True
 
     async def _model(self, flow: http.HTTPFlow) -> None:
@@ -134,21 +180,27 @@ class Gateway(DLP):
         data = request.get_content() or b""
         require(self.exchange.inspect(data, self.mappings.get(flow.id, {})), "post mask")
         if self.config.mode.uses_headroom:
-            require((request.host, request.port) == ("127.0.0.1", self.config.openai_port), "backend")
-            request.headers["x-headroom-base-url"] = ORIGIN
+            self._headroom(request)
         else:
             require(self.exchange.inspect(data), "outbound")
         flow.metadata["model"] = True
         self.stage = "admitted"
 
+    def _headroom(self, request: http.Request) -> None:
+        require((request.host, request.port) == ("127.0.0.1", self.config.openai_port), "backend")
+        request.headers.pop("x-headroom-base-url", None)
+        if self.mock:
+            require(request.headers["authorization"] == "Bearer integration-fixture", "fixture authentication")
+            request.headers["chatgpt-account-id"] = "synthetic-account"
+
     async def _route(self, flow: http.HTTPFlow) -> None:
         request = flow.request
-        require(self.negative and _authorized(request), "authentication")
+        require(flow.client_conn.id in self.verified, "session")
+        require(request.headers.get("host") in (HOST, HOST + ":443"), "host")
         if flow.client_conn.sockname[1] == RELAY:
             self._relay(flow)
             return
-        require(flow.client_conn.id in self.verified, "session")
-        require(request.headers.get("host") in (HOST, HOST + ":443"), "host")
+        require(self.negative and _authorized(request), "authentication")
         if _account(request) and not self.mock and self.accounts < 2:
             self.accounts += 1
             flow.metadata["account"] = True
@@ -169,10 +221,21 @@ class Gateway(DLP):
                 self.exchange.failures += 1
             _block(flow)
 
+    def error(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("relay_entry"):
+            self.relay.relay_errors += 1
+        elif flow.metadata.get("model") and self.config.mode.uses_headroom:
+            self.relay.headroom_errors += 1
+        super().error(flow)
+
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         # Validate all tool items before releasing the buffered SSE to the app-server.
         if flow.response:
             flow.response.stream = False
+            if flow.metadata.get("relay"):
+                self.relay.origin_status = flow.response.status_code
+            elif flow.metadata.get("model") and self.config.mode.uses_headroom:
+                self.relay.headroom_status = flow.response.status_code
 
     async def response(self, flow: http.HTTPFlow) -> None:
         if not flow.response:
@@ -181,9 +244,12 @@ class Gateway(DLP):
         if flow.metadata.get("account"):
             self._account_response(flow, status)
             return
-        if flow.metadata.get("relay") and status != 200:
-            self.exchange.pause = status
-            _block(flow)
+        if flow.metadata.get("relay"):
+            self.relay.replies += 1
+            self.relay.stage = "response"
+            if status != 200:
+                self.exchange.pause = status
+                _block(flow)
         if flow.metadata.get("model"):
             await self._validate_model(flow, status)
 
@@ -212,6 +278,9 @@ class Gateway(DLP):
         row["observations"].update(request_stage=stage, fixture_tools=self.fixture_tools,
                                    forwarded=self.exchange.forwarded, completed=self.exchange.completed)
         row["checks"].update(negative=self.negative, cleaned=not self.mappings)
+        if self.config.mode.uses_headroom:
+            row["observations"]["relay"] = asdict(self.relay)
+            row["checks"]["relay_paired"] = self.relay.paired(self.exchange.completed)
         if self.exchange.protected:
             restored = self.stats.data["restoration"]
             row["checks"].update(sse=restored["responses_sse"] == self.exchange.completed,
@@ -223,12 +292,13 @@ class Gateway(DLP):
         return row
 
 
-async def _backend(cfg: RuntimeConfig) -> None:
-    # Only loopback is reachable by Headroom. Its complete HTTP request and SSE reply
-    # pass through the gateway's private reverse listener, including the bearer header.
+async def _backend(cfg: RuntimeConfig, proxy: str) -> None:
+    # Account-authenticated Codex selects the ChatGPT URL independently of base URL
+    # overrides. Route its HTTPS client through the private loopback CONNECT listener.
     env = child_environment(ROOT, cfg, RELAY, 45)
     env.update(HOME=str(Path.home()), OPENBLAS_NUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1",
-               HEADROOM_ALLOWED_BASE_URLS=ORIGIN)
+               HEADROOM_ALLOWED_BASE_URLS=ORIGIN, HEADROOM_HTTP_PROXY=proxy,
+               HEADROOM_CA_BUNDLE=str(cfg.ca_dir / "mitmproxy-ca-cert.pem"))
     command = next(cmd for name, _, cmd in manager.service_commands(cfg) if name == "openai")
     entry = ("import os, sys\nfrom pathlib import Path\nfrom typing import Any\n" + getsource(restrict_network)
              + "\nsys.addaudithook(restrict_network)\nfrom headroom.cli.main import main\nmain()")
@@ -269,8 +339,7 @@ async def serve() -> None:
     cfg = _config(arm)
     modes = [f"regular@{address}:8080"]
     if cfg.mode.uses_headroom:
-        await _backend(cfg)
-        modes.append(f"reverse:https://{HOST}@127.0.0.1:{RELAY}")
+        modes.append(f"regular@127.0.0.1:{RELAY}")
     opts = options.Options(mode=modes, confdir=str(cfg.ca_dir), ssl_insecure=False, http2=False)
     master = DumpMaster(opts, with_termlog=False, with_dumper=False)
     opts.update(connection_strategy="lazy", upstream_cert=False)
@@ -282,6 +351,11 @@ async def serve() -> None:
         threading.Thread(target=mock.serve_forever, daemon=True).start()
     exchange = Exchange(task.values(int(seed), int(repeat)), arm in {"combined", "dlp-only"}, int(limit))
     gate = Gateway(address, arm, exchange, mock)
+    if cfg.mode.uses_headroom:
+        CertStore.from_store(cfg.ca_dir, "mitmproxy", 2048)
+        session = create_session(cfg.state_dir)
+        gate.relay_scope = session.scope_id
+        await _backend(cfg, session.proxy_url("127.0.0.1", RELAY))
     master.addons.add(gate)
 
     async def finish() -> None:
