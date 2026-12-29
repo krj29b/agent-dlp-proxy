@@ -54,8 +54,8 @@ def steps(task: Task) -> list[tuple[str, str]]:
     return [("read_fixture", name) for name in reads] + [("write_fixture", name) for name in writes]
 
 
-def _events(turn: int, item: Packet) -> list[Packet]:
-    response = {"id": f"resp_{turn}", "object": "response", "created_at": 1704067200, "model": MODEL}
+def _events(turn: int, item: Packet, model: str = MODEL) -> list[Packet]:
+    response = {"id": f"resp_{turn}", "object": "response", "created_at": 1704067200, "model": model}
     tool = item["type"] == "function_call"
     start = dict(item, arguments="") if tool else dict(item, content=[])
     text = item["arguments"] if tool else item["content"][0]["text"]
@@ -89,7 +89,8 @@ def _events(turn: int, item: Packet) -> list[Packet]:
 class Script:
     """Enforce ordered fixture tool results followed by completion and one follow-up."""
 
-    def __init__(self, task: Task = P04) -> None:
+    def __init__(self, task: Task = P04, *, model: str = MODEL) -> None:
+        self.model = model
         self.task = task
         self.steps = steps(task)
         self.turn = 0
@@ -118,7 +119,7 @@ class Script:
     def reply(self, path: str, body: Packet) -> tuple[str, bytes]:
         if path != PATH or body.get("stream") is not True or self.turn >= self.requests:
             raise ValueError("unexpected request")
-        events = _events(self.turn, self._item(body))
+        events = _events(self.turn, self._item(body), self.model)
         self.turn += 1
         return "text/event-stream", b"".join(
             f"event: {event['type']}\ndata: {json.dumps(dict(event, sequence_number=i))}\n\n".encode()

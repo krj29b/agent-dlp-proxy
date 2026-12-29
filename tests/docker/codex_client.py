@@ -16,6 +16,7 @@ BINARY = Path("/usr/local/bin/codex")
 DIGEST = "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316"
 WORK = Path("/work/repo")
 HOME = Path("/work/home")
+LUNA = "gpt-5.6-luna"
 CONFIG = """model_provider="fixture"
 model="gpt-5.4"
 approval_policy="never"
@@ -32,7 +33,6 @@ base_url="https://chatgpt.com/backend-api/codex"
 wire_api="responses"
 env_key="FIXTURE_BEARER"
 request_max_retries=0
-stream_max_retries=0
 """
 STEPS = (
     ("read_fixture", ".env"),
@@ -54,9 +54,28 @@ def _git(*args: str) -> None:
     )
 
 
+def _function_profile(catalog: Packet) -> Packet:
+    entry, = (m for m in catalog["models"] if m["slug"] == LUNA)
+    model = dict(entry)
+    require(model.pop("tool_mode") == "code_mode_only" and model["use_responses_lite"] is True, "unexpected catalog")
+    model["use_responses_lite"] = False
+    return {"models": [model]}
+
+
+def _fixture_catalog() -> Path:
+    """Keep the bundled model identity and instructions, exposing only standard function calls."""
+    result = subprocess.run(  # noqa: S603
+        [str(BINARY), "debug", "models", "--bundled"], env={"HOME": str(HOME), "CODEX_HOME": str(HOME)},
+        capture_output=True, check=True, timeout=5,
+    )
+    path = HOME / "fixture-models.json"
+    path.write_text(json.dumps(_function_profile(json.loads(result.stdout))), encoding="utf-8")
+    return path
+
+
 def _profile(config: Packet) -> dict[str, str]:
     live = config.get("live", False)
-    settings = """model="gpt-5.6-luna"
+    settings = f"""model="{LUNA}"
 approval_policy="never"
 sandbox_mode="read-only"
 check_for_update_on_startup=false
@@ -66,7 +85,10 @@ web_search="disabled"
 persistence="none"
 [analytics]
 enabled=false
-""" if live else CONFIG
+""" if live else CONFIG + _fixture_transport(bool(config.get("gateway")))
+    if config.get("gateway"):
+        settings = settings.replace('model="gpt-5.4"', f'model="{LUNA}"')
+        settings = f'model_catalog_json="{_fixture_catalog()}"\n' + settings
     if live:
         (HOME / "auth.json").symlink_to("/work/auth.json")
     else:
@@ -75,6 +97,8 @@ enabled=false
         check_proxy(config["gateway"])
         settings += """
 [features]
+code_mode=false
+code_mode_only=false
 shell_tool=false
 unified_exec=false
 apps=false
@@ -84,6 +108,13 @@ tool_suggest=false
 """
     (HOME / "config.toml").write_text(settings, encoding="utf-8")
     return {} if live else {"FIXTURE_BEARER": "integration-fixture"}
+
+
+def _fixture_transport(rehearse: bool) -> str:
+    # Exercise the subscription client's upgrade sequence against the loopback origin.
+    if rehearse:
+        return "supports_websockets=true\nstream_max_retries=5\n"
+    return "stream_max_retries=0\n"
 
 
 def prepare(config: Packet) -> dict[str, str]:
@@ -128,6 +159,7 @@ def _spec(name: str) -> Packet:
         props["part"] = {"type": "integer", "description": "Required only for incident.md, 0 to 19, four reports each."}
     return {
         "type": "function",
+        "deferLoading": False,
         "name": name,
         "description": "Operate on the fixed fixture",
         "inputSchema": {
@@ -156,6 +188,7 @@ class Adapter:
         self.answers: list[str] = []
         self.tokens = 0
         self.turns = 0
+        self.retry_notices = 0
 
     def send(self, **packet: Any) -> None:
         self.sink.write(json.dumps(packet).encode() + b"\n")
@@ -171,11 +204,22 @@ class Adapter:
         self.tools += 1
         self.send(id=event["id"], result={"contentItems": [{"type": "inputText", "text": text}], "success": True})
 
+    def _retry_notice(self, event: Packet) -> bool:
+        params = event.get("params")
+        return (
+            self.dynamic and bool(self.thread) and event.get("method") == "error" and "id" not in event
+            and isinstance(params, dict) and params.get("threadId") == self.thread and params.get("willRetry") is True
+        )
+
     def receive(self, expected: str | int) -> Packet:
         for line in self.source:
             event = json.loads(line)
             method = event.get("method")
-            require("error" not in event and method != "error", "client error")
+            require("error" not in event, "client error")
+            if self._retry_notice(event):
+                self.retry_notices += 1
+                continue
+            require(method != "error", "client error")
             params = event.get("params", {})
             if method == "item/tool/call":
                 self.tool(event, params)
@@ -213,8 +257,8 @@ class Adapter:
             dynamicTools=[_spec("read_fixture"), _spec("write_fixture")],
         )
         self.thread = session["thread"]["id"]
-        if self.live:
-            require(session.get("model") == "gpt-5.6-luna", "model mismatch")
+        if self.dynamic:
+            require(session.get("model") == LUNA, "model mismatch")
         prompts = (prompt,) if self.dynamic else (prompt, "Confirm completion.")
         for index, text in enumerate(prompts):
             self.turns += 1
@@ -278,6 +322,7 @@ def main() -> None:
             "tokens": driver.tokens,
             "tools": driver.tools,
             "turns": driver.turns,
+            "retry_notices": driver.retry_notices,
             "status": status,
         },
         sys.stdout,

@@ -21,7 +21,7 @@ from benchmarks.coding_eval.subscription import Preflight, interruption
 from benchmarks.coding_eval.tasks import TASKS
 from benchmarks.coding_eval.tasks.credentials import P04, P05
 from benchmarks.coding_eval.tasks.context import P08
-from tests.docker.codex_client import Adapter
+from tests.docker.codex_client import Adapter, _function_profile
 from tests.docker.coding_workspace import Workspace, validate
 
 
@@ -328,6 +328,38 @@ class CodingEvalTests(unittest.TestCase):
                 self.assertIn("DEBUG=false", content)
         with self.assertRaises(ValueError):
             fixture.reply(codex_provider.PATH, body)
+
+    def test_codex_fixture_catalog_preserves_luna_identity_and_instructions(self) -> None:
+        original = {"slug": LUNA, "base_instructions": "fixture", "tool_mode": "code_mode_only",
+                    "use_responses_lite": True}
+        profile = _function_profile({"models": [{"slug": "other"}, original]})
+        self.assertEqual(profile, {"models": [{"slug": LUNA, "base_instructions": "fixture",
+                                               "use_responses_lite": False}]})
+        self.assertEqual(original["tool_mode"], "code_mode_only")
+        for entries in ([], [original, original], [dict(original, tool_mode="unexpected")]):
+            with self.assertRaises((ValueError, RuntimeError)):
+                _function_profile({"models": entries})
+
+    def test_codex_retry_notice_waits_without_sending_another_turn(self) -> None:
+        notice = {"method": "error", "params": {"threadId": "thread", "willRetry": True}}
+        done = {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
+        source = BytesIO(b"".join(json.dumps(item).encode() + b"\n" for item in (notice, notice, done)))
+        sink = BytesIO()
+        driver = Adapter(sink, source, {"gateway": "127.0.0.1"})
+        driver.thread = "thread"
+        self.assertEqual(driver.receive("turn/completed"), done["params"])
+        self.assertEqual(driver.retry_notices, 2)
+        self.assertEqual(sink.getvalue(), b"")
+
+    def test_codex_retry_notice_requires_current_thread_and_explicit_flag(self) -> None:
+        params = {"threadId": "thread", "willRetry": True}
+        for extra in ({"id": 3}, {"error": {}}, {"params": {}}, {"params": dict(params, threadId="other")},
+                      {"params": dict(params, willRetry=False)}, {"params": dict(params, willRetry=1)}):
+            event = {"method": "error", "params": params, **extra}
+            driver = Adapter(BytesIO(), BytesIO(json.dumps(event).encode()), {"gateway": "127.0.0.1"})
+            driver.thread = "thread"
+            with self.assertRaisesRegex(RuntimeError, "client error"):
+                driver.receive("turn/completed")
 
     def test_codex_adapter_rejects_unexpected_file_or_thread(self) -> None:
         driver = Adapter(BytesIO(), BytesIO())
