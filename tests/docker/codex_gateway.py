@@ -208,7 +208,8 @@ class Gateway(DLP):
     def summary(self) -> Row:
         row = self.exchange.summary()
         row["observations"].update(upgrades=self.upgrades, accounts=self.accounts)
-        row["observations"].update(request_stage=self.stage, fixture_tools=self.fixture_tools,
+        stage = "request_limit" if self.exchange.limit_reached else self.stage
+        row["observations"].update(request_stage=stage, fixture_tools=self.fixture_tools,
                                    forwarded=self.exchange.forwarded, completed=self.exchange.completed)
         row["checks"].update(negative=self.negative, cleaned=not self.mappings)
         if self.exchange.protected:
@@ -275,7 +276,7 @@ async def serve() -> None:
     opts.update(connection_strategy="lazy", upstream_cert=False)
     mock = None
     if mode == "rehearse":
-        mock = MockProvider(quiet=True, responder=Script(task, model=LUNA).reply)
+        mock = MockProvider(quiet=True, responder=Script(task, model=LUNA, batch_p04=True).reply)
         ca = enable_provider_tls(mock, ROOT, (HOST,))
         opts.update(ssl_verify_upstream_trusted_ca=str(ca))
         threading.Thread(target=mock.serve_forever, daemon=True).start()

@@ -50,6 +50,7 @@ class Exchange:
     completed: int = 0
     forwarded: int = 0
     failures: int = 0
+    limit_reached: bool = False
     pause: int = 0
     usage: dict[str, int] = field(default_factory=lambda: dict.fromkeys(
         ("input_tokens", "output_tokens", "cache_read_tokens"), 0))
@@ -59,7 +60,10 @@ class Exchange:
     final: dict[str, int] = field(default_factory=dict)
 
     def start(self, data: bytes) -> bool:
-        if self.attempts >= self.limit or self.pause or self.failures or self.leaks:
+        if self.pause or self.failures or self.leaks:
+            return False
+        if self.attempts >= self.limit:
+            self.limit_reached = True
             return False
         self.attempts += 1
         for key, hits in observe(data, self.values).items():

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmarks.coding_eval.__main__ import _parser, _tasks, _validate
+from benchmarks.coding_eval.__main__ import _parser, _profile, _tasks, _validate
 from benchmarks.coding_eval import codex, codex_provider, qualification
 from benchmarks.coding_eval.exchange import LUNA, Exchange, terminal
 from benchmarks.coding_eval.grading import grade, verify, write
@@ -185,10 +185,21 @@ class CodingEvalTests(unittest.TestCase):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 _parser().parse_args([*live, flag])
 
+    def test_gateway_tool_budget_is_independent_of_model_requests(self) -> None:
+        args = ["run", "--rehearse", "--client", "codex", "--max-turns", "4"]
+        with patch.object(codex, "images", return_value={}):
+            self.assertEqual(_profile(_parser().parse_args(args))["tool_limit"], 32)
+            config = _profile(_parser().parse_args([*args, "--max-tool-calls", "8"]))
+        self.assertEqual((config["turn_limit"], config["tool_limit"]), (4, 8))
+        with self.assertRaises(ValueError):
+            _validate(_parser().parse_args([*args, "--max-tool-calls", "33"]))
+        with self.assertRaises(ValueError):
+            _validate(_parser().parse_args(["run", "--offline", "--max-tool-calls", "8"]))
+
     def test_live_slice_decline_interrupt_and_budget(self) -> None:
         self.batch()
         config, _ = load(self.root)
-        config.update(profile=qualification.LIVE, turn_limit=12)
+        config.update(profile=qualification.LIVE, turn_limit=12, tool_limit=32)
         save(self.root / "manifest.json", config)
         with patch.object(qualification, "login_path"), patch("builtins.input", return_value="no"), \
                 self.assertRaises(ValueError):
@@ -245,7 +256,9 @@ class CodingEvalTests(unittest.TestCase):
             self.assertEqual(exchange.summary()["observations"]["leak_hits"], 1)
         exchange = Exchange({}, False, 1)
         self.assertTrue(exchange.start(b"body"))
+        self.assertFalse(exchange.limit_reached)
         self.assertFalse(exchange.start(b"body"))
+        self.assertTrue(exchange.limit_reached)
         self.assertFalse(exchange.summary()["observations"]["healthy"])
 
     def test_quota_pause_preserves_completed_request_usage(self) -> None:
@@ -305,6 +318,56 @@ class CodingEvalTests(unittest.TestCase):
                 self.assertEqual(workspace.files, files | task.solve(values))
                 if task is P08:
                     self.assertEqual("".join(parts), files["incident.md"])
+
+    def test_batched_fixture_calls_stop_before_eighth_operation_at_seven(self) -> None:
+        fixture = codex_provider.Script(P04, model=LUNA, batch_p04=True)
+        history = []
+        sink = BytesIO()
+        payload = qualification._payload({"gateway": "127.0.0.1"}, Slot(P04.task_id, 1, "dlp-only"), 17, 7, False)
+        driver = Adapter(sink, BytesIO(), payload)
+        driver.thread = "thread"
+        for expected in (2, 2, 4):
+            _, stream = fixture.reply(codex_provider.PATH, {"stream": True, "input": history})
+            events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith(b"data: ")]
+            items = events[-1]["response"]["output"]
+            self.assertEqual(len(items), expected)
+            for item in items:
+                params = {"tool": item["name"], "threadId": "thread", "arguments": json.loads(item["arguments"])}
+                if driver.tools == 7:
+                    before = dict(driver.workspace.files)
+                    with self.assertRaisesRegex(RuntimeError, "fixture call limit"):
+                        driver.tool({"id": item["call_id"]}, params)
+                    self.assertEqual(driver.workspace.files, before)
+                    continue
+                driver.tool({"id": item["call_id"]}, params)
+                result = json.loads(sink.getvalue().splitlines()[-1])["result"]["contentItems"]
+                history.append({"type": "function_call_output", "call_id": item["call_id"], "output": result})
+        self.assertEqual((driver.tool_attempts, driver.tools, driver.failure), (8, 7, "tool_limit"))
+
+    def test_client_diagnostics_keep_counts_and_reject_arbitrary_data(self) -> None:
+        summary = {"observations": {"leak_hits": 0}}
+        client = {"tokens": "payload", "client_failure": "raw error", "usage_updates": False, "tools": -1}
+        self.assertEqual(codex.observations(client, summary), summary["observations"])
+        events = [{"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": {"totalTokens": n}}}}
+                  for n in (30, 60, "payload")]
+        driver = Adapter(BytesIO(), BytesIO(b"".join(json.dumps(event).encode() + b"\n" for event in events)))
+        with self.assertRaisesRegex(RuntimeError, "invalid usage"):
+            driver.receive("turn/completed")
+        self.assertEqual((driver.tokens, driver.usage_updates, driver.failure), (60, 2, "invalid_usage"))
+
+    def test_client_error_retains_usage_mismatch_and_grade(self) -> None:
+        client = {"files": {}, "tokens": 60, "status": "agent_error", "client_failure": "tool_limit",
+                  "usage_updates": 2, "tools": 7, "tool_attempts": 8, "turns": 1}
+        summary = {"requests": 3, "usage": {"input_tokens": 69, "output_tokens": 21},
+                   "observations": {"leak_hits": 0, "healthy": True}, "checks": {}}
+        with patch.object(codex, "_child", return_value={"secret_exact": True}):
+            result = codex.assess(Slot(P04.task_id, 1, "dlp-only"), 17, {"grader": "mock"}, client, summary, fixture=False)
+        self.assertEqual(result.status, "agent_error")
+        self.assertTrue(result.integrity_pass)
+        self.assertFalse(result.checks["usage"])
+        self.assertEqual(result.observations["client_tokens"], 60)
+        self.assertEqual(result.observations["client_failure"], "tool_limit")
+        self.assertEqual(result.usage, summary["usage"])
 
     def test_codex_responses_script(self) -> None:
         fixture = codex_provider.Script()

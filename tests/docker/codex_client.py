@@ -185,8 +185,11 @@ class Adapter:
         self.source = from_client
         self.thread = ""
         self.tools = 0
+        self.tool_attempts = 0
+        self.failure: str | None = None
         self.answers: list[str] = []
         self.tokens = 0
+        self.usage_updates = 0
         self.turns = 0
         self.retry_notices = 0
 
@@ -195,14 +198,34 @@ class Adapter:
         self.sink.flush()
 
     def tool(self, event: Packet, params: Packet) -> None:
+        self.tool_attempts += 1
+        self.failure = "tool_thread"
+        require(bool(self.thread) and params["threadId"] == self.thread, "unexpected thread")
+        self.failure = "tool_limit"
+        require(self.tools < self.tool_limit, "fixture call limit")
+        self.failure = "tool_rejected"
         args = params["arguments"]
-        require(bool(self.thread) and params["threadId"] == self.thread and self.tools < self.tool_limit, "unexpected call")
         name = params["tool"]
         if not self.dynamic:
             require((name, args["path"]) == self.steps[self.tools], "unexpected action")
         text = self.workspace.invoke(name, args)
         self.tools += 1
+        self.failure = "tool_reply"
         self.send(id=event["id"], result={"contentItems": [{"type": "inputText", "text": text}], "success": True})
+        self.failure = None
+
+    def _notification(self, method: str | None, event: Packet, params: Packet) -> None:
+        if method == "item/tool/call":
+            self.tool(event, params)
+        elif method == "item/completed" and params["item"]["type"] == "agentMessage":
+            self.answers.append(params["item"]["text"])
+        elif method == "thread/tokenUsage/updated":
+            self.failure = "invalid_usage"
+            total = params["tokenUsage"]["total"]["totalTokens"]
+            require(type(total) is int and total >= 0, "invalid usage")
+            self.tokens = total
+            self.usage_updates += 1
+            self.failure = None
 
     def _retry_notice(self, event: Packet) -> bool:
         params = event.get("params")
@@ -215,22 +238,19 @@ class Adapter:
         for line in self.source:
             event = json.loads(line)
             method = event.get("method")
-            require("error" not in event, "client error")
-            if self._retry_notice(event):
+            if "error" not in event and self._retry_notice(event):
                 self.retry_notices += 1
                 continue
-            require(method != "error", "client error")
+            if "error" in event or method == "error":
+                self.failure = "client_error"
+                raise RuntimeError("client error")
             params = event.get("params", {})
-            if method == "item/tool/call":
-                self.tool(event, params)
-            if method == "item/completed" and params["item"]["type"] == "agentMessage":
-                self.answers.append(params["item"]["text"])
-            if method == "thread/tokenUsage/updated":
-                self.tokens = params["tokenUsage"]["total"]["totalTokens"]
+            self._notification(method, event, params)
             if method == expected:
                 return params
             if not method and event.get("id") == expected:
                 return event["result"]
+        self.failure = "client_closed"
         raise RuntimeError("client closed")
 
     def call(self, index: int, method: str, **params: Any) -> Packet:
@@ -263,9 +283,14 @@ class Adapter:
         for index, text in enumerate(prompts):
             self.turns += 1
             self.call(index + 3, "turn/start", threadId=self.thread, input=[{"type": "text", "text": text}])
-            require(self.receive("turn/completed")["turn"]["status"] == "completed", "turn")
+            completed = self.receive("turn/completed")
+            self.failure = "turn_failed"
+            require(completed["turn"]["status"] == "completed", "turn")
+            self.failure = None
         if self.dynamic:
+            self.failure = "missing_answer"
             require(bool(self.answers), "missing answer")
+            self.failure = None
         else:
             require(self.tools == len(self.steps) and self.answers == [
                 f"{self.label} completed", f"{self.label} confirmed"
@@ -285,8 +310,10 @@ def _exercise(driver: Adapter, prompt: str) -> str:
     try:
         driver.exercise(prompt)
     except TimeoutError:
+        driver.failure = "timeout"
         return "timeout"
-    except (RuntimeError, ValueError, KeyError, OSError):
+    except (RuntimeError, ValueError, KeyError, OSError, TypeError):
+        driver.failure = driver.failure or "protocol_error"
         return "agent_error"
     finally:
         alarm(0)
@@ -315,12 +342,16 @@ def main() -> None:
             proc.stdin.close()
             proc.wait(timeout=8)
         if proc.returncode and status == "completed":
+            driver.failure = "client_exit"
             status = "agent_error"
     json.dump(
         {
             "files": driver.workspace.files,
             "tokens": driver.tokens,
             "tools": driver.tools,
+            "tool_attempts": driver.tool_attempts,
+            "client_failure": driver.failure,
+            "usage_updates": driver.usage_updates,
             "turns": driver.turns,
             "retry_notices": driver.retry_notices,
             "status": status,

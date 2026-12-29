@@ -68,7 +68,19 @@ python -m benchmarks.coding_eval run --rehearse --client codex --seed 17 --task 
 
 In compression modes the native Headroom client forwards to a restricted loopback relay. The mock origin checks the synthetic bearer. The gateway counts planted values before masking, after processing and at the final outbound boundary. Protected rehearsals require mapped placeholders for all planted values. Control and compression-only require clear values at the origin.
 
-Each task has one user turn. Each tool follow-up consumes another model request. The gateway buffers each SSE response to check the model, terminal event and tool names before release. Only `read_fixture` and `write_fixture` can access the in-memory file map. P08 splits its long incident report into 20 parts. A separate offline grader checks the returned files. See the [rehearsal results](../qualification/evidence/2026-12-29/codex-c-rehearsal.md).
+Each task has one user turn. A model response can request several fixture calls. The gateway buffers each SSE response to check the model, terminal event and tool names before release. Only `read_fixture` and `write_fixture` can access the in-memory file map. P08 splits its long incident report into 20 parts. A separate offline grader checks the returned files. See the [earlier single-call rehearsal results](../qualification/evidence/2026-12-29/codex-c-rehearsal.md).
+
+### Independent request and tool limits
+
+For `--rehearse` and `--live`, `--max-turns` caps model POSTs and `--max-tool-calls` caps fixture operations per task. Each accepts 1 through 32. The fixture cap defaults to 32. The manifest records both limits. Repeat the same limits on resume.
+
+The P04 gateway rehearsal now reads two inputs, writes two outputs and reads all four files for verification. A fourth POST returns the final answer. Run the following offline regression with the rebuilt images.
+
+```sh
+python -m benchmarks.coding_eval run --rehearse --client codex --seed 17 --task p04-env-prod --arm dlp-only --max-attempts 1 --max-turns 4 --max-tool-calls 8
+```
+
+Reducing only the fixture cap to seven should stop the eighth call before the operation runs. Look for `client_failure=tool_limit`, eight `tool_attempts` and seven `tool_calls` in the attempt observations. Reducing only the POST cap to three should yield `request_stage=request_limit`. Both negative checks intentionally fail the task. The observations retain the latest cumulative `client_tokens` and the number of `usage_updates`. If the client stops during a group of tools, its latest token count can lag the gateway. Live usage reconciliation still requires an exact match.
 
 ### Luna tool compatibility
 
@@ -80,7 +92,7 @@ The rehearsal exercises blocked WebSocket upgrades before HTTPS fallback. The ad
 
 Obtain separate approval for every live slice, including resumes. Confirm the selected account has included usage remaining and paid overages disabled. The operator verifies billing settings manually. Only the client receives a read-only mount of the local Codex login file. The client must report ChatGPT authentication and have no default route. A temporary isolated Docker network connects it to the gateway. The gateway permits the account check and the Codex Responses route. There is no API fallback.
 
-The proposed first live slice uses `run --live --client codex --auth subscription --model gpt-5.6-luna --task p04-env-prod --arm dlp-only --seed 17 --max-attempts 1 --max-turns 8 --max-minutes 5`. This is a proposed budget. The maximum of eight model POSTs includes tool follow-ups. The 90-second client limit still applies. The slice clock reserves time for startup, grading and teardown. Live runs stop on an unsuccessful attempt and require fresh approval to resume. A protected leak blocks resume. Control and compression-only would send raw synthetic values to the provider.
+An example live slice uses `run --live --client codex --auth subscription --model gpt-5.6-luna --task p04-env-prod --arm dlp-only --seed 17 --max-attempts 1 --max-turns 8 --max-tool-calls 16 --max-minutes 5`. This allows up to eight model POSTs and sixteen fixture operations. The 90-second client limit still applies. The slice clock reserves time for startup, grading and teardown. Live runs stop on an unsuccessful attempt and require fresh approval to resume. A protected leak blocks resume. Control and compression-only would send raw synthetic values to the provider.
 
 ## Exercise resume and reports
 

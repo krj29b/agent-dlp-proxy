@@ -44,7 +44,8 @@ def confirm(config: Row, rows: list[Row], attempts: int, minutes: int) -> None:
     login_path()
     complete = {row["run_id"] for row in rows if row["status"] in {"completed", "timeout", "agent_error"}}
     print(f"ChatGPT subscription {LUNA}. Completed {len(complete)}/{len(config['slots'])}. "
-          f"Up to {attempts} attempts, {config['turn_limit']} model requests per task, {minutes} minutes.")
+          f"Up to {attempts} attempts, {config['turn_limit']} model requests and "
+          f"{config['tool_limit']} fixture calls per task, {minutes} minutes.")
     print("Shared subscription usage. One read-only auth.json mount per client. "
           "Control and compression-only send clear synthetic fixture values.")
     print("Tasks", list(config["tasks"]), "Arms", config["arms"])
@@ -78,24 +79,26 @@ def login_path() -> Path:
     return path
 
 
-def profile(live: bool, limit: int) -> Row:
+def profile(live: bool, limit: int, tool_limit: int) -> Row:
     if not 1 <= limit <= 32:
         raise ValueError("expected 1 to 32 model requests per task")
+    if not 1 <= tool_limit <= 32:
+        raise ValueError("expected 1 to 32 fixture calls per task")
     result = codex.profile()
-    result.update(profile=LIVE if live else REHEARSAL, turn_limit=limit, model=LUNA)
+    result.update(profile=LIVE if live else REHEARSAL, turn_limit=limit, tool_limit=tool_limit, model=LUNA)
     if live:
         result.update(authentication="subscription")
     return result
 
 
-def _payload(config: Row, slot: Slot, seed: int, limit: int, live: bool) -> Row:
+def _payload(config: Row, slot: Slot, seed: int, tool_limit: int, live: bool) -> Row:
     task = TASKS[slot.task]
     files = task.seed(task.values(seed, slot.repeat))
     instructions = "For incident.md read parts 0 through 19. " if "incident.md" in files else ""
     prompt = (task.prompt + "\nUse only read_fixture and write_fixture. Write the entire file. "
               + instructions + "Files: " + ", ".join(sorted(files))
               + ". Allowed edits: " + ", ".join(task.allowed))
-    return dict(config, files=files, allowed=task.allowed, prompt=prompt, live=live, tool_limit=limit - 1)
+    return dict(config, files=files, allowed=task.allowed, prompt=prompt, live=live, tool_limit=tool_limit)
 
 
 def _execute(slot: Slot, manifest: Row) -> tuple[Row, Row]:
@@ -111,7 +114,7 @@ def _execute(slot: Slot, manifest: Row) -> tuple[Row, Row]:
             "live" if live else "rehearse", address, slot.arm, slot.task, str(seed), str(slot.repeat), str(limit),
         ]
         with codex._service(command) as (proc, config):
-            payload = _payload(config, slot, seed, limit, live)
+            payload = _payload(config, slot, seed, manifest["tool_limit"], live)
             try:
                 client = codex._child("client", ids["client"], payload, network, login=login)
             except (TimeoutError, subprocess.TimeoutExpired):
@@ -129,5 +132,5 @@ def evaluate(slot: Slot, config: Row) -> Outcome:
     client, summary = _execute(slot, config)
     if summary["pause"] and not summary["observations"]["leak_hits"]:
         return replace(interruption(summary["pause"]), requests=summary["requests"],
-                       observations=summary["observations"], usage=summary["usage"] if config["profile"] == LIVE else {})
+                       observations=codex.observations(client, summary), usage=summary["usage"] if config["profile"] == LIVE else {})
     return codex.assess(slot, config["seed"], config["images"], client, summary, fixture=config["profile"] == REHEARSAL)
