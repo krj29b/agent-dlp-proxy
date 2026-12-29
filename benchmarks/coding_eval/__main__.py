@@ -39,6 +39,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--model")
     run.add_argument("--auth", choices=("subscription",))
     run.add_argument("--max-turns", type=_positive, help="maximum model POSTs per task")
+    run.add_argument("--max-tool-calls", type=_positive, help="fixture calls per gateway task (1-32, default 32)")
     run.add_argument("--client", choices=("scripted", "codex"), default="scripted")
     run.add_argument("--task", choices=(*TASKS, "all"))
     run.add_argument("--arm", choices=ARMS)
@@ -98,15 +99,22 @@ def _resume(args: argparse.Namespace) -> tuple[Path, Row]:
 
 def _profile(args: argparse.Namespace) -> Row:
     if args.live or args.rehearse:
-        return qualification.profile(args.live, args.max_turns or 32)
+        return qualification.profile(args.live, args.max_turns or 32, args.max_tool_calls or 32)
     return codex.profile() if args.client == "codex" else {}
+
+
+def _validate_gateway(args: argparse.Namespace) -> None:
+    gateway = args.live or args.rehearse
+    if gateway and args.client != "codex":
+        raise ValueError("gateway requires --client codex")
+    if args.max_tool_calls and (not gateway or args.max_tool_calls > 32):
+        raise ValueError("expected 1 to 32 fixture calls in live or rehearsal mode")
 
 
 def _validate(args: argparse.Namespace) -> None:
     if args.simulate and args.client != "scripted":
         raise ValueError("simulation has no client")
-    if (args.live or args.rehearse) and args.client != "codex":
-        raise ValueError("gateway requires --client codex")
+    _validate_gateway(args)
     if args.live:
         qualification.validate_options(args)
     elif any((args.auth, args.model, args.max_turns and not args.rehearse)):

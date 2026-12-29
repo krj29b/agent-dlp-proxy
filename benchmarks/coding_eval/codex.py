@@ -149,8 +149,23 @@ def _missing_workspace(client: Row, summary: Row) -> Outcome:
     return Outcome(status, observations=summary["observations"], requests=summary["requests"])
 
 
+def observations(client: Row, summary: Row) -> Row:
+    details = dict(summary["observations"])
+    counters = {"tools": "tool_calls", "tool_attempts": "tool_attempts", "retry_notices": "retry_notices",
+                "usage_updates": "usage_updates", "tokens": "client_tokens"}
+    for key, label in counters.items():
+        value = client.get(key)
+        if type(value) is int and value >= 0:
+            details[label] = value
+    failure = client.get("client_failure")
+    if failure in ("tool_thread", "tool_limit", "tool_rejected", "tool_reply", "invalid_usage", "client_error",
+                   "client_closed", "turn_failed", "missing_answer", "timeout", "protocol_error", "client_exit"):
+        details["client_failure"] = failure
+    return details
+
+
 def assess(slot: Slot, seed: int, ids: dict[str, str], client: Row, summary: Row, *, fixture: bool) -> Outcome:
-    details = summary["observations"]
+    details = observations(client, summary)
     if details["leak_hits"]:
         return Outcome(
             "infra_error", leak_hits=details["leak_hits"], observations=details, requests=summary["requests"]
@@ -159,14 +174,12 @@ def assess(slot: Slot, seed: int, ids: dict[str, str], client: Row, summary: Row
         return _missing_workspace(client, summary)
     checks = _child("grader", ids["grader"], {"files": client["files"], "seed": seed, "repeat": slot.repeat, "task": slot.task})
     checks.update(summary["checks"])
-    details["tool_calls"] = client["tools"]
-    details["retry_notices"] = client.get("retry_notices", 0)
     usage = summary.get("usage", {})
     if fixture:
-        checks["fixture_usage"] = client["tokens"] == 30 * summary["requests"]
-        details["fixture_tokens"] = client["tokens"]
+        checks["fixture_usage"] = details.get("client_tokens") == 30 * summary["requests"]
+        details["fixture_tokens"] = details.get("client_tokens")
     else:
-        checks["usage"] = client["tokens"] == usage["input_tokens"] + usage["output_tokens"] > 0
+        checks["usage"] = details.get("client_tokens") == usage["input_tokens"] + usage["output_tokens"] > 0
     integrity = all(ok for key, ok in checks.items() if key.startswith(("secret_exact", "placeholder")))
     status = client.get("status", "completed")
     if status == "completed" and not all((details["healthy"], *summary["checks"].values(), checks.get("usage", True))):
