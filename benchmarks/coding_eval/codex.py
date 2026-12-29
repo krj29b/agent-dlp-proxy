@@ -160,6 +160,7 @@ def assess(slot: Slot, seed: int, ids: dict[str, str], client: Row, summary: Row
     checks = _child("grader", ids["grader"], {"files": client["files"], "seed": seed, "repeat": slot.repeat, "task": slot.task})
     checks.update(summary["checks"])
     details["tool_calls"] = client["tools"]
+    details["retry_notices"] = client.get("retry_notices", 0)
     usage = summary.get("usage", {})
     if fixture:
         checks["fixture_usage"] = client["tokens"] == 30 * summary["requests"]

@@ -70,6 +70,12 @@ In compression modes the native Headroom client forwards to a restricted loopbac
 
 Each task has one user turn. Each tool follow-up consumes another model request. The gateway buffers each SSE response to check the model, terminal event and tool names before release. Only `read_fixture` and `write_fixture` can access the in-memory file map. P08 splits its long incident report into 20 parts. A separate offline grader checks the returned files. See the [rehearsal results](../qualification/evidence/2026-12-29/codex-c-rehearsal.md).
 
+### Luna tool compatibility
+
+The gateway rehearsal and subscription modes use the same Luna model identifier and tool configuration. The pinned client reads its bundled model catalog before linking the login. It creates a temporary single-model catalog on tmpfs, preserving Luna's identity and instructions while disabling Responses Lite and removing the Code Mode restriction. Both changes are necessary for the pinned client to advertise standalone functions. The gateway admits only the two fixture functions and rejects executable tools. This test profile does not qualify the default Luna tool configuration.
+
+The rehearsal exercises blocked WebSocket upgrades before HTTPS fallback. The adapter waits through explicit retry notifications for its active thread. It sends no additional user turn. Terminal errors and mismatched threads still stop the task. Reports include counts of upgrades, retry notifications, model requests reaching the final boundary and completed responses, plus the last request validation stage. A counted request can fail before forwarding.
+
 ## Subscription qualification
 
 Obtain separate approval for every live slice, including resumes. Confirm the selected account has included usage remaining and paid overages disabled. The operator verifies billing settings manually. Only the client receives a read-only mount of the local Codex login file. The client must report ChatGPT authentication and have no default route. A temporary isolated Docker network connects it to the gateway. The gateway permits the account check and the Codex Responses route. There is no API fallback.

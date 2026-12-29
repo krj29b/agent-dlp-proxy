@@ -17,7 +17,7 @@ from agent_dlp.config import SNAPSHOT_ENV, RuntimeConfig, load_runtime_config
 from agent_dlp.proxy.addon import DLP
 from agent_dlp.stack import manager
 from agent_dlp.proxy.session import create_session, prepare_session_registry, verify_proxy_authorization
-from benchmarks.coding_eval.codex_provider import MODEL, PATH, Script
+from benchmarks.coding_eval.codex_provider import PATH, Script
 from benchmarks.coding_eval.exchange import ACCOUNT, LUNA, TOOLS, Exchange, terminal
 from benchmarks.coding_eval.schedule import Row
 from benchmarks.coding_eval.tasks import TASKS
@@ -63,10 +63,13 @@ class Gateway(DLP):
         self.control = arm == "control"
         self.exchange = exchange
         self.mock = mock
-        self.model = MODEL if mock else LUNA
+        self.model = LUNA
+        self.stage = "initial"
+        self.fixture_tools = 0
         self.verified: set[str] = set()
         self.negative = False
         self.accounts = 0
+        self.upgrades = 0
 
     def running(self) -> None:
         super().running()
@@ -112,15 +115,22 @@ class Gateway(DLP):
         request = flow.request
         raw = request.get_content() or b""
         require(self.exchange.start(raw), "attempt limit")
+        self.stage = "decode"
         body = json.loads(raw)
+        self.stage = "model"
         require(body["model"] == self.model and body["stream"] is True, "model")
+        self.stage = "tools"
         # No model-directed shell, network, plugin, patch or built-in tool is admitted.
         body["tools"] = [t for t in body.get("tools", []) if t.get("type") == "function" and t.get("name") in TOOLS]
-        require({t["name"] for t in body["tools"]} == TOOLS, "missing file tools")
+        self.fixture_tools = len({t["name"] for t in body["tools"]})
+        require(self.fixture_tools == len(TOOLS), "missing file tools")
+        self.stage = "encode"
         request.set_content(json.dumps(body).encode())
+        self.stage = "proxy"
         if not self.control:
             await super().request(flow)
         require(flow.response is None, "proxy rejection")
+        self.stage = "inspect"
         data = request.get_content() or b""
         require(self.exchange.inspect(data, self.mappings.get(flow.id, {})), "post mask")
         if self.config.mode.uses_headroom:
@@ -129,6 +139,7 @@ class Gateway(DLP):
         else:
             require(self.exchange.inspect(data), "outbound")
         flow.metadata["model"] = True
+        self.stage = "admitted"
 
     async def _route(self, flow: http.HTTPFlow) -> None:
         request = flow.request
@@ -148,6 +159,7 @@ class Gateway(DLP):
 
     async def request(self, flow: http.HTTPFlow) -> None:
         if "upgrade" in flow.request.headers:
+            self.upgrades += 1
             _block(flow, 415)
             return
         try:
@@ -195,6 +207,9 @@ class Gateway(DLP):
 
     def summary(self) -> Row:
         row = self.exchange.summary()
+        row["observations"].update(upgrades=self.upgrades, accounts=self.accounts)
+        row["observations"].update(request_stage=self.stage, fixture_tools=self.fixture_tools,
+                                   forwarded=self.exchange.forwarded, completed=self.exchange.completed)
         row["checks"].update(negative=self.negative, cleaned=not self.mappings)
         if self.exchange.protected:
             restored = self.stats.data["restoration"]
@@ -260,7 +275,7 @@ async def serve() -> None:
     opts.update(connection_strategy="lazy", upstream_cert=False)
     mock = None
     if mode == "rehearse":
-        mock = MockProvider(quiet=True, responder=Script(task).reply)
+        mock = MockProvider(quiet=True, responder=Script(task, model=LUNA).reply)
         ca = enable_provider_tls(mock, ROOT, (HOST,))
         opts.update(ssl_verify_upstream_trusted_ca=str(ca))
         threading.Thread(target=mock.serve_forever, daemon=True).start()

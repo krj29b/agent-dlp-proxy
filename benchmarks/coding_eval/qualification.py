@@ -82,9 +82,9 @@ def profile(live: bool, limit: int) -> Row:
     if not 1 <= limit <= 32:
         raise ValueError("expected 1 to 32 model requests per task")
     result = codex.profile()
-    result.update(profile=LIVE if live else REHEARSAL, turn_limit=limit)
+    result.update(profile=LIVE if live else REHEARSAL, turn_limit=limit, model=LUNA)
     if live:
-        result.update(model=LUNA, authentication="subscription")
+        result.update(authentication="subscription")
     return result
 
 
