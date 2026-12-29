@@ -110,7 +110,8 @@ Keep a complete list of active exceptions for unref, Ruff, Radon, and Pyright in
 | ruff | `S603` | `tests/unit/test_runtime_hooks.py`, `RuntimeHooksTests.test_hook_subprocess_runs_without_proxy_dependencies` | Runs the local Python interpreter with a fixed script and synthetic stdin event, without a shell. |
 | ruff | `S603` | `tests/unit/support.py`, `fixture_git` | Runs Git without a shell using test-owned arguments and a temporary repository. |
 | ruff | `S603` | `tests/docker/opencode_probe.py`, `client_turn` | Runs a fixed, version-checked OpenCode binary with synthetic prompts and test-owned arguments inside the network-isolated container. |
-| ruff | `S603` | `benchmarks/coding_eval/codex.py`, `images`, `_child`, `_service` (3x) | Invokes Docker without a shell to inspect local image IDs and run offline containers using fixed isolation options. |
+| ruff | `S603` | `benchmarks/coding_eval/codex.py`, `images`, `_child`, `_service` (3x) | Invokes Docker without a shell to inspect local image IDs and run isolated evaluation containers with fixed options. |
+| ruff | `S603` | `benchmarks/coding_eval/qualification.py`, `_network_command` | Creates, verifies and removes one evaluation-owned isolated Docker network using argument lists without a shell. |
 | ruff | `S603` | `tests/docker/codex_client.py`, `_git`, `main` (2x) | Executes fixed Git setup and a checksum-verified Codex CLI without a shell in the disposable client. |
 | ruff | `S603` | `scripts/select_tests.py`, `_git` | Runs fixed Git operations without a shell. The user-supplied ref is verified as a commit with option parsing disabled. |
 | ruff | `S603` | `scripts/select_tests.py`, `run_plan` | Runs the repository test runner through the project runtime with validated test selectors and no shell. |

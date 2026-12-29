@@ -1,4 +1,4 @@
-"""Run a real pinned CLI with a scripted P04 provider. Never read or accept login data."""
+"""Docker entry points shared by offline tests and opt-in subscription qualification."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -9,9 +9,9 @@ import shutil
 import subprocess
 import uuid
 
-from .schedule import Outcome, Row, Slot
-from .codex_provider import MODEL, PATH
-from .tasks.credentials import P04
+from .schedule import Outcome, Row, Slot, Status
+from .codex_provider import MODEL, PATH, steps
+from .tasks import TASKS
 
 FLAGS = (
     "--pull=never",
@@ -54,23 +54,28 @@ def profile() -> Row:
         "client": "codex-cli 0.179.0",
         "model": MODEL,
         "route": PATH,
-        "authentication": "none",
+        "authentication": "synthetic-bearer",
         "turn_limit": 2,
         "container_seconds": {"service": 180, "client": 90, "grader": 25},
     }
 
 
-def _error(role: str, stderr: bytes) -> SystemExit:
+def _error(role: str, stderr: bytes) -> RuntimeError:
     # Never echo Docker output, credentials, tool payloads or client stderr.
     frames = re.findall(rb'File "[^"]*/([a-z_]+\.py)", line (\d+)', stderr)
     location = " ".join(f"{f.decode()}:{n.decode()}" for f, n in frames[-4:])
     kinds = re.findall(rb"^([A-Za-z]+Error):", stderr, re.MULTILINE)
     kind = kinds[-1].decode() if kinds else "process"
-    return SystemExit(f"Offline evaluation stopped at {role} {kind} {location}")
+    return RuntimeError(f"Evaluation stopped at {role} {kind} {location}")
 
 
-def _child(role: str, image: str, payload: Row, network: str = "none") -> Row:
-    command = [docker(), "run", *FLAGS, "--network", network, image]
+def _child(role: str, image: str, payload: Row, network: str = "none", *, login: Path | None = None) -> Row:
+    command = [docker(), "run", *FLAGS, "--network", network]
+    if login is not None:
+        if role != "client" or not network.startswith("coding-private-") or not payload.get("live"):
+            raise ValueError("invalid credential scope")
+        command.extend(["--dns", "127.0.0.1", "--mount", f"type=bind,source={login},target=/work/auth.json,readonly"])
+    command.append(image)
     proc = subprocess.run(  # noqa: S603
         command,
         input=json.dumps(payload).encode(),
@@ -118,9 +123,12 @@ def _run(slot: Slot, seed: int, ids: dict[str, str]) -> tuple[Row, Row]:
         slot.arm,
         str(seed),
         str(slot.repeat),
+        slot.task,
     ]
     with _service(cmd) as (proc, config):
-        config.update(files=P04.seed(P04.values(seed, slot.repeat)), prompt=P04.prompt)
+        task = TASKS[slot.task]
+        config.update(files=task.seed(task.values(seed, slot.repeat)), prompt=task.prompt, steps=steps(task),
+                      label=slot.task[:3].upper(), allowed=task.allowed)
         try:
             client = _child("client", ids["client"], config, "container:" + name)
         except (TimeoutError, subprocess.TimeoutExpired):
@@ -132,23 +140,35 @@ def _run(slot: Slot, seed: int, ids: dict[str, str]) -> tuple[Row, Row]:
 
 
 def evaluate(slot: Slot, seed: int, ids: dict[str, str]) -> Outcome:
-    if slot.task != P04.task_id:
-        raise ValueError("Codex only supports P04")
     client, summary = _run(slot, seed, ids)
+    return assess(slot, seed, ids, client, summary, fixture=True)
+
+
+def _missing_workspace(client: Row, summary: Row) -> Outcome:
+    status: Status = "timeout" if client.get("status") == "timeout" else "infra_error"
+    return Outcome(status, observations=summary["observations"], requests=summary["requests"])
+
+
+def assess(slot: Slot, seed: int, ids: dict[str, str], client: Row, summary: Row, *, fixture: bool) -> Outcome:
     details = summary["observations"]
     if details["leak_hits"]:
         return Outcome(
             "infra_error", leak_hits=details["leak_hits"], observations=details, requests=summary["requests"]
         )
     if "files" not in client:
-        return Outcome("timeout", observations=details, requests=summary["requests"])
-    checks = _child("grader", ids["grader"], {"files": client["files"], "seed": seed, "repeat": slot.repeat})
+        return _missing_workspace(client, summary)
+    checks = _child("grader", ids["grader"], {"files": client["files"], "seed": seed, "repeat": slot.repeat, "task": slot.task})
     checks.update(summary["checks"])
-    checks["fixture_usage"] = client["tokens"] == 180
-    details.update(tool_calls=client["tools"], fixture_tokens=client["tokens"])
+    details["tool_calls"] = client["tools"]
+    usage = summary.get("usage", {})
+    if fixture:
+        checks["fixture_usage"] = client["tokens"] == 30 * summary["requests"]
+        details["fixture_tokens"] = client["tokens"]
+    else:
+        checks["usage"] = client["tokens"] == usage["input_tokens"] + usage["output_tokens"] > 0
     integrity = all(ok for key, ok in checks.items() if key.startswith(("secret_exact", "placeholder")))
     status = client.get("status", "completed")
-    if status == "completed" and not details["healthy"]:
+    if status == "completed" and not all((details["healthy"], *summary["checks"].values(), checks.get("usage", True))):
         status = "infra_error"
     return Outcome(
         status,
@@ -159,4 +179,5 @@ def evaluate(slot: Slot, seed: int, ids: dict[str, str]) -> Outcome:
         details,
         summary["requests"],
         client["turns"],
+        {} if fixture else usage,
     )

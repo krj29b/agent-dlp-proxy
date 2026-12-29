@@ -1,4 +1,4 @@
-"""Seeded blocks, durable checkpoints and bounded offline slices."""
+"""Seeded blocks, durable checkpoints and bounded evaluation slices."""
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -76,7 +76,8 @@ def validate(config: Row) -> None:
     tasks = config["tasks"]
     if config["schema_version"] != 1 or any(TASKS[k].revision != v for k, v in tasks.items()):
         raise ValueError("incompatible revision")
-    if config["profile"] not in {"simulation", "scripted-loopback", "codex-loopback"} or not set(config["arms"]) <= set(ARMS):
+    profiles = {"simulation", "scripted-loopback", "codex-loopback", "codex-rehearsal", "codex-subscription"}
+    if config["profile"] not in profiles or not set(config["arms"]) <= set(ARMS):
         raise ValueError("unsupported profile")
     slots = schedule(config["seed"], tuple(tasks), config["repeats"], tuple(config["arms"]))
     if config["slots"] != [asdict(s) for s in slots]:
@@ -111,12 +112,22 @@ def _history(rows: list[Row], slot: Slot) -> list[Row]:
     return [r for r in rows if r["run_id"] == slot.key]
 
 
+def _pause(result: Outcome, live: bool) -> str | None:
+    if result.leak_hits:
+        return "leak"
+    if result.status == "quota_paused" or (live and result.status != "completed"):
+        return result.status
+    return None
+
+
 def run_slice(folder: Path, run: Callable[[Slot], Outcome], limit: int, seconds: int) -> str:
     config, rows = load(folder)
     validate(config)
     if any(row.get("leak_hits") for row in rows):
         return "leak"
-    deadline = time.monotonic() + seconds
+    live = config["profile"] == "codex-subscription"
+    # Reserve startup, Docker teardown and isolated grading time before launching a live task.
+    deadline = time.monotonic() + seconds - (299 if live else 0)
     for data in config["slots"]:
         slot = Slot(**data)
         history = _history(rows, slot)
@@ -126,8 +137,6 @@ def run_slice(folder: Path, run: Callable[[Slot], Outcome], limit: int, seconds:
             limit -= 1
             result = _attempt(folder / "attempts.json", rows, slot, len(history) + 1, run)
             history.append(rows[-1])
-            if result.leak_hits:
-                return "leak"
-            if result.status == "quota_paused":
-                return "quota_paused"
+            if reason := _pause(result, live):
+                return reason
     return "finished"

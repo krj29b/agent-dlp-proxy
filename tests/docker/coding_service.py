@@ -12,7 +12,7 @@ from agent_dlp.config import Mode, RoutePolicy
 from benchmarks.coding_eval.codex_provider import PATH, Script
 from benchmarks.coding_eval.recorder import recorded
 from benchmarks.coding_eval.schedule import Row
-from benchmarks.coding_eval.tasks.credentials import P04
+from benchmarks.coding_eval.tasks import TASKS
 from tests.docker.coding_guard import isolated, require
 from tests.test_integration import RunningStack, running_stack
 
@@ -27,27 +27,32 @@ label_mode = "exact"
 """
 
 
-def _flows(events: list[Row], inputs: list[Row], outputs: list[Row], control: bool) -> dict[str, bool]:
+def _flows(events: list[Row], inputs: list[Row], outputs: list[Row], control: bool, expected: int) -> dict[str, bool]:
     flows = {row["flow"] for row in inputs}
     closed = {row["flow"] for row in events if row["phase"] in ("response", "error") and not row["active"]}
     return {
-        "paired": flows == {row["flow"] for row in outputs} and len(flows) == 6,
+        "paired": flows == {row["flow"] for row in outputs} and len(flows) == expected,
         "cleaned": control or flows <= closed,
     }
 
 
-def _restoration(stack: RunningStack) -> dict[str, bool]:
+def _restoration(stack: RunningStack, script: Script) -> dict[str, bool]:
     path = stack.folder / "logs/dlp-stats.json"
     if not path.is_file():
         return {"stats": False}
     stats = json.loads(path.read_text(encoding="utf-8"))
     restored = stats["restoration"]
     return {
-        "sse": restored["responses_sse"] == 6,
-        "restored": restored["placeholders_restored_total"] >= 3,
+        "sse": restored["responses_sse"] == script.requests,
+        "restored": restored["placeholders_restored_total"] >= int(bool(script.task.secrets)),
         "no_fallback": not any(restored["fallbacks"].values()),
         "stream_complete": stats["transport"]["disconnect_before_terminal"] == 0,
     }
+
+
+def _authenticated(stack: RunningStack, count: int) -> bool:
+    observations = stack.provider.auth_at_origin
+    return len(observations) == count and all(ok for _, ok in observations)
 
 
 def _summary(stack: RunningStack, arm: str, values: dict[str, str], script: Script) -> Row:
@@ -57,28 +62,29 @@ def _summary(stack: RunningStack, arm: str, values: dict[str, str], script: Scri
     outputs = [row for row in events if row["phase"] == "output"]
     sent = [json.dumps(body).encode() for path, body in stack.provider.requests() if path == PATH]
     measured = recorded(values, [row["hits"] for row in inputs], outputs, sent, protected)
-    checks = _flows(events, inputs, outputs, arm == "control")
+    checks = _flows(events, inputs, outputs, arm == "control", script.requests)
     if protected:
-        checks.update(_restoration(stack))
+        checks.update(_restoration(stack, script))
     checks.update(
         observed=measured.healthy,
-        six_requests=len(sent) == script.turn == 6,
+        request_count=len(sent) == script.turn == script.requests,
+        bearer_relayed=_authenticated(stack, len(sent)),
         exposed=all(measured.exposed.values()),
         boundary=all(measured.masked.values()) if protected else all(measured.upstream.values()),
     )
     return {"observations": asdict(measured), "checks": checks, "requests": len(sent)}
 
 
-def serve(arm: str, seed: int, repeat: int, routes: Path) -> Row:
+def serve(arm: str, seed: int, repeat: int, routes: Path, task: str) -> Row:
     mode = Mode.DLP_ONLY if arm == "control" else Mode(arm)
-    script = Script()
-    values = P04.values(seed, repeat)
+    script = Script(TASKS[task])
+    values = script.task.values(seed, repeat)
     with running_stack(
         mode=mode,
         routes_file=routes,
         route_policy=RoutePolicy.STRICT,
         responder=script.reply,
-        codex_eval=(seed, repeat, arm == "control"),
+        codex_eval=(seed, repeat, arm == "control", task),
         capture_stats=True,
     ) as stack:
         proxy = f"http://127.0.0.1:{stack.port}"
@@ -94,11 +100,11 @@ def serve(arm: str, seed: int, repeat: int, routes: Path) -> Row:
 def main() -> None:
     isolated(1000)
     os.umask(0o077)
-    arm, seed, repeat = sys.argv[1:]
+    arm, seed, repeat, task = sys.argv[1:]
     with tempfile.TemporaryDirectory() as folder:
         routes = Path(folder) / "routes.toml"
         routes.write_text(ROUTES, encoding="utf-8")
-        summary = serve(arm, int(seed), int(repeat), routes)
+        summary = serve(arm, int(seed), int(repeat), routes, task)
     print(json.dumps(summary), flush=True)
 
 
