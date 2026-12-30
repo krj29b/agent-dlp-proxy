@@ -91,10 +91,12 @@ class CodingEvalTests(unittest.TestCase):
         self.batch()
         save(self.root / "batch-prior.json", {"status": "agent_error", "elapsed": 75.25})
         perform = Mock(return_value=Outcome("completed", True))
+        prior_receipts = set(self.root.glob("batch-*.json"))
         with patch("benchmarks.coding_eval.schedule.time.monotonic", side_effect=[0, 13790, 13790]):
             self.assertEqual(run_batch(self.root, *load(self.root), perform, 9, 14400), "batch_limit")
         perform.assert_not_called()
-        receipt = json.loads(next(self.root.glob("batch-*.json")).read_text(encoding="utf-8"))
+        new_receipt = next(iter(set(self.root.glob("batch-*.json")) - prior_receipts))
+        receipt = json.loads(new_receipt.read_text(encoding="utf-8"))
         self.assertEqual(receipt["prior_elapsed_seconds"], 75.25)
         self.assertEqual(receipt["remaining_seconds"], 14324)
 
