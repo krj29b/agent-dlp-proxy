@@ -41,7 +41,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--auth", choices=("subscription",))
     run.add_argument("--max-turns", type=_positive, help="maximum model POSTs per task")
     run.add_argument("--max-tool-calls", type=_positive, help="fixture calls per gateway task (1-32, default 32)")
-    run.add_argument("--client", choices=("scripted", "codex"), default="scripted")
+    run.add_argument("--client", choices=("scripted", "codex", "claude"), default="scripted")
     run.add_argument("--task", choices=(*TASKS, "all"))
     run.add_argument("--arm", choices=ARMS)
     run.add_argument("--seed", type=int)
@@ -104,6 +104,8 @@ def _resume(args: argparse.Namespace) -> tuple[Path, Row]:
 def _profile(args: argparse.Namespace) -> Row:
     if args.live or args.rehearse:
         return qualification.profile(args.live, args.max_turns or 32, args.max_tool_calls or 32, timed=args.timed_images)
+    if args.client == "claude":
+        return codex.claude_profile()
     return codex.profile() if args.client == "codex" else {}
 
 
@@ -174,8 +176,8 @@ def _run(args: argparse.Namespace) -> int:
             return qualification.evaluate(slot, config)
         if args.simulate:
             return Outcome("completed", True)
-        if args.client == "codex":
-            return codex.evaluate(slot, config["seed"], config["images"])
+        if args.client in ("codex", "claude"):
+            return codex.evaluate(slot, config["seed"], config["images"], claude=args.client == "claude")
         return _scripted(slot, config["seed"])
 
     status = run_slice(folder, perform, args.max_attempts or 64, (args.max_minutes or 30) * 60)

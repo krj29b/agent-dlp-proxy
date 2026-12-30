@@ -9,6 +9,8 @@ import tempfile
 import time
 
 from agent_dlp.config import Mode, RoutePolicy
+from benchmarks.coding_eval.claude_provider import ClaudeScript
+from benchmarks.coding_eval.scripted import PATH as MESSAGES
 from benchmarks.coding_eval.codex_provider import PATH, Script
 from benchmarks.coding_eval.recorder import recorded
 from benchmarks.coding_eval.schedule import Row
@@ -36,7 +38,7 @@ def _flows(events: list[Row], inputs: list[Row], outputs: list[Row], control: bo
     }
 
 
-def _restoration(stack: RunningStack, script: Script) -> dict[str, bool]:
+def _restoration(stack: RunningStack, script: Script | ClaudeScript) -> dict[str, bool]:
     path = stack.folder / "logs/dlp-stats.json"
     if not path.is_file():
         return {"stats": False}
@@ -55,12 +57,25 @@ def _authenticated(stack: RunningStack, count: int) -> bool:
     return len(observations) == count and all(ok for _, ok in observations)
 
 
-def _summary(stack: RunningStack, arm: str, values: dict[str, str], script: Script) -> Row:
+def _evidence(script: Script | ClaudeScript, checks: dict[str, bool]) -> Row:
+    if isinstance(script, ClaudeScript):
+        checks["tool_followups"] = script.tools == 4 and script.turn == script.requests
+        return {"fixture_usage": script.usage, "tool_calls": script.tools}
+    checks["bearer_relayed"] = checks.pop("auth_relayed")
+    return {}
+
+
+def _sent(stack: RunningStack, script: Script | ClaudeScript) -> list[bytes]:
+    route = MESSAGES if isinstance(script, ClaudeScript) else PATH
+    return [json.dumps(body).encode() for path, body in stack.provider.requests() if path == route]
+
+
+def _summary(stack: RunningStack, arm: str, values: dict[str, str], script: Script | ClaudeScript) -> Row:
     protected = arm in {"combined", "dlp-only"}
     events = stack.events()
     inputs = [row for row in events if row["phase"] == "input"]
     outputs = [row for row in events if row["phase"] == "output"]
-    sent = [json.dumps(body).encode() for path, body in stack.provider.requests() if path == PATH]
+    sent = _sent(stack, script)
     measured = recorded(values, [row["hits"] for row in inputs], outputs, sent, protected)
     checks = _flows(events, inputs, outputs, arm == "control", script.requests)
     if protected:
@@ -68,16 +83,16 @@ def _summary(stack: RunningStack, arm: str, values: dict[str, str], script: Scri
     checks.update(
         observed=measured.healthy,
         request_count=len(sent) == script.turn == script.requests,
-        bearer_relayed=_authenticated(stack, len(sent)),
+        auth_relayed=_authenticated(stack, len(sent)),
         exposed=all(measured.exposed.values()),
         boundary=all(measured.masked.values()) if protected else all(measured.upstream.values()),
     )
-    return {"observations": asdict(measured), "checks": checks, "requests": len(sent)}
+    return {**_evidence(script, checks), "observations": asdict(measured), "checks": checks, "requests": len(sent)}
 
 
-def serve(arm: str, seed: int, repeat: int, routes: Path, task: str) -> Row:
+def serve(arm: str, seed: int, repeat: int, routes: Path | None, task: str) -> Row:
     mode = Mode.DLP_ONLY if arm == "control" else Mode(arm)
-    script = Script(TASKS[task])
+    script = Script(TASKS[task]) if routes else ClaudeScript()
     values = script.task.values(seed, repeat)
     with running_stack(
         mode=mode,
@@ -100,11 +115,11 @@ def serve(arm: str, seed: int, repeat: int, routes: Path, task: str) -> Row:
 def main() -> None:
     isolated(1000)
     os.umask(0o077)
-    arm, seed, repeat, task = sys.argv[1:]
+    arm, seed, repeat, task = sys.argv[1:5]
     with tempfile.TemporaryDirectory() as folder:
         routes = Path(folder) / "routes.toml"
         routes.write_text(ROUTES, encoding="utf-8")
-        summary = serve(arm, int(seed), int(repeat), routes, task)
+        summary = serve(arm, int(seed), int(repeat), None if sys.argv[5:] == ["claude"] else routes, task)
     print(json.dumps(summary), flush=True)
 
 
