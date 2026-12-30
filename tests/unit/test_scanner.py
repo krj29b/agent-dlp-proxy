@@ -1340,6 +1340,22 @@ class CredentialCoverageTests(unittest.TestCase):
             with self.subTest(unit=unit):
                 self.assertLess(time.process_time() - started, 5)
 
+    def test_numbered_read_assignment_boundaries(self) -> None:
+        for name in ("DB_PASSWORD", "SMTP_PASSWORD", "access_token"):
+            for prefix in ("1\u2192", "  123456\u2192", "header\r\n  42 \u2192"):
+                text = f"{prefix}{name}={self.VALUE}\n"
+                mapping = self._masked({"content": [{"type": "tool_result", "content": text}]}, self.VALUE)
+                self.assertEqual(list(mapping.values()), [self.VALUE])
+        for clean in ("step1\u2192password=label", "node\u2192password=label", "1\u2192password=getpass()",
+                      "2\u2192DB_PASSWORD=$DB_PASSWORD", "3\u2192password: str"):
+            self.assertFalse(scan_secrets(clean))
+
+    def test_numbered_read_malformed_prefix_latency(self) -> None:
+        text = (" " * 50000 + "1" * 50000 + "\u2192password=$NAME\n") * 2
+        started = time.monotonic()
+        self.assertFalse(scan_secrets(text))
+        self.assertLess(time.monotonic() - started, 1.5)
+
     def test_assignment_names_and_operators(self) -> None:
         value = self.VALUE
         for text in (

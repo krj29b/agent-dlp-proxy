@@ -1,6 +1,18 @@
 # The proxy reuses tests/docker/Dockerfile.test's integration target.
+ARG CLAUDE_BASE=agent-dlp-eval:claude-deps
 ARG CODEX_BASE=dlp-pilot:deps
 ARG STACK_BASE=agent-dlp-test:integration
+FROM ${CLAUDE_BASE} AS claude-source
+FROM python:3.12-slim-bookworm AS claude-client
+COPY --from=claude-source /usr/local/bin/claude /usr/local/bin/claude
+RUN echo "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5  /usr/local/bin/claude" | sha256sum --check --strict
+WORKDIR /app
+COPY tests/__init__.py tests/__init__.py
+COPY tests/docker/coding_guard.py tests/docker/coding_workspace.py tests/docker/claude_client.py tests/docker/
+ENV HOME=/tmp PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1
+USER 65534:65534
+ENTRYPOINT ["timeout","-k","3","90","python","-m","tests.docker.claude_client"]
+
 FROM ${CODEX_BASE} AS client
 WORKDIR /app
 COPY tests/__init__.py tests/__init__.py

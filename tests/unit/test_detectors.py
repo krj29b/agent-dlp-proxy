@@ -109,10 +109,10 @@ class DetectorIdentityTests(unittest.TestCase):
         from agent_dlp.dlp.identity import aggregate, detector_identity, inventory
 
         identity = detector_identity()
-        self.assertEqual(detector_set_digest(), "aa9f6ddf88825b9a8f4eb3e04c3f5a2e8ce09f478fad60c33e14790a274a38cf")
+        self.assertEqual(detector_set_digest(), "481a904b71625cacd68077a862d1c5d9e5ef911a7bf268b8bafb42d89cf7d61c")
         with patch("agent_dlp.dlp.normalization.ud.unidata_version", "15.0.0"):
             golden = aggregate(inventory())
-        self.assertEqual(golden.detector_digest, "d840c418ee0d025c9a1fb3eed0c61274e83dbcd8c4990fa7b2b8587a5401cb13")
+        self.assertEqual(golden.detector_digest, "f7419d87e520eddc42d32c2a9890c7bf0826f0dd96eeb0c3202828b1d9173cc0")
         self.assertEqual(identity.detector_count, 28)
         swapped = aggregate(inventory()[::-1])
         self.assertEqual(identity.rules_digest, swapped.rules_digest)

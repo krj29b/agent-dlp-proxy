@@ -43,13 +43,13 @@ def _frames(turn: int, inputs: Message) -> list[Message]:
     ]
 
 
-def reply(path: str, body: Message) -> tuple[str, bytes]:
+def reply(path: str, body: Message, *, root: str = "") -> tuple[str, bytes]:
     if path != PATH:
         raise ValueError("unexpected route")
     results = [block for message in body["messages"] if isinstance(message["content"], list)
                for block in message["content"] if block["type"] == "tool_result"]
     turn = len(results)
-    inputs: Message = {"file_path": ACTIONS[turn][1]} if turn < len(ACTIONS) else {}
+    inputs: Message = {"file_path": root + ACTIONS[turn][1]} if turn < len(ACTIONS) else {}
     if turn == 2:
         inputs["content"] = env_text(env_map(results[0]["content"]) | PROD)
     if turn == 3:

@@ -24,6 +24,8 @@
 "src/agent_dlp/dlp/known.py" = ["CredentialCoverageTests", "CodeFirstScannerTests", "DlpHookTests", "LeakCorpusTests"]
 "benchmarks/conformance.py" = ["DetectorConformanceTests"]
 "benchmarks/coding_eval/" = ["CodingEvalTests"]
+"tests/docker/claude_client.py" = ["CodingEvalTests"]
+"tests/docker/Dockerfile.coding-eval.dockerignore" = ["CodingEvalTests"]
 "tests/docker/codex_client.py" = ["CodingEvalTests"]
 "tests/docker/codex_gateway.py" = ["CodingEvalTests"]
 "tests/docker/coding_workspace.py" = ["CodingEvalTests"]

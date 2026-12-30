@@ -6,14 +6,19 @@ from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from agent_dlp.dlp.engine import Scanner
+from agent_dlp.dlp.policy import Policy
+from agent_dlp.dlp.sse import SSE, StreamProtocol
 from mitmproxy.http import Request, Response
 
 from benchmarks.coding_eval.__main__ import _continuation, _parser, _profile, _tasks, _validate
 from benchmarks.coding_eval import codex, codex_provider, qualification
+from benchmarks.coding_eval.claude_provider import ClaudeScript
 from benchmarks.coding_eval.exchange import LUNA, Exchange, terminal
 from benchmarks.coding_eval.grading import grade, verify, write
 from benchmarks.coding_eval.recorder import evidence, observe
@@ -24,6 +29,7 @@ from benchmarks.coding_eval.subscription import Preflight, interruption
 from benchmarks.coding_eval.tasks import TASKS
 from benchmarks.coding_eval.tasks.credentials import P04, P05
 from benchmarks.coding_eval.tasks.context import P08
+from tests.docker import claude_client
 from tests.docker.codex_client import Adapter, InteractionDeadline, _exercise, _function_profile
 from tests.docker.codex_gateway import HOST, RELAY, Gateway, RelayEvidence
 from tests.docker.coding_workspace import Workspace, validate
@@ -34,6 +40,118 @@ class CodingEvalTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_claude_offline_only(self) -> None:
+        for mode in ("--live", "--simulate", "--rehearse"):
+            with self.assertRaises(ValueError):
+                _validate(_parser().parse_args(["run", mode, "--client", "claude"]))
+        options = ["run", "--offline", "--client", "claude"]
+        with self.assertRaises(ValueError):
+            _tasks(_parser().parse_args([*options, "--task", "all"]))
+        with patch.object(codex, "_claude_engine"), patch.object(codex, "images", return_value={}) as images:
+            args = _parser().parse_args(options)
+            _validate(args)
+            self.assertEqual(_profile(args)["profile"], "claude-loopback")
+            images.assert_called_once_with(claude=True)
+
+    def test_claude_engine_rejects_v1_before_image_lookup(self) -> None:
+        with (patch.object(codex, "docker", return_value="docker"),
+              patch.object(subprocess, "run", return_value=Mock(returncode=0, stdout=b"linux x86_64 1 true true")),
+              patch.object(codex, "images") as images):
+            with self.assertRaisesRegex(RuntimeError, "cgroup v2"):
+                codex.claude_profile()
+            images.assert_not_called()
+
+    def test_claude_stack_failure(self) -> None:
+        self.batch(("dlp-only",))
+        with (patch.object(codex, "docker", return_value="docker"),
+              patch.object(codex, "_service", side_effect=RuntimeError("startup")),
+              patch.object(codex, "_child") as child):
+            run_slice(self.root, lambda slot: codex.evaluate(slot, 17, {"service": "mock"}, claude=True), 1, 60)
+            child.assert_not_called()
+        self.assertEqual(load(self.root)[1][0]["status"], "infra_error")
+
+    def test_claude_usage_mismatch(self) -> None:
+        summary = {"observations": {"healthy": True, "leak_hits": 0}, "checks": {}, "requests": 5,
+                   "fixture_usage": {"input_tokens": 50, "output_tokens": 25}, "tool_calls": 4}
+        client = {"tokens": 75, "turns": 5, "files": {}, "usage": {"input_tokens": 49, "output_tokens": 26}}
+        with patch.object(codex, "_child", return_value={}):
+            outcome = codex.assess(Slot(P04.task_id, 1, "control"), 17, {"grader": "mock"}, client, summary, fixture=True)
+        self.assertFalse(outcome.task_pass)
+        self.assertFalse(outcome.checks["fixture_usage"])
+
+    def test_claude_partial_exposure_stops_before_grading(self) -> None:
+        values = P04.values(17, 1)
+        raw = P04.seed(values)[".env"].encode()
+        partial = next(iter(values.values())).encode()
+        measured = evidence(values, [raw], [{"hits": observe(partial, values), "masked": {}}], [partial], True)
+        summary = {"observations": asdict(measured), "requests": 1}
+        self.batch(("dlp-only",))
+        config, _ = load(self.root)
+        save(self.root / "manifest.json", dict(config, profile="claude-loopback"))
+        with patch.object(codex, "_child") as grader:
+            result = run_slice(self.root, lambda slot: codex.assess(
+                slot, 17, {}, {"files": P04.seed(values)}, summary, fixture=True), 3, 60)
+            self.assertEqual(result, "leak")
+            grader.assert_not_called()
+        self.assertEqual(len(load(self.root)[1]), 1)
+        for artifact in self.root.glob("*.json"):
+            self.assertFalse(any(observe(artifact.read_bytes(), values).values()))
+
+    def test_claude_messages(self) -> None:
+        for protected in (False, True):
+            for separator in ("\t", "\u2192"):
+                with self.subTest(protected=protected, separator=separator):
+                    self._claude_messages(protected, separator)
+
+    def _claude_messages(self, protected: bool, separator: str) -> None:
+        script = ClaudeScript()
+        values = P04.values(17, 1)
+        files = P04.seed(values)
+        results = []
+        scanner = Scanner(Policy())
+        body = {"stream": True, "messages": [{"role": "user", "content": results}]}
+        for name in (".env", "settings.py", "prod.env", "settings.py"):
+            sent, mapping = scanner.sanitize(body) if protected else (body, {})
+            if results:
+                self.assertEqual(any(observe(json.dumps(sent).encode(), values).values()), not protected)
+            stream = SSE(dict(mapping), protocol=StreamProtocol.ANTHROPIC, require_terminal=True)
+            raw = script.reply(PATH, sent)[1]
+            block = parse(stream(raw) + stream(b""))
+            self.assertTrue(stream.terminal)
+            self.assertEqual(block["input"]["file_path"], "/work/repo/" + name)
+            if block["name"] == "Read":
+                content = "\n".join(f"{i}{separator}{line}" for i, line in enumerate(files[name].splitlines(), 1))
+            else:
+                files[name] = block["input"]["content"]
+                content = "Saved"
+            results.append({"type": "tool_result", "tool_use_id": block["id"], "content": content})
+        sent = scanner.sanitize(body)[0] if protected else body
+        self.assertEqual(parse(script.reply(PATH, sent)[1])["type"], "text")
+        self.assertEqual(script.tools, 4)
+        self.assertEqual(sum(script.usage.values()), 75)
+        write(self.root, files)
+        self.assertTrue(all(grade(self.root, P04, values).values()))
+        self.assertTrue(files == P04.seed(values) | P04.solve(values))
+        self.assertEqual(script.turn, 5)
+        with self.assertRaises(ValueError):
+            script.reply(PATH, body)
+        script = ClaudeScript()
+        script.reply(PATH, {"stream": True, "messages": []})
+        results[0]["is_error"] = True
+        with self.assertRaises(ValueError):
+            script.reply(PATH, {"stream": True, "messages": [{"content": results[:1]}]})
+
+    def test_claude_client_outcomes(self) -> None:
+        result = {"subtype": "success", "is_error": False, "result": "Done", "num_turns": 5,
+                  "usage": {"input_tokens": 50, "output_tokens": 25}}
+        for response, status in ((json.dumps(result).encode(), "completed"), (b"{}", "agent_error"),
+                                 (subprocess.TimeoutExpired("fixture", 75), "timeout")):
+            with patch.object(subprocess, "check_output", side_effect=[b"2.1.358", response]):
+                outcome = claude_client._run(self.root, "fixture", "loopback")
+                self.assertEqual(outcome["status"], status)
+                if status == "completed":
+                    self.assertEqual(outcome["tokens"], 75)
 
     def batch(self, arms: tuple[str, ...] = ARMS) -> None:
         with patch("benchmarks.coding_eval.schedule.collect_provenance", return_value={}):
@@ -368,7 +486,7 @@ class CodingEvalTests(unittest.TestCase):
 
     def test_timed_gateway_profile_keeps_hard_limit(self) -> None:
         args = _parser().parse_args(["run", "--rehearse", "--client", "codex", "--timed-images"])
-        with patch.object(codex, "images", return_value={}) as images:
+        with patch.object(codex, "_claude_engine"), patch.object(codex, "images", return_value={}) as images:
             profile = _profile(args)
         images.assert_called_once_with(timed=True)
         self.assertEqual((profile["interaction_seconds"], profile["container_seconds"]["client"]), (80, 90))

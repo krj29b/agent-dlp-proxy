@@ -24,8 +24,8 @@ class Control:
         (self.folder / "logs/mitmdump.log").write_text(Mode.DLP_ONLY.proxy_ready_message, encoding="utf-8")
 
     def server_connect(self, data: ServerConnectionHookData) -> None:
-        if data.server.address == ("chatgpt.com", 443):
-            data.server.sni = "chatgpt.com"
+        if data.server.address in (("chatgpt.com", 443), ("api.anthropic.com", 443)):
+            data.server.sni = data.server.address[0]
             data.server.address = ("127.0.0.1", int(os.environ["DLP_TEST_PROVIDER_PORT"]))
 
 
@@ -37,7 +37,9 @@ class Counts:
         self.addon = addon
 
     def request(self, flow: http.HTTPFlow) -> None:
-        if flow.request.method != "POST" or flow.request.path.partition("?")[0] != "/backend-api/codex/responses":
+        if flow.request.method != "POST" or flow.request.path.partition("?")[0] not in (
+            "/backend-api/codex/responses", "/v1/messages"
+        ):
             return
         data = flow.request.get_content() or b""
         mapping = self.addon.mappings.get(flow.id, {}) if self.addon else {}

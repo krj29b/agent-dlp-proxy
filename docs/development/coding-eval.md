@@ -1,7 +1,7 @@
 # Coding evaluation
 
 Run from the checkout root with the Python 3.12+ runtime environment active.
-Only the explicit Codex client option starts a real coding agent. Subscription traffic requires the separate `--live` mode and interactive approval.
+The explicit Codex and Claude client options start real coding agents. Subscription traffic requires the separate `--live` mode and interactive approval.
 
 ## Check the eight tasks
 
@@ -29,6 +29,22 @@ The second command runs all four arms. It requires the integration test prerequi
 The scripted client reads two files, processes streamed Anthropic tool arguments, writes production settings and completes a follow-up. The mock provider derives credentials from the incoming tool result. The driver accepts only the expected filenames and a fixed loader implementation. Only P04 has this transport exercise. No model chooses tools or writes code.
 
 For each synthetic value, the recorder tracks input exposure, matching placeholders after masking and raw hits at the proxy and mock upstream. Hits count a value once per request at each observation point. The same request can count at both points. A protected hit stops the batch even if other evidence is missing. Incomplete recorder evidence fails the attempt. Clear values are expected in both unprotected arms. Missing token metrics remain null. These runs cannot establish real coding success rates, token savings or subscription usage.
+
+## Prepare the offline Claude Code matrix
+
+The experimental `--offline --client claude` profile supports P04 only. It requires Linux x86-64 Docker with cgroup v2 and the trusted local integration and grader bases described below. Supply a clean, credential-free local `agent-dlp-eval:claude-deps` image containing the official native Linux x64 Claude Code 2.1.358 executable at `/usr/local/bin/claude`. The Dockerfile pins the Linux x64 digest from the [official release manifest](https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.358/manifest.json). The build copies only the binary into the clean Python base and verifies its digest. The runner checks the Docker platform, cgroup version and resource limit support before creating a batch. The client checks the reported version, and the manifest pins all three image IDs for resume.
+
+```sh
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target claude-client -t agent-dlp-eval:claude-client .
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target service -t agent-dlp-eval:claude-service .
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target grader -t agent-dlp-eval:claude-grader .
+python -m benchmarks.coding_eval run --offline --client claude --seed 17
+python -m benchmarks.coding_eval report .build/coding-eval/BATCH_ID
+```
+
+Only loopback is available. The print client uses a synthetic API key and the existing P04 fixture model label. The mock Messages endpoint streams two Read calls, two Write calls and a final answer. Each request carries the previous tool results. The client must finish in five turns with 50 input and 25 output fixture tokens. The harness compares the client counts, including cache reads and writes, with the usage from the emitted SSE events. The grader checks a separate copy of the workspace. A hard container timeout may leave no copy. The client has no shell tool or login mount. Live and rehearsal modes reject this profile.
+
+The [two-seed matrix](../qualification/evidence/2026-12-30/claude-p04.md) passed all eight sessions with Claude Code 2.1.358. A passing fixture run covers CLI transport and file restoration only. It cannot establish subscription compatibility, model quality or real usage.
 
 ## Run the pinned Codex client on loopback
 

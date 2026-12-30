@@ -345,11 +345,16 @@ class ProviderHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def _fixture_auth(self, path: str) -> bool:
+        if path == "/v1/messages" and self.headers.get("x-api-key"):
+            return self.headers.get("x-api-key") == "integration-fixture"
+        return self.headers.get("Authorization") == "Bearer integration-fixture"
+
     def do_POST(self) -> None:  # unref: ignore[unused-method]
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         path = self.path.partition("?")[0]
         self._provider.observe(
-            path, body, self.headers.get("Host", ""), self.headers.get("Authorization") == "Bearer integration-fixture",
+            path, body, self.headers.get("Host", ""), self._fixture_auth(path),
         )
         payload = json.dumps(body)
         token = PLACEHOLDER.search(payload)

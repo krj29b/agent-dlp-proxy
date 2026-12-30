@@ -212,7 +212,9 @@ def entry_secret_key(parent: str, container: Mapping[str, Any], name: str) -> st
 
 _ASSIGN_PREFIX = (
     # Besides spaces and brackets, a name can follow a diff sign, ``file:12:``, ``$env:``, or ``Environment=``.
-    r"(?i)(?:^|[\s,({\[;:&?]|(?<![=!<>])=|(?<=[\"'])(?=\\[\"'])|(?<![\w+-])[+-])(?P<kq>\\?[\"'])?[$:@]{0,2}"
+    # Read output can place a numbered arrow directly before the key. Only accept it at line start.
+    r"(?i)(?:(?m:^[ \t]*+[0-9]++[ \t]*+\u2192)"
+    r"|^|[\s,({\[;:&?]|(?<![=!<>])=|(?<=[\"'])(?=\\[\"'])|(?<![\w+-])[+-])(?P<kq>\\?[\"'])?[$:@]{0,2}"
     r"(?P<scope>_{0,2}(?:[A-Za-z0-9]{1,32}[-_.]{1,2}){0,8}"
     r"(?P<camel>[A-Za-z0-9]{0,32}(?-i:[a-z0-9](?=[A-Z])))?)"
 )
