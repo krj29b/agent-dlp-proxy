@@ -1,7 +1,7 @@
 """No Docker, network, agent or account required."""
 
 import asyncio
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import BytesIO, StringIO
 import json
@@ -12,19 +12,19 @@ from unittest.mock import Mock, patch
 
 from mitmproxy.http import Request, Response
 
-from benchmarks.coding_eval.__main__ import _parser, _profile, _tasks, _validate
+from benchmarks.coding_eval.__main__ import _continuation, _parser, _profile, _tasks, _validate
 from benchmarks.coding_eval import codex, codex_provider, qualification
 from benchmarks.coding_eval.exchange import LUNA, Exchange, terminal
 from benchmarks.coding_eval.grading import grade, verify, write
 from benchmarks.coding_eval.recorder import evidence, observe
 from benchmarks.coding_eval.report import report
-from benchmarks.coding_eval.schedule import ARMS, Outcome, Slot, load, manifest, run_slice, save, schedule
+from benchmarks.coding_eval.schedule import ARMS, Outcome, Slot, _remaining, load, manifest, run_batch, run_slice, save, schedule
 from benchmarks.coding_eval.scripted import PATH, parse, reply
 from benchmarks.coding_eval.subscription import Preflight, interruption
 from benchmarks.coding_eval.tasks import TASKS
 from benchmarks.coding_eval.tasks.credentials import P04, P05
 from benchmarks.coding_eval.tasks.context import P08
-from tests.docker.codex_client import Adapter, _function_profile
+from tests.docker.codex_client import Adapter, InteractionDeadline, _exercise, _function_profile
 from tests.docker.codex_gateway import HOST, RELAY, Gateway, RelayEvidence
 from tests.docker.coding_workspace import Workspace, validate
 
@@ -39,6 +39,93 @@ class CodingEvalTests(unittest.TestCase):
         with patch("benchmarks.coding_eval.schedule.collect_provenance", return_value={}):
             save(self.root / "manifest.json", manifest(2, (P04.task_id,), 1, arms, True))
         save(self.root / "attempts.json", [])
+
+    def test_batch_approval_remaining_pilot(self) -> None:
+        with patch("benchmarks.coding_eval.schedule.collect_provenance", return_value={}):
+            config = manifest(17, tuple(TASKS), 2, ARMS, True)
+        save(self.root / "manifest.json", config)
+        save(self.root / "attempts.json", [])
+        self.assertEqual(run_slice(self.root, lambda _: Outcome("completed", True), 24, 60), "slice_limit")
+        before = load(self.root)[1]
+        output = StringIO()
+        with redirect_stdout(output):
+            status = run_batch(self.root, *load(self.root), lambda _: Outcome("completed", True), 44, 14400)
+        self.assertEqual(status, "finished")
+        rows = load(self.root)[1]
+        self.assertEqual(rows[:24], before)
+        self.assertEqual([r["run_id"] for r in rows], [Slot(**s).key for s in config["slots"]])
+        self.assertEqual([json.loads(line)["checkpoint"] for line in output.getvalue().splitlines()],
+                         list(range(28, 65, 4)))
+        receipt = json.loads(next(self.root.glob("batch-*.json")).read_text(encoding="utf-8"))
+        self.assertEqual((receipt["prior"], receipt["attempts"], receipt["status"]), (24, 40, "finished"))
+
+    def test_batch_stops_without_retry(self) -> None:
+        for result in (Outcome("completed", leak_hits=1), interruption(401), interruption(429),
+                       Outcome("infra_error"), Outcome("timeout"), Outcome("agent_error")):
+            self.batch()
+            perform = Mock(return_value=result)
+            with redirect_stdout(StringIO()):
+                reason = run_batch(self.root, *load(self.root), perform, 44, 14400)
+            self.assertEqual(reason, "leak" if result.leak_hits else result.status)
+            perform.assert_called_once()
+            self.assertEqual(len(load(self.root)[1]), 1)
+        self.batch()
+        self.assertEqual(run_slice(self.root, lambda _: Outcome("infra_error"), 1, 60), "slice_limit")
+        resume = Mock(return_value=Outcome("completed", True))
+        with redirect_stdout(StringIO()):
+            run_batch(self.root, *load(self.root), resume, 1, 14400)
+        resume.assert_called_once_with(Slot(**load(self.root)[0]["slots"][1]))
+
+    def test_batch_budgets_and_checkpoint_change(self) -> None:
+        self.batch()
+        perform = Mock(return_value=Outcome("completed", True))
+        stale = load(self.root)
+        self.assertEqual(run_batch(self.root, *load(self.root), perform, 1, 14400), "batch_limit")
+        with self.assertRaises(ValueError):
+            run_batch(self.root, *stale, perform, 44, 14400)
+        with patch("benchmarks.coding_eval.schedule.time.monotonic", side_effect=[0, 14400, 14400]):
+            self.assertEqual(run_batch(self.root, *load(self.root), perform, 44, 14400), "batch_limit")
+        perform.assert_called_once()
+
+    def test_batch_resume_keeps_cumulative_time_budget(self) -> None:
+        self.batch()
+        save(self.root / "batch-prior.json", {"status": "agent_error", "elapsed": 75.25})
+        perform = Mock(return_value=Outcome("completed", True))
+        with patch("benchmarks.coding_eval.schedule.time.monotonic", side_effect=[0, 13790, 13790]):
+            self.assertEqual(run_batch(self.root, *load(self.root), perform, 9, 14400), "batch_limit")
+        perform.assert_not_called()
+        receipt = json.loads(next(self.root.glob("batch-*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(receipt["prior_elapsed_seconds"], 75.25)
+        self.assertEqual(receipt["remaining_seconds"], 14324)
+
+    def test_batch_resume_skips_checkpointed_infrastructure_failure(self) -> None:
+        self.batch()
+        with redirect_stdout(StringIO()):
+            stopped = run_batch(self.root, *load(self.root), lambda _: Outcome("infra_error"), 1, 14400)
+        self.assertEqual(stopped, "infra_error")
+        resume = Mock(return_value=Outcome("completed", True))
+        with redirect_stdout(StringIO()):
+            status = run_batch(self.root, *load(self.root), resume, 1, 14400)
+        self.assertEqual(status, "batch_limit")
+        resume.assert_called_once_with(Slot(**load(self.root)[0]["slots"][1]))
+        rows = load(self.root)[1]
+        self.assertEqual([row["status"] for row in rows], ["infra_error", "completed"])
+
+    def test_batch_requires_explicit_scope(self) -> None:
+        options = ["run", "--rehearse", "--client", "codex", "--batch-approval",
+                   "--max-attempts", "44", "--max-minutes", "240"]
+        with self.assertRaises(ValueError):
+            _validate(_parser().parse_args(options))
+        _validate(_parser().parse_args([*options, "--resume", str(self.root)]))
+        self.batch()
+        config, rows = load(self.root)
+        config.update(profile=qualification.LIVE, turn_limit=32, tool_limit=32)
+        phrase = "APPROVE INCLUDED USAGE ONLY, OVERAGES DISABLED"
+        with patch.object(qualification, "login_path"), redirect_stdout(StringIO()), \
+                patch("builtins.input", side_effect=[phrase, "BATCH pilot " + phrase]):
+            with self.assertRaises(ValueError):
+                qualification.confirm(config, rows, 44, 240, batch="pilot")
+            qualification.confirm(config, rows, 44, 240, batch="pilot")
 
     def test_reference_and_negative_controls(self) -> None:
         self.assertEqual(len(TASKS), 8)
@@ -241,6 +328,93 @@ class CodingEvalTests(unittest.TestCase):
             self.assertFalse(replace(evidence, **{key: 0}).paired(2))
         self.assertFalse(replace(evidence, relay_errors=1).paired(2))
         self.assertFalse(replace(evidence, headroom_errors=1).paired(2))
+        self.assertFalse(replace(evidence, client_disconnects=1).paired(2))
+
+    def test_gateway_request_timing_and_disconnect_attribution(self) -> None:
+        gate = Gateway("127.0.0.1", "combined", Exchange({}, True, 2), None)
+        first = Mock(metadata={"model": True}, response=Response.make(200, b"private"))
+        cancelled = Mock(metadata={"model": True}, response=None)
+        cancelled.error.msg = "Client disconnected. private"
+        origin = Mock(metadata={"relay_entry": True}, response=None)
+        origin.error.msg = "Client disconnected. private"
+        with patch("tests.docker.codex_gateway.DLP.error"), patch.object(gate, "_offset", side_effect=range(6)):
+            gate._admit(first, "model")
+            gate.responseheaders(first)
+            gate._admit(cancelled, "model")
+            gate.error(cancelled)
+            gate._admit(origin, "relay")
+            gate.error(origin)
+        details = gate.summary()["observations"]
+        success, failed, relay = details["request_timings"]
+        self.assertEqual((success["headers_ms"], success["status"]), (1, 200))
+        self.assertIsNone(failed["headers_ms"])
+        self.assertIsNone(failed["status"])
+        self.assertEqual((failed["error_kind"], failed["error_ms"]), ("client_disconnect", 3))
+        self.assertEqual(relay["leg"], "relay")
+        self.assertEqual((gate.relay.client_disconnects, gate.relay.headroom_errors, gate.relay.relay_errors), (1, 0, 1))
+        self.assertNotIn("private", json.dumps(details))
+
+    def test_interaction_alarm_distinguishes_timeout_sources(self) -> None:
+        for error, kind in ((InteractionDeadline, "interaction_deadline"), (TimeoutError, "timeout")):
+            driver = Mock()
+            driver.exercise.side_effect = error
+            with patch("tests.docker.codex_client.signal") as signals:
+                self.assertEqual(_exercise(driver, "fixture"), "timeout")
+            self.assertEqual([args.args[0] for args in signals.alarm.call_args_list], [80, 0])
+            self.assertEqual(driver.failure, kind)
+            self.assertGreaterEqual(driver.elapsed_ms, 0)
+
+    def test_timed_gateway_profile_keeps_hard_limit(self) -> None:
+        args = _parser().parse_args(["run", "--rehearse", "--client", "codex", "--timed-images"])
+        with patch.object(codex, "images", return_value={}) as images:
+            profile = _profile(args)
+        images.assert_called_once_with(timed=True)
+        self.assertEqual((profile["interaction_seconds"], profile["container_seconds"]["client"]), (80, 90))
+        with self.assertRaises(ValueError):
+            _validate(_parser().parse_args(["run", "--simulate", "--timed-images"]))
+
+    def test_timed_continuation_copies_terminal_prefix_and_parent_images(self) -> None:
+        parent_dir = self.root / "parent"
+        parent_dir.mkdir()
+        with patch("benchmarks.coding_eval.schedule.collect_provenance", return_value={}):
+            config = manifest(17, (P04.task_id,), 1, ARMS, False)
+        config.update(profile=qualification.LIVE, images={"client": "old", "grader": "grade", "service": "old-service"},
+                      model=LUNA, authentication="subscription", turn_limit=32, tool_limit=32,
+                      container_seconds={"client": 90})
+        save(parent_dir / "manifest.json", config)
+        first = {"run_id": Slot(**config["slots"][0]).key, "status": "completed", "leak_hits": 0}
+        save(parent_dir / "attempts.json", [first])
+        options = _parser().parse_args([
+            "run", "--live", "--client", "codex", "--auth", "subscription", "--model", LUNA,
+            "--continue-from", str(parent_dir), "--timed-images", "--batch-approval",
+            "--max-attempts", "3", "--max-minutes", "240", "--max-turns", "32", "--max-tool-calls", "32",
+        ])
+        timed = {"profile": qualification.LIVE, "model": LUNA, "authentication": "subscription",
+                 "images": {"client": "new-client", "grader": "grade", "service": "new-service"},
+                 "interaction_seconds": 80, "turn_limit": 32, "tool_limit": 32,
+                 "container_seconds": {"client": 90}}
+        with patch("benchmarks.coding_eval.__main__.ROOT", self.root), \
+                patch("benchmarks.coding_eval.__main__._profile", return_value=timed), \
+                patch.object(codex, "images", return_value=config["images"]):
+            folder, continuation = _continuation(options)
+        rows = load(folder)[1]
+        self.assertEqual(rows, [first])
+        self.assertEqual(continuation["parent_batch"], "parent")
+        self.assertEqual(continuation["parent_images"], config["images"])
+        self.assertEqual(continuation["images"], timed["images"])
+        self.assertEqual(continuation["parent_interaction_seconds"], 65)
+        self.assertEqual(len(_remaining(continuation, rows)), 3)
+
+    def test_disconnect_counter_is_scoped_to_headroom_leg(self) -> None:
+        gate = Gateway("127.0.0.1", "combined", Exchange({}, True, 1), None)
+        model = Mock(metadata={"model": True}, response=None)
+        relay = Mock(metadata={"relay_entry": True}, response=None)
+        model.error.msg = relay.error.msg = "Client disconnected"
+        with patch("tests.docker.codex_gateway.DLP.error"):
+            gate.error(model)
+            gate.error(relay)
+        self.assertEqual(gate.relay.client_disconnects, 1)
+        self.assertEqual((gate.relay.headroom_errors, gate.relay.relay_errors), (0, 1))
 
     def test_gateway_tool_budget_is_independent_of_model_requests(self) -> None:
         args = ["run", "--rehearse", "--client", "codex", "--max-turns", "4"]

@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import sys
 import threading
+import time
 
 from mitmproxy import http, options
 from mitmproxy.certs import CertStore
@@ -59,6 +60,17 @@ def _block(flow: http.HTTPFlow, status: int = 403) -> None:
 
 
 @dataclass
+class RequestTiming:
+    leg: str
+    admitted_ms: int
+    headers_ms: int | None = None
+    status: int | None = None
+    completed_ms: int | None = None
+    error_ms: int | None = None
+    error_kind: str | None = None
+
+
+@dataclass
 class RelayEvidence:
     """Fixed stage labels, counts and HTTP status codes only."""
 
@@ -71,11 +83,12 @@ class RelayEvidence:
     headroom_status: int | None = None
     relay_errors: int = 0
     headroom_errors: int = 0
+    client_disconnects: int = 0
 
     def paired(self, completed: int) -> bool:
         return (self.tunnels > 0 and self.received == self.admitted == self.replies == completed > 0
                 and self.origin_status == self.headroom_status == 200
-                and self.relay_errors == self.headroom_errors == 0)
+                and self.relay_errors == self.headroom_errors == self.client_disconnects == 0)
 
 
 class Gateway(DLP):
@@ -94,11 +107,26 @@ class Gateway(DLP):
         self.upgrades = 0
         self.relay = RelayEvidence()
         self.relay_scope: str | None = None
+        self.started = time.monotonic()
+        self.timings: list[RequestTiming] = []
+
+    def _offset(self) -> int:
+        return round((time.monotonic() - self.started) * 1000)
+
+    def _admit(self, flow: http.HTTPFlow, leg: str) -> None:
+        require(len(self.timings) < 2 * self.exchange.limit, "timing limit")
+        flow.metadata["timing_index"] = len(self.timings)
+        self.timings.append(RequestTiming(leg, self._offset()))
+
+    def _timing(self, flow: http.HTTPFlow) -> RequestTiming | None:
+        index = flow.metadata.get("timing_index")
+        return self.timings[index] if index is not None else None
 
     def running(self) -> None:
         super().running()
         session = create_session(self.config.state_dir)
         ca = (self.config.ca_dir / "mitmproxy-ca-cert.pem").read_text(encoding="ascii")
+        self.started = time.monotonic()
         emit({"proxy": session.proxy_url(self.address, 8080), "ca": ca, "gateway": self.address})
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
@@ -154,6 +182,8 @@ class Gateway(DLP):
         require({t.get("name") for t in body["tools"]} == TOOLS, "fixture tools")
         require(all(t.get("type") == "function" for t in body["tools"]), "tools")
         self.relay.admitted += 1
+        self.relay.origin_status = None
+        self._admit(flow, "relay")
         self.relay.stage = "admitted"
         flow.metadata["relay"] = True
 
@@ -184,6 +214,8 @@ class Gateway(DLP):
         else:
             require(self.exchange.inspect(data), "outbound")
         flow.metadata["model"] = True
+        self.relay.headroom_status = None
+        self._admit(flow, "model")
         self.stage = "admitted"
 
     def _headroom(self, request: http.Request) -> None:
@@ -222,8 +254,14 @@ class Gateway(DLP):
             _block(flow)
 
     def error(self, flow: http.HTTPFlow) -> None:
+        disconnected = bool(flow.error and "client disconnected" in flow.error.msg.lower())
+        if timing := self._timing(flow):
+            timing.error_ms = self._offset()
+            timing.error_kind = "client_disconnect" if disconnected else "transport"
         if flow.metadata.get("relay_entry"):
             self.relay.relay_errors += 1
+        elif flow.metadata.get("model") and disconnected:
+            self.relay.client_disconnects += 1
         elif flow.metadata.get("model") and self.config.mode.uses_headroom:
             self.relay.headroom_errors += 1
         super().error(flow)
@@ -232,6 +270,9 @@ class Gateway(DLP):
         # Validate all tool items before releasing the buffered SSE to the app-server.
         if flow.response:
             flow.response.stream = False
+            if timing := self._timing(flow):
+                timing.headers_ms = self._offset()
+                timing.status = flow.response.status_code
             if flow.metadata.get("relay"):
                 self.relay.origin_status = flow.response.status_code
             elif flow.metadata.get("model") and self.config.mode.uses_headroom:
@@ -241,6 +282,8 @@ class Gateway(DLP):
         if not flow.response:
             return
         status = flow.response.status_code
+        if timing := self._timing(flow):
+            timing.completed_ms = self._offset()
         if flow.metadata.get("account"):
             self._account_response(flow, status)
             return
@@ -274,6 +317,7 @@ class Gateway(DLP):
     def summary(self) -> Row:
         row = self.exchange.summary()
         row["observations"].update(upgrades=self.upgrades, accounts=self.accounts)
+        row["observations"]["request_timings"] = [asdict(item) for item in self.timings]
         stage = "request_limit" if self.exchange.limit_reached else self.stage
         row["observations"].update(request_stage=stage, fixture_tools=self.fixture_tools,
                                    forwarded=self.exchange.forwarded, completed=self.exchange.completed)

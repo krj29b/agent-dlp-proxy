@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+from contextlib import suppress
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 from typing import IO, Any
 
 from tests.docker.coding_guard import check_proxy, isolated, require
@@ -17,6 +19,7 @@ DIGEST = "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316"
 WORK = Path("/work/repo")
 HOME = Path("/work/home")
 LUNA = "gpt-5.6-luna"
+INTERACTION_SECONDS = 80
 CONFIG = """model_provider="fixture"
 model="gpt-5.4"
 approval_policy="never"
@@ -192,6 +195,9 @@ class Adapter:
         self.usage_updates = 0
         self.turns = 0
         self.retry_notices = 0
+        self.started = time.monotonic()
+        self.turn_start_ms: int | None = None
+        self.elapsed_ms = 0
 
     def send(self, **packet: Any) -> None:
         self.sink.write(json.dumps(packet).encode() + b"\n")
@@ -281,6 +287,8 @@ class Adapter:
             require(session.get("model") == LUNA, "model mismatch")
         prompts = (prompt,) if self.dynamic else (prompt, "Confirm completion.")
         for index, text in enumerate(prompts):
+            if not self.turns:
+                self.turn_start_ms = round((time.monotonic() - self.started) * 1000)
             self.turns += 1
             self.call(index + 3, "turn/start", threadId=self.thread, input=[{"type": "text", "text": text}])
             completed = self.receive("turn/completed")
@@ -297,8 +305,12 @@ class Adapter:
             ], "tool sequence")
 
 
+class InteractionDeadline(TimeoutError):
+    """The cumulative interaction alarm expired inside the client container."""
+
+
 def _deadline(_signal: int, _frame: object) -> None:
-    raise TimeoutError
+    raise InteractionDeadline
 
 
 def _exercise(driver: Adapter, prompt: str) -> str:
@@ -306,9 +318,13 @@ def _exercise(driver: Adapter, prompt: str) -> str:
     if alarm is None:
         raise RuntimeError("Linux alarm unavailable")
     signal.signal(getattr(signal, "SIGALRM", 0), _deadline)
-    alarm(65)
+    driver.started = time.monotonic()
+    alarm(INTERACTION_SECONDS)
     try:
         driver.exercise(prompt)
+    except InteractionDeadline:
+        driver.failure = "interaction_deadline"
+        return "timeout"
     except TimeoutError:
         driver.failure = "timeout"
         return "timeout"
@@ -317,7 +333,25 @@ def _exercise(driver: Adapter, prompt: str) -> str:
         return "agent_error"
     finally:
         alarm(0)
+        driver.elapsed_ms = round((time.monotonic() - driver.started) * 1000)
     return "completed"
+
+
+def _close_server(proc: subprocess.Popen[bytes]) -> None:
+    """Bound shutdown so a deadline can still return the partial workspace."""
+    if proc.stdin is not None:
+        with suppress(OSError):
+            proc.stdin.close()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        with suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 def main() -> None:
@@ -339,8 +373,7 @@ def main() -> None:
         try:
             status = _exercise(driver, config["prompt"])
         finally:
-            proc.stdin.close()
-            proc.wait(timeout=8)
+            _close_server(proc)
         if proc.returncode and status == "completed":
             driver.failure = "client_exit"
             status = "agent_error"
@@ -351,6 +384,8 @@ def main() -> None:
             "tools": driver.tools,
             "tool_attempts": driver.tool_attempts,
             "client_failure": driver.failure,
+            "interaction_ms": driver.elapsed_ms,
+            "turn_start_ms": driver.turn_start_ms,
             "usage_updates": driver.usage_updates,
             "turns": driver.turns,
             "retry_notices": driver.retry_notices,

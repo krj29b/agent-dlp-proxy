@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import time
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from agent_dlp.stack.report import collect_provenance
 from .tasks import TASKS
 
 ARMS = ("control", "dlp-only", "compression-only", "combined")
+TERMINAL = {"completed", "timeout", "agent_error", "infra_error", "quota_paused"}
 type Status = Literal["started", "completed", "infra_error", "timeout", "agent_error", "quota_paused"]
 type Row = dict[str, Any]
 
@@ -101,7 +103,7 @@ def _attempt(path: Path, rows: list[Row], slot: Slot, attempt: int, run: Callabl
         outcome = run(slot)
     except TimeoutError:
         outcome = Outcome("timeout")
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
         outcome = Outcome("infra_error")
     row.update(asdict(outcome), wall_seconds=round(time.monotonic() - started, 3))
     save(path, rows)
@@ -118,6 +120,83 @@ def _pause(result: Outcome, live: bool) -> str | None:
     if result.status == "quota_paused" or (live and result.status != "completed"):
         return result.status
     return None
+
+
+def _remaining(config: Row, rows: list[Row]) -> list[Slot]:
+    validate(config)
+    slots = [Slot(**item) for item in config["slots"]]
+    if len({s.key for s in slots}) != len(slots) or len(rows) > len(slots):
+        raise ValueError("invalid batch schedule")
+    for index, row in enumerate(rows):
+        if row["run_id"] != slots[index].key or row["status"] not in TERMINAL:
+            raise ValueError("batch requires an uninterrupted terminal prefix")
+    return slots[len(rows):]
+
+
+def _progress(rows: list[Row], start: int, total: int) -> None:
+    block = rows[max(start, len(rows) - 4):]
+    print(json.dumps({"attempts": len(rows) - start, "checkpoint": len(rows), "planned": total,
+                      "recent": [{"slot": r["run_id"], "status": r["status"], "passed": r["task_pass"],
+                                  "leaks": r["leak_hits"]} for r in block]}), flush=True)
+
+
+def _serial(folder: Path, slots: list[Slot], rows: list[Row], run: Callable[[Slot], Outcome],
+            limit: int, deadline: float) -> str:
+    start = len(rows)
+    total = start + len(slots)
+    for index, slot in enumerate(slots):
+        if index >= limit or time.monotonic() >= deadline:
+            return "batch_limit"
+        result = _attempt(folder / "attempts.json", rows, slot, 1, run)
+        reason = _pause(result, live=True)
+        if (index + 1) % 4 == 0 or reason or len(rows) == total:
+            _progress(rows, start, total)
+        if reason:
+            return reason
+    return "finished"
+
+
+def _prior_batch_elapsed(folder: Path) -> float:
+    elapsed = 0.0
+    for path in folder.glob("batch-*.json"):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if "elapsed" in record:
+            elapsed += max(0.0, float(record["elapsed"]))
+        elif record.get("status") == "started":
+            started = datetime.fromisoformat(record["started"])
+            elapsed += max(0.0, (datetime.now(UTC) - started).total_seconds())
+    return elapsed
+
+
+def run_batch(folder: Path, config: Row, rows: list[Row], run: Callable[[Slot], Outcome],
+              limit: int, seconds: int) -> str:
+    """Spend one approval once. Never infer permission from a previous receipt."""
+    if any(row.get("leak_hits") for row in rows):
+        return "leak"
+    slots = _remaining(config, rows)
+    lock = folder / ".batch-active"
+    lock.mkdir()
+    try:
+        if load(folder) != (config, rows):
+            raise ValueError("batch changed during confirmation")
+        prior_elapsed = _prior_batch_elapsed(folder)
+        remaining_seconds = max(0, seconds - int(prior_elapsed + 0.999))
+        started = time.monotonic()
+        receipt = folder / f"batch-{time.time_ns()}.json"
+        record: Row = {"batch": folder.name, "profile": config["profile"], "started": datetime.now(UTC).isoformat(),
+                       "prior": len(rows), "max_attempts": limit, "seconds": seconds,
+                       "prior_elapsed_seconds": round(prior_elapsed, 3), "remaining_seconds": remaining_seconds,
+                       "status": "started",
+                       "images": config.get("images", {}), "parent_batch": config.get("parent_batch"),
+                       "interaction_seconds": config.get("interaction_seconds")}
+        save(receipt, record)
+        # Include the isolated gateway, client, grader and network teardown in one budget.
+        status = _serial(folder, slots, rows, run, limit, started + remaining_seconds - 540)
+        record.update(status=status, attempts=len(rows) - record["prior"], elapsed=time.monotonic() - started)
+        save(receipt, record)
+        return status
+    finally:
+        lock.rmdir()
 
 
 def run_slice(folder: Path, run: Callable[[Slot], Outcome], limit: int, seconds: int) -> str:

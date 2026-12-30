@@ -35,10 +35,11 @@ def docker() -> str:
     return binary
 
 
-def images() -> dict[str, str]:
+def images(*, timed: bool = False) -> dict[str, str]:
     result = {}
     for role in ("client", "grader", "service"):
-        cmd = [docker(), "image", "inspect", f"agent-dlp-eval:{role}", "--format", "{{.Id}}"]
+        tag = f"timed-{role}" if timed and role != "grader" else role
+        cmd = [docker(), "image", "inspect", f"agent-dlp-eval:{tag}", "--format", "{{.Id}}"]
         proc = subprocess.run(cmd, capture_output=True, timeout=15)  # noqa: S603
         digest = proc.stdout.decode().strip()
         if proc.returncode or not re.fullmatch("sha256:[a-f0-9]{64}", digest):
@@ -47,10 +48,10 @@ def images() -> dict[str, str]:
     return result
 
 
-def profile() -> Row:
+def profile(*, timed: bool = False) -> Row:
     return {
         "profile": "codex-loopback",
-        "images": images(),
+        "images": images(timed=timed),
         "client": "codex-cli 0.179.0",
         "model": MODEL,
         "route": PATH,
@@ -152,14 +153,16 @@ def _missing_workspace(client: Row, summary: Row) -> Outcome:
 def observations(client: Row, summary: Row) -> Row:
     details = dict(summary["observations"])
     counters = {"tools": "tool_calls", "tool_attempts": "tool_attempts", "retry_notices": "retry_notices",
-                "usage_updates": "usage_updates", "tokens": "client_tokens"}
+                "usage_updates": "usage_updates", "tokens": "client_tokens",
+                "interaction_ms": "interaction_ms", "turn_start_ms": "turn_start_ms"}
     for key, label in counters.items():
         value = client.get(key)
         if type(value) is int and value >= 0:
             details[label] = value
     failure = client.get("client_failure")
     if failure in ("tool_thread", "tool_limit", "tool_rejected", "tool_reply", "invalid_usage", "client_error",
-                   "client_closed", "turn_failed", "missing_answer", "timeout", "protocol_error", "client_exit"):
+                   "client_closed", "turn_failed", "missing_answer", "timeout", "interaction_deadline",
+                   "protocol_error", "client_exit"):
         details["client_failure"] = failure
     return details
 
