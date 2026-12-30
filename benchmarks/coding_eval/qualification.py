@@ -37,7 +37,7 @@ def validate_options(args: Namespace) -> None:
         raise ValueError("invalid slice budget")
 
 
-def confirm(config: Row, rows: list[Row], attempts: int, minutes: int) -> None:
+def confirm(config: Row, rows: list[Row], attempts: int, minutes: int, *, batch: str | None = None) -> None:
     validate(config)
     if config["profile"] != LIVE or any(row.get("leak_hits") for row in rows):
         raise ValueError("unsafe slice")
@@ -46,11 +46,21 @@ def confirm(config: Row, rows: list[Row], attempts: int, minutes: int) -> None:
     print(f"ChatGPT subscription {LUNA}. Completed {len(complete)}/{len(config['slots'])}. "
           f"Up to {attempts} attempts, {config['turn_limit']} model requests and "
           f"{config['tool_limit']} fixture calls per task, {minutes} minutes.")
+    if "interaction_seconds" in config:
+        print(f"Client interaction deadline {config['interaction_seconds']} seconds. "
+              f"Container cap {config['container_seconds']['client']} seconds.")
+    if config.get("parent_batch"):
+        print(f"Continuation of {config['parent_batch']}, inheriting {config['inherited_attempts']} attempts. "
+              f"Parent client and service images are recorded separately.")
     print("Shared subscription usage. One read-only auth.json mount per client. "
           "Control and compression-only send clear synthetic fixture values.")
     print("Tasks", list(config["tasks"]), "Arms", config["arms"])
     expected = "APPROVE INCLUDED USAGE ONLY, OVERAGES DISABLED"
-    if input(f"Confirm this slice by typing {expected}\n") != expected:
+    if batch:
+        print(f"Batch {batch}: one serial pass, no retries. Progress every four attempts. "
+              "Safety stops and budget expiry end this approval.")
+        expected = f"BATCH {batch} {expected}"
+    if input(f"Confirm by typing {expected}\n") != expected:
         raise ValueError("slice declined")
 
 
@@ -79,12 +89,14 @@ def login_path() -> Path:
     return path
 
 
-def profile(live: bool, limit: int, tool_limit: int) -> Row:
+def profile(live: bool, limit: int, tool_limit: int, *, timed: bool = False) -> Row:
     if not 1 <= limit <= 32:
         raise ValueError("expected 1 to 32 model requests per task")
     if not 1 <= tool_limit <= 32:
         raise ValueError("expected 1 to 32 fixture calls per task")
-    result = codex.profile()
+    result = codex.profile(timed=timed)
+    if timed:
+        result.update(interaction_seconds=80)
     result.update(profile=LIVE if live else REHEARSAL, turn_limit=limit, tool_limit=tool_limit, model=LUNA)
     if live:
         result.update(authentication="subscription")

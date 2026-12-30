@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import asdict
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 import uuid
@@ -9,7 +10,7 @@ import uuid
 from .grading import verify
 from . import codex, qualification
 from .report import report
-from .schedule import ARMS, Outcome, Row, Slot, load, manifest, run_slice, save
+from .schedule import ARMS, Outcome, Row, Slot, _remaining, load, manifest, run_batch, run_slice, save
 from .tasks import TASKS
 from .tasks.credentials import P04
 
@@ -48,6 +49,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--max-attempts", type=_positive)
     run.add_argument("--max-minutes", type=_positive)
     run.add_argument("--resume", type=Path)
+    run.add_argument("--continue-from", type=Path, help="copy the terminal prefix into a new image-versioned batch")
+    run.add_argument("--batch-approval", action="store_true", help="one bounded serial pass over untouched slots")
+    run.add_argument("--timed-images", action="store_true", help="select separate timed client and gateway tags")
     actions.add_parser("report").add_argument("folder", type=Path)
     return parser
 
@@ -99,16 +103,49 @@ def _resume(args: argparse.Namespace) -> tuple[Path, Row]:
 
 def _profile(args: argparse.Namespace) -> Row:
     if args.live or args.rehearse:
-        return qualification.profile(args.live, args.max_turns or 32, args.max_tool_calls or 32)
+        return qualification.profile(args.live, args.max_turns or 32, args.max_tool_calls or 32, timed=args.timed_images)
     return codex.profile() if args.client == "codex" else {}
 
 
-def _validate_gateway(args: argparse.Namespace) -> None:
-    gateway = args.live or args.rehearse
+def _validate_batch(args: argparse.Namespace) -> None:
+    _validate_batch_scope(args)
+    if (args.max_minutes or 0) <= 9:
+        raise ValueError("batch approval requires a gateway batch, attempt cap and at least ten minutes")
+    _validate_batch_continuation(args)
+
+
+def _validate_batch_scope(args: argparse.Namespace) -> None:
+    if not (args.live or args.rehearse):
+        raise ValueError("batch approval requires a gateway batch, attempt cap and at least ten minutes")
+    if not (args.resume or args.continue_from) or not args.max_attempts:
+        raise ValueError("batch approval requires a gateway batch, attempt cap and at least ten minutes")
+
+
+def _validate_batch_continuation(args: argparse.Namespace) -> None:
+    if args.continue_from and (args.resume or not args.timed_images):
+        raise ValueError("new image continuation requires timed images and cannot also resume")
+
+
+def _validate_continuation(args: argparse.Namespace, gateway: bool) -> None:
+    if args.continue_from and not args.batch_approval:
+        raise ValueError("versioned continuation requires one bounded batch invocation")
+    if args.timed_images and not gateway:
+        raise ValueError("timed images require a Codex gateway")
+
+
+def _validate_gateway_client(args: argparse.Namespace, gateway: bool) -> None:
     if gateway and args.client != "codex":
         raise ValueError("gateway requires --client codex")
     if args.max_tool_calls and (not gateway or args.max_tool_calls > 32):
         raise ValueError("expected 1 to 32 fixture calls in live or rehearsal mode")
+
+
+def _validate_gateway(args: argparse.Namespace) -> None:
+    gateway = args.live or args.rehearse
+    _validate_continuation(args, gateway)
+    if args.batch_approval:
+        _validate_batch(args)
+    _validate_gateway_client(args, gateway)
 
 
 def _validate(args: argparse.Namespace) -> None:
@@ -123,8 +160,11 @@ def _validate(args: argparse.Namespace) -> None:
 
 def _run(args: argparse.Namespace) -> int:
     _validate(args)
-    folder, config = _resume(args) if args.resume else _new(args)
+    folder, config = (_continuation(args) if args.continue_from else
+                      _resume(args) if args.resume else _new(args))
     print(folder, flush=True)
+    if args.batch_approval:
+        return _batch(args, folder, config)
 
     if args.live:
         qualification.confirm(config, load(folder)[1], args.max_attempts, args.max_minutes)
@@ -139,6 +179,43 @@ def _run(args: argparse.Namespace) -> int:
         return _scripted(slot, config["seed"])
 
     status = run_slice(folder, perform, args.max_attempts or 64, (args.max_minutes or 30) * 60)
+    return _finish(folder, status)
+
+
+def _continuation(args: argparse.Namespace) -> tuple[Path, Row]:
+    source = args.continue_from.resolve()
+    if source.parent != ROOT.resolve() or any(v is not None for v in (args.task, args.seed, args.arm, args.repeats)):
+        raise ValueError("continuation requires a local parent batch and its original schedule")
+    parent, rows = load(source)
+    if parent["profile"] != qualification.LIVE or any(row.get("leak_hits") for row in rows):
+        raise ValueError("unsafe parent batch")
+    if parent["images"] != codex.images():
+        raise ValueError("parent images are missing or changed")
+    pending = _remaining(parent, rows)
+    if not pending:
+        raise ValueError("parent batch has no untouched slots")
+    config = dict(parent)
+    config.update(_profile(args), parent_batch=source.name, parent_images=parent["images"],
+                  parent_interaction_seconds=parent.get("interaction_seconds", 65), inherited_attempts=len(rows),
+                  continuation_started=datetime.now(UTC).isoformat(),
+                  git_dirty=True)
+    folder = ROOT / uuid.uuid4().hex
+    folder.mkdir(parents=True)
+    save(folder / "manifest.json", config)
+    save(folder / "attempts.json", rows)
+    return folder, config
+
+
+def _batch(args: argparse.Namespace, folder: Path, config: Row) -> int:
+    rows = load(folder)[1]
+    if args.live:
+        qualification.confirm(config, rows, args.max_attempts, args.max_minutes, batch=folder.name)
+    status = run_batch(folder, config, rows, lambda slot: qualification.evaluate(slot, config),
+                       args.max_attempts, args.max_minutes * 60)
+    return _finish(folder, status)
+
+
+def _finish(folder: Path, status: str) -> int:
     summary = report(*load(folder))
     print(json.dumps({"stop": status, **summary}, indent=2))
     if status != "finished":
