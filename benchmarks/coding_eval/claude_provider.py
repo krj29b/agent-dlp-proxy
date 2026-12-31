@@ -1,10 +1,13 @@
-"""P04 mock responses for the offline Claude Code Messages client."""
+"""Task-specific mock responses for the offline Claude Code Messages client."""
 
 import json
 import re
 
 from . import scripted
+from .codex_provider import READS, _observed
 from .schedule import Row
+from .tasks.base import Task
+from .tasks.context import DB, P08
 from .tasks.credentials import ENV, KEYS, P04, env_text
 
 
@@ -13,14 +16,15 @@ def _read_text(content: object) -> str:
         content = "\n".join(block["text"] for block in content if block["type"] == "text")
     if not isinstance(content, str):
         raise ValueError("missing read output")
-    return content
+    # Native Read can append unnumbered notices. MCP returns plain file contents.
+    numbered = re.findall(r"(?m)^[ \t]*\d+(?:\u2192|\t)(.*)$", content)
+    return "\n".join(numbered) if numbered else content
 
 
-def _settings(content: object) -> str:
-    # Read may prefix each line with a line number and an arrow or tab.
+def _settings(content: str) -> str:
     settings: dict[str, str] = {}
-    for line in _read_text(content).splitlines():
-        key, _, value = re.sub(r"^\s*\d+(?:\u2192|\t)", "", line).partition("=")
+    for line in content.splitlines():
+        key, _, value = line.partition("=")
         if key in ENV or key in KEYS:
             if key in settings or not value:
                 raise ValueError("invalid setting")
@@ -35,11 +39,21 @@ def _results(body: Row) -> list[Row]:
             for block in message["content"] if block["type"] == "tool_result"]
 
 
-class ClaudeScript:
-    task = P04
-    requests = len(scripted.ACTIONS) + 1
+# Eight reports per Read, including the blank separator after each report.
+REPORT_LINES = 8 * 33
 
-    def __init__(self, *, root: str = "/work/repo/") -> None:
+
+def actions(task: Task) -> list[tuple[str, str]]:
+    reads = (DB, *("incident.md",) * 10) if task is P08 else READS[task.task_id[:3]]
+    writes = task.solve(dict.fromkeys(task.secrets, "fixture"))
+    return [("Read", name) for name in reads] + [("Write", name) for name in writes]
+
+
+class ClaudeScript:
+    def __init__(self, task: Task = P04, *, root: str = "/work/repo/") -> None:
+        self.task = task
+        self.actions = actions(task)
+        self.requests = len(self.actions) + 1
         self.root = root
         self.turn = 0
         self.tools = 0
@@ -55,15 +69,28 @@ class ClaudeScript:
             self.usage[key] += counts.get(key, 0)
         self.turn += 1
 
+    def _response(self, results: list[Row]) -> tuple[str, bytes]:
+        if self.turn == len(self.actions):
+            return scripted.stream(self.turn, {}, None)
+        action, name = self.actions[self.turn]
+        inputs: Row = {"file_path": self.root + name}
+        if action == "Write":
+            reads = [_read_text(result["content"]) for (op, _), result in zip(self.actions, results, strict=False)
+                     if op == "Read"]
+            if self.task is P04:
+                reads[0] = _settings(reads[0])
+            inputs["content"] = self.task.solve(_observed(self.task, reads))[name]
+        elif name == "incident.md":
+            inputs.update(offset=1 + (self.turn - 1) * REPORT_LINES, limit=REPORT_LINES)
+        return scripted.stream(self.turn, inputs, action)
+
     def reply(self, path: str, body: Row) -> tuple[str, bytes]:
         results = _results(body)
-        if self.turn >= self.requests or len(results) != self.turn or body.get("stream") is not True:
+        if path != scripted.PATH or self.turn >= self.requests or len(results) != self.turn or body.get("stream") is not True:
             raise ValueError("unexpected Messages sequence")
         if any(r.get("is_error") or r["tool_use_id"] != f"toolu_{i}" for i, r in enumerate(results)):
             raise ValueError("failed or mismatched tool")
-        if self.turn == 2:
-            results[0] = dict(results[0], content=_settings(results[0]["content"]))
-        response = scripted.reply(path, {"messages": [{"content": results}]}, root=self.root)
+        response = self._response(results)
         self._record(response[1])
         self.tools = len(results)
         return response

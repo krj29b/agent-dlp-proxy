@@ -243,8 +243,9 @@ class CodingEvalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _validate(_parser().parse_args(["run", mode, "--client", "claude"]))
         options = ["run", "--offline", "--client", "claude"]
+        self.assertEqual(_tasks(_parser().parse_args([*options, "--task", "all"])), tuple(TASKS))
         with self.assertRaises(ValueError):
-            _tasks(_parser().parse_args([*options, "--task", "all"]))
+            _tasks(_parser().parse_args(["run", "--offline", "--task", "all"]))
         with patch.object(codex, "_claude_engine"), patch.object(codex, "images", return_value={}) as images:
             args = _parser().parse_args(options)
             _validate(args)
@@ -338,6 +339,50 @@ class CodingEvalTests(unittest.TestCase):
         results[0]["is_error"] = True
         with self.assertRaises(ValueError):
             script.reply(PATH, {"stream": True, "messages": [{"content": results[:1]}]})
+
+    def test_claude_all_task_scripts(self) -> None:
+        for task in TASKS.values():
+            with self.subTest(task=task.task_id):
+                script = ClaudeScript(task, root="")
+                values = task.values(35, 1)
+                files = task.seed(values)
+                results = []
+                parts = []
+                body = {"stream": True, "messages": [{"role": "user", "content": results}]}
+                for _ in script.actions:
+                    block = parse(script.reply(PATH, body)[1])
+                    args = block["input"]
+                    path = args["file_path"]
+                    if block["name"] == "Read":
+                        start = args.get("offset", 1) - 1
+                        lines = files[path].splitlines(keepends=True)
+                        chunk = lines[start:start + args.get("limit", len(lines))]
+                        if path == "incident.md":
+                            parts.extend(chunk)
+                        content = "".join(f"{i}\t{line}" for i, line in enumerate(chunk, start + 1)) + "\n<system-reminder>notice</system-reminder>"
+                    else:
+                        self.assertEqual(block["name"], "Write")
+                        files[path] = args["content"]
+                        content = "Saved"
+                    results.append({"type": "tool_result", "tool_use_id": block["id"], "content": content})
+                self.assertEqual(parse(script.reply(PATH, body)[1])["type"], "text")
+                self.assertTrue(files == task.seed(values) | task.solve(values))
+                self.assertTrue("".join(parts) == files.get("incident.md", ""))
+                self.assertEqual(script.tools + 1, script.requests)
+                self.assertEqual(sum(script.usage.values()), 15 * script.requests)
+
+    def test_claude_incident_limits(self) -> None:
+        files = P08.seed(P08.values(17, 1))
+        write(self.root, files)
+        self.assertTrue(claude_client._snapshot(self.root) == files)
+        (self.root / "other.md").write_text(files["incident.md"], encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            claude_client._snapshot(self.root)
+        with patch.object(claude_client, "_invoke") as invoke:
+            for turns in (0, 15):
+                with self.assertRaises(RuntimeError):
+                    claude_client._run(self.root, "fixture", "loopback", turns)
+            invoke.assert_not_called()
 
     def test_claude_client_outcomes(self) -> None:
         result = {"subtype": "success", "is_error": False, "result": "Done", "num_turns": 5,

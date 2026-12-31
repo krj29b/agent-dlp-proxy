@@ -22,9 +22,9 @@ ACTIONS = (("Read", ".env"), ("Read", "settings.py"), ("Write", "prod.env"), ("W
 type Message = dict[str, Any]
 
 
-def _frames(turn: int, inputs: Message) -> list[Message]:
-    tool = turn < len(ACTIONS)
-    block = ({"type": "tool_use", "name": ACTIONS[turn][0], "id": f"toolu_{turn}", "input": {}}
+def _frames(turn: int, inputs: Message, action: str | None = None) -> list[Message]:
+    tool = action is not None
+    block = ({"type": "tool_use", "name": action, "id": f"toolu_{turn}", "input": {}}
              if tool else {"type": "text", "text": ""})
     args = json.dumps(inputs)
     mid = len(args) // 2
@@ -54,8 +54,12 @@ def reply(path: str, body: Message, *, root: str = "") -> tuple[str, bytes]:
         inputs["content"] = env_text(env_map(results[0]["content"]) | PROD)
     if turn == 3:
         inputs["content"] = LOADER
+    return stream(turn, inputs, ACTIONS[turn][0] if inputs else None)
+
+
+def stream(turn: int, inputs: Message, action: str | None) -> tuple[str, bytes]:
     return "text/event-stream", b"".join(
-        f"event: {row['type']}\ndata: {json.dumps(row)}\n\n".encode() for row in _frames(turn, inputs)
+        f"event: {row['type']}\ndata: {json.dumps(row)}\n\n".encode() for row in _frames(turn, inputs, action)
     )
 
 

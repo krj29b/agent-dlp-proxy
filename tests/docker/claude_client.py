@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from tests.docker.coding_guard import check_proxy, isolated, require
-from tests.docker.coding_workspace import validate
+from tests.docker.coding_workspace import MAX_FILE, MAX_INCIDENT, validate
 
 CLI = "/usr/local/bin/claude"
 FIXTURE = "integration-fixture"
@@ -20,7 +20,7 @@ def _snapshot(root: Path) -> dict[str, str]:
     for path in root.rglob("*"):
         require(not path.is_symlink(), "unexpected link")
         if not path.is_dir():
-            require(path.is_file() and path.stat().st_size <= 32768, "invalid file")
+            require(path.is_file() and path.stat().st_size <= (MAX_INCIDENT if path == root / "incident.md" else MAX_FILE), "invalid file")
             files[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8")
     validate(files)
     return files
@@ -101,14 +101,15 @@ def _preflight(root: Path, proxy: str) -> dict[str, Any]:
     return {"method": "claude.ai", "usage": result["usage"]}
 
 
-def _run(root: Path, prompt: str, proxy: str) -> dict[str, Any]:
+def _run(root: Path, prompt: str, proxy: str, turns: int = 5) -> dict[str, Any]:
+    require(1 <= turns <= 14, "invalid turn limit")
     env = _environment(proxy) | {"ANTHROPIC_API_KEY": FIXTURE}
     options = ["-p", prompt, "--output-format", "json", "--no-session-persistence",
                "--model", "claude-sonnet-4-5", "--permission-mode", "acceptEdits",
-               "--tools", "Read,Write", "--allowedTools", "Read,Write", "--max-turns", "5"]
+               "--tools", "Read,Write", "--allowedTools", "Read,Write", "--max-turns", str(turns)]
     try:
         _version(root, env)
-        return _result(_invoke(options, root, env, 75))
+        return _result(_invoke(options, root, env, 75), turns=turns)
     except subprocess.TimeoutExpired:
         return {"status": "timeout", "turns": 0}
     except (subprocess.CalledProcessError, KeyError, ValueError, RuntimeError, TypeError):
@@ -134,7 +135,7 @@ def main() -> None:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value, encoding="utf-8")
-    result = _run(root, config["prompt"], config["proxy"])
+    result = _run(root, config["prompt"], config["proxy"], len(config["steps"]) + 1)
     json.dump(dict(result, files=_snapshot(root)), sys.stdout)
 
 
