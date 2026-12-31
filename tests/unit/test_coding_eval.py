@@ -78,6 +78,39 @@ class CodingEvalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run(self.root, Mock(live=True, confirm_included_only=approved, max_turns=limit))
 
+    def test_claude_clear_requires_separate_approval(self) -> None:
+        from benchmarks.coding_eval.claude_task import run
+
+        for arm, live, clear in (("control", True, False), ("compression-only", True, False),
+                                 ("combined", True, True), ("control", False, True)):
+            with self.assertRaises(ValueError):
+                run(self.root, Mock(live=live, confirm_included_only=live, confirm_clear_synthetic=clear,
+                                    arm=arm, max_turns=6))
+
+    def test_claude_clear_observation_points(self) -> None:
+        from benchmarks.coding_eval.claude_task import _checks
+        from tests.docker.coding_mcp import Fixture
+
+        for arm in ("control", "compression-only"):
+            fixture = Fixture(arm)
+            raw = fixture.workspace.files[".env"].encode()
+            fixture.inspect(raw)
+            fixture.inspect(raw, {})
+            relay = int(arm == "compression-only")
+            service = {"arm": arm, "requests": 1, "attempts": 1, "completed": 1, "authenticated": True, "stream": True,
+                           "tools": 4, "tool_error": False, "exposed": len(fixture.exposed), "masked": len(fixture.masked),
+                           "hits": fixture.hits, "post_mask": fixture.post_mask, "upstream": fixture.upstream,
+                           "relay": relay, "relay_completed": relay}
+            client = {"method": "claude.ai"}
+            if relay:
+                self.assertFalse(_checks(client, service, 6, arm)["visibility"])
+                fixture.inspect(raw, {}, relay=True)
+            self.assertTrue(all(_checks(client, service, 6, arm).values()))
+            service["relay_completed"] = 1 - relay
+            self.assertFalse(_checks(client, service, 6, arm)["routing"])
+            fixture.upstream[next(iter(fixture.values))] = 0
+            self.assertFalse(_checks(client, service, 6, arm)["visibility"])
+
     def test_claude_gateway_limits(self) -> None:
         from tests.docker.claude_gateway import HOST, SMOKE_MODEL, _authorized, _usage
         from tests.docker.coding_service import _smoke_reply
