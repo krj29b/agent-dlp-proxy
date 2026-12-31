@@ -103,10 +103,12 @@ class CodingEvalTests(unittest.TestCase):
         network.assert_not_called()
 
     def test_subscription_login_scope_and_expiry(self) -> None:
-        folder = self.root / ".claude"
+        # Windows runners can supply a short temp path. The login check requires a canonical home.
+        home = self.root.resolve()
+        folder = home / ".claude"
         folder.mkdir()
         path = folder / ".credentials.json"
-        with patch.object(Path, "home", return_value=self.root), patch.object(codex.time, "time", return_value=1000):
+        with patch.object(Path, "home", return_value=home), patch.object(codex.time, "time", return_value=1000):
             for invalid in ({"expiresAt": 1400000}, {"claudeAiOauth": {"expiresAt": 1300000}},
                             {"claudeAiOauth": {"expiresAt": 1400000}, "other": {}}, {"claudeAiOauth": {}}):
                 path.write_text(json.dumps(invalid), encoding="utf-8")
