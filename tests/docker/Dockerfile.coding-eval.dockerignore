@@ -7,4 +7,5 @@
 !tests/test_integration.py
 !tests/docker/coding_*.py
 !tests/docker/claude_client.py
+!tests/docker/claude_gateway.py
 !tests/docker/codex_*.py

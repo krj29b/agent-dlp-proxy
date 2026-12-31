@@ -336,25 +336,30 @@ class Gateway(DLP):
         return row
 
 
-async def _backend(cfg: RuntimeConfig, proxy: str) -> None:
+async def _backend(cfg: RuntimeConfig, proxy: str, *, anthropic: bool = False) -> None:
+    origin = "https://api.anthropic.com" if anthropic else ORIGIN
+    backend = "anthropic" if anthropic else "openai"
+    port = cfg.headroom[backend]
     # Account-authenticated Codex selects the ChatGPT URL independently of base URL
     # overrides. Route its HTTPS client through the private loopback CONNECT listener.
     env = child_environment(ROOT, cfg, RELAY, 45)
     env.update(HOME=str(Path.home()), OPENBLAS_NUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1",
-               HEADROOM_ALLOWED_BASE_URLS=ORIGIN, HEADROOM_HTTP_PROXY=proxy,
+               HEADROOM_ALLOWED_BASE_URLS=origin, HEADROOM_HTTP_PROXY=proxy,
                HEADROOM_CA_BUNDLE=str(cfg.ca_dir / "mitmproxy-ca-cert.pem"))
-    command = next(cmd for name, _, cmd in manager.service_commands(cfg) if name == "openai")
+    if anthropic:
+        env["HEADROOM_CCR_TOOL_INJECTION"] = "lazy"
+    command = next(cmd for name, _, cmd in manager.service_commands(cfg) if name == backend)
     entry = ("import os, sys\nfrom pathlib import Path\nfrom typing import Any\n" + getsource(restrict_network)
              + "\nsys.addaudithook(restrict_network)\nfrom headroom.cli.main import main\nmain()")
     child = await asyncio.create_subprocess_exec(
-        manager.executable(".venvs/headroom", "python"), "-c", entry, *command[1:-1], ORIGIN,
-        "--port", str(cfg.openai_port), env=env, stdin=asyncio.subprocess.DEVNULL,
+        manager.executable(".venvs/headroom", "python"), "-c", entry, *command[1:-1], origin,
+        "--port", str(port), env=env, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
     )
     for _ in range(400):
         require(child.returncode is None, "backend unavailable")
         try:
-            with socket.create_connection(("127.0.0.1", cfg.openai_port), timeout=.1):
+            with socket.create_connection(("127.0.0.1", port), timeout=.1):
                 return
         except OSError:
             await asyncio.sleep(.1)

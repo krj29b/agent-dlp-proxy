@@ -46,6 +46,45 @@ Only loopback is available. The print client uses a synthetic API key and the ex
 
 The [two-seed matrix](../qualification/evidence/2026-12-30/claude-p04.md) passed all eight sessions with Claude Code 2.1.358. A passing fixture run covers CLI transport and file restoration only. It cannot establish subscription compatibility, model quality or real usage.
 
+## Rehearse Claude authentication offline
+
+Use the same trusted bases and cgroup v2 engine as the Claude P04 matrix. Build separate tags to preserve the original batch images.
+
+```sh
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target claude-client -t agent-dlp-eval:claude-preflight-client .
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target service -t agent-dlp-eval:claude-preflight-service .
+python -m benchmarks.coding_eval claude-preflight
+python -m benchmarks.coding_eval claude-preflight --private-rehearsal
+```
+
+Both rehearsals use synthetic authentication and a local TLS origin. The default uses loopback. The private rehearsal places the client and gateway on an isolated internal network without an external route. The client verifies direct egress is unavailable and probes an unauthorized proxy destination before authentication. The client creates a synthetic subscription login in its empty temporary home. It checks `claude auth status` for `claude.ai` before sending a one-turn prompt with tools disabled through the DLP-only proxy. The loopback mock requires the synthetic bearer, rejects an API key or advertised tools, and returns a streamed answer. The report includes only the image IDs, fixture authentication method, usage and completion evidence.
+
+On 2026-12-30 Claude Code 2.1.358 passed with one Messages request, zero tools, 10 input and 5 output fixture tokens. The mock cannot validate a real account, plan eligibility, billing settings or live provider access. The private rehearsal also passed with the Sonnet 5.6 model identifier.
+
+### One approved Claude subscription smoke test
+
+Obtain fresh operator approval for one Sonnet 5.6 request. Confirm included plan capacity and disabled paid overages. Use the existing subscription sign-in from `claude auth login --claudeai`. The client receives only `~/.claude/.credentials.json` as a read-only mount linked into a fresh temporary home. Host settings and other profile files stay outside Docker. The harness requires a standalone `claudeAiOauth` entry with more than five minutes remaining. If the access credential is expired, renew it with the official CLI before starting the test. No setup token or API key is required.
+
+After the private rehearsal passes on the same images, run `python -m benchmarks.coding_eval claude-preflight --live --confirm-included-only`. The client verifies OAuth selection before the fixed prompt. The gateway allows one streamed Messages POST for `claude-sonnet-5-6` without tools. It blocks other destinations and additional model requests. The harness compares the client and gateway usage counters. The client and gateway have 90-second and 120-second container limits respectively. A failure ends this invocation. Obtain new approval before any retry. The full Claude coding pilot remains disabled.
+
+## Qualify Claude P04 with protected file tools
+
+The `claude-p04` command runs a single seed-17 task with Claude Code 2.1.358 and Sonnet 5.6. Use the same clean bases as the offline matrix. Build these separate image tags and rehearse each arm before a live attempt.
+
+```sh
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target claude-client -t agent-dlp-eval:claude-p04-client .
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target service -t agent-dlp-eval:claude-p04-service .
+docker build --network=none -f tests/docker/Dockerfile.coding-eval --target grader -t agent-dlp-eval:claude-p04-grader .
+python -m benchmarks.coding_eval claude-p04 --arm dlp-only --max-turns 9
+python -m benchmarks.coding_eval claude-p04 --arm combined --max-turns 6
+```
+
+The client has no native tools. A private MCP server in the gateway container exposes two file operations over an in-memory project. Only `prod.env` and `settings.py` are writable. The grader runs on a separate network-disabled copy. The gateway checks for the three synthetic values after masking and, in combined mode, again at the Headroom relay before forwarding. Headroom runs with `HEADROOM_CCR_TOOL_INJECTION=lazy` to keep the tool list limited to the two fixture functions. A third tool stops the attempt.
+
+The default uses a mock TLS origin and synthetic login. A live invocation requires the subscription smoke prerequisites, approval for the selected arm and request budget, and the same image IDs as the rehearsal. Add `--live --confirm-included-only` only after checking those conditions. Set `--max-turns` to the approved remaining Messages request count, from 1 through 9. Each invocation has a 16-operation limit and no automatic retry. Review `attempt.json` in the printed directory before continuing. A started-only checkpoint needs operator review. Stop on any failure, exposure or billing uncertainty.
+
+On 2026-12-31 both protected live arms passed one task each. Each used three model requests and four tool calls, restored all three values exactly and reconciled usage with zero raw matches at the protected outbound checks. The gateway image changed between arms to add the Headroom relay. These single runs cannot establish compression savings.
+
 ## Run the pinned Codex client on loopback
 
 This opt-in P04 test uses Linux x86-64 Docker with cgroup v2. It drives Codex CLI 0.179.0 through its app-server protocol with an ephemeral thread, two user turns and four constrained file tools. A scripted Responses provider supplies the tool calls and fixture usage. The provider receives requests at a test-only replica of the ChatGPT Codex Responses path. No login, account files, API keys or subscription access are needed.

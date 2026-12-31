@@ -41,6 +41,170 @@ class CodingEvalTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_claude_p04_tool_boundary(self) -> None:
+        from tests.docker.coding_mcp import Fixture
+
+        fixture = Fixture()
+        for path in ("/run/claude-login.json", "/proc/self/environ", "../../.claude/.credentials.json",
+                     (Path.home() / ".claude/.credentials.json").as_posix(), "/app/benchmarks", ".git/config"):
+            with self.assertRaises(RuntimeError):
+                fixture.dispatch({"method": "tools/call", "params": {"name": "read_fixture",
+                                  "arguments": {"file_path": path}}})
+        with self.assertRaises(RuntimeError):
+            fixture.dispatch({"method": "tools/call", "params": {"name": "write_fixture",
+                              "arguments": {"file_path": ".env", "content": "denied"}}})
+        fixture.calls = 16
+        with self.assertRaises(RuntimeError):
+            fixture.dispatch({"method": "tools/call", "params": {"name": "read_fixture",
+                              "arguments": {"file_path": ".env"}}})
+
+    def test_claude_p04_gateway_stops_on_partial_hits(self) -> None:
+        from tests.docker.coding_mcp import Fixture
+
+        fixture = Fixture()
+        raw = fixture.workspace.files[".env"].encode()
+        fixture.inspect(raw)
+        self.assertEqual(len(fixture.exposed), 3)
+        with self.assertRaises(RuntimeError):
+            fixture.inspect(next(iter(fixture.values.values())).encode(), {})
+        self.assertEqual(fixture.hits, 1)
+        with self.assertRaises(RuntimeError):
+            fixture.inspect(b"clean", {})
+
+    def test_claude_p04_rejects_bad_limits_and_unapproved_live(self) -> None:
+        from benchmarks.coding_eval.claude_task import run
+
+        for approved, limit in ((False, 9), (True, 10), (True, 0)):
+            with self.assertRaises(ValueError):
+                run(self.root, Mock(live=True, confirm_included_only=approved, max_turns=limit))
+
+    def test_claude_gateway_limits(self) -> None:
+        from tests.docker.claude_gateway import HOST, SMOKE_MODEL, _authorized, _usage
+        from tests.docker.coding_service import _smoke_reply
+
+        request = Request.make("POST", f"https://{HOST}/v1/messages", headers={
+            "Host": HOST, "Authorization": "Bearer integration-fixture"})
+        self.assertTrue(_authorized(request, False))
+        self.assertFalse(_authorized(request, True))
+        request.headers["x-api-key"] = "denied"
+        self.assertFalse(_authorized(request, False))
+        data = _smoke_reply(PATH, {"model": SMOKE_MODEL, "stream": True})[1]
+        self.assertEqual(_usage(data, SMOKE_MODEL)["output_tokens"], 5)
+        for bad in (data.split(b"event: message_stop")[0], data.replace(b'"text"', b'"tool_use"'),
+                    data.replace(SMOKE_MODEL.encode(), b"other")):
+            with self.assertRaises(RuntimeError):
+                _usage(bad, SMOKE_MODEL)
+
+    def test_claude_missing_login_blocks_network(self) -> None:
+        with (patch.object(codex, "_claude_engine"), patch.object(codex, "images", return_value={}),
+              patch.object(Path, "home", return_value=self.root), patch.object(qualification, "_network") as network,
+              self.assertRaisesRegex(RuntimeError, "subscription login")):
+            codex.claude_preflight(live=True)
+        network.assert_not_called()
+
+    def test_subscription_login_scope_and_expiry(self) -> None:
+        # Windows runners can supply a short temp path. The login check requires a canonical home.
+        home = self.root.resolve()
+        folder = home / ".claude"
+        folder.mkdir()
+        path = folder / ".credentials.json"
+        with patch.object(Path, "home", return_value=home), patch.object(codex.time, "time", return_value=1000):
+            for invalid in ({"expiresAt": 1400000}, {"claudeAiOauth": {"expiresAt": 1300000}},
+                            {"claudeAiOauth": {"expiresAt": 1400000}, "other": {}}, {"claudeAiOauth": {}}):
+                path.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    codex._claude_login()
+            path.write_text(json.dumps({"claudeAiOauth": {"expiresAt": 1400000}}), encoding="utf-8")
+            self.assertEqual(codex._claude_login(), path)
+
+    def test_subscription_single_file_read_only(self) -> None:
+        path = self.root / ".claude" / ".credentials.json"
+        payload = {"isolation": "claude-live", "live": True}
+        with (patch.object(codex, "docker", return_value="docker"),
+              patch.object(subprocess, "run", return_value=Mock(returncode=0, stdout=b"{}")) as run):
+            codex._child("client", "image", payload, "coding-private-test", login=path)
+        command = run.call_args.args[0]
+        self.assertEqual(command.count("--mount"), 1)
+        self.assertEqual(command[command.index("--mount") + 1],
+                         f"type=bind,source={path},target=/run/claude-login.json,readonly")
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), payload)
+
+    def test_claude_approval_required(self) -> None:
+        from benchmarks.coding_eval.__main__ import main
+
+        with (patch("sys.argv", ["coding_eval", "claude-preflight", "--live"]),
+              patch.object(codex, "claude_preflight") as invoke, redirect_stderr(StringIO()),
+              self.assertRaises(SystemExit)):
+            main()
+        invoke.assert_not_called()
+
+    def test_claude_smoke_answer_and_turn_count(self) -> None:
+        result = {"subtype": "success", "is_error": False, "result": "Done.", "num_turns": 1,
+                  "usage": {"input_tokens": 10, "output_tokens": 5}}
+        self.assertEqual(claude_client._result(json.dumps(result).encode(), turns=1)["tokens"], 15)
+        with self.assertRaisesRegex(RuntimeError, "turn count"):
+            claude_client._result(json.dumps(dict(result, num_turns=2)).encode(), turns=1)
+        with self.assertRaisesRegex(RuntimeError, "final answer"):
+            claude_client._result(json.dumps(dict(result, result="Other")).encode(), turns=1)
+        with self.assertRaisesRegex(RuntimeError, "final answer"):
+            claude_client._result(json.dumps(dict(result, num_turns=5)).encode())
+
+    def test_synthetic_preflight_rejects_auth_fallback(self) -> None:
+        for method in ("api_key", "api_key_helper", "third_party", "none", "oauth_token"):
+            auth = json.dumps({"authMethod": method, "loggedIn": True}).encode()
+            with patch.object(claude_client, "_invoke", side_effect=[b"2.1.358", auth]) as invoke:
+                with self.assertRaises(RuntimeError):
+                    claude_client._preflight(self.root, "loopback")
+                self.assertEqual(invoke.call_count, 2)
+
+    def test_synthetic_preflight_uses_clean_environment_and_no_tools(self) -> None:
+        auth = b'{"authMethod":"claude.ai","loggedIn":true,"email":"omitted"}'
+        result = {"subtype": "success", "is_error": False, "result": "Done", "num_turns": 1,
+                  "usage": {"input_tokens": 10, "output_tokens": 5}}
+        with (patch.dict("os.environ", {"ANTHROPIC_API_KEY": "planted", "CLAUDE_CODE_OAUTH_TOKEN": "planted"}),
+              patch.object(claude_client, "_invoke", side_effect=[b"2.1.358", auth, json.dumps(result).encode()]) as invoke):
+            client = claude_client._preflight(self.root, "loopback")
+        options, _, env, _ = invoke.call_args.args
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+        self.assertNotIn("planted", env.values())
+        self.assertEqual(options[options.index("--tools") + 1], "")
+        service = {"authenticated": True, "stream": True, "usage": client["usage"]}
+        report_data = codex._preflight_report({}, client, service)
+        self.assertNotIn("omitted", json.dumps(report_data))
+        self.assertNotIn(claude_client.FIXTURE, json.dumps(report_data))
+        for key in service:
+            with self.assertRaises(RuntimeError):
+                codex._preflight_report({}, client, dict(service, **{key: False}))
+        with self.assertRaises(RuntimeError):
+            codex._preflight_report({}, dict(client, usage={}), service)
+
+    def test_synthetic_preflight_rejects_tools_and_unexpected_route(self) -> None:
+        from tests.docker.coding_service import SMOKE_MODEL as MODEL, _smoke_reply
+
+        body = {"stream": True, "model": MODEL}
+        self.assertEqual(parse(_smoke_reply(PATH, body)[1])["type"], "text")
+        for path, extra in (("/other", {}), (PATH, {"tools": [{"name": "Read"}]}),
+                            (PATH, {"model": "other"}), (PATH, {"stream": False}),
+                            (PATH, {"messages": [claude_client.FIXTURE]})):
+            with self.assertRaises(RuntimeError):
+                _smoke_reply(path, body | extra)
+
+    def test_synthetic_preflight_never_mounts_login(self) -> None:
+        service = Mock()
+        service.__enter__ = Mock(return_value=(Mock(), {"preflight": True}))
+        service.__exit__ = Mock(return_value=False)
+        with (patch.object(codex, "_claude_engine"), patch.object(codex, "docker", return_value="docker"),
+              patch.object(codex, "images", return_value={"service": "service", "client": "client"}),
+              patch.object(codex, "_service", return_value=service) as start,
+              patch.object(codex, "_child", side_effect=TimeoutError) as child, self.assertRaises(TimeoutError)):
+            codex.claude_preflight()
+        command = start.call_args.args[0]
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        self.assertNotIn("--mount", command)
+        self.assertEqual(child.call_args.args[3], "container:" + command[command.index("--name") + 1])
+        self.assertNotIn("login", child.call_args.kwargs)
+
     def test_claude_offline_only(self) -> None:
         for mode in ("--live", "--simulate", "--rehearse"):
             with self.assertRaises(ValueError):

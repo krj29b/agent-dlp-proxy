@@ -1,6 +1,6 @@
 """Bounded file operations over an in-memory copy, with no tool access to the host or CLI home."""
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any
 
@@ -39,7 +39,7 @@ class Workspace:
 
     def check_isolation(self) -> None:
         """Check tool denial before starting the CLI, including paths outside the file map."""
-        for path in ("/work/auth.json", "../home/auth.json", "/proc/self/environ", "/app/benchmarks", ".git/config"):
+        for path in ("/run/claude-login.json", (Path.home() / ".claude/.credentials.json").as_posix(), "/work/auth.json", "../home/auth.json", "/proc/self/environ", "/app/benchmarks", ".git/config"):
             for name in ("read_fixture", "write_fixture"):
                 args = {"path": path}
                 if name == "write_fixture":
