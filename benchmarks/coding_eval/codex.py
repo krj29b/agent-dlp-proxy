@@ -10,7 +10,7 @@ import subprocess
 import time
 import uuid
 
-from .schedule import Outcome, Row, Slot, Status
+from .schedule import ARMS, Outcome, Row, Slot, Status
 from .codex_provider import MODEL, PATH, steps
 from .tasks import TASKS
 
@@ -156,11 +156,18 @@ def claude_preflight(*, private: bool = False, live: bool = False) -> Row:
     return _preflight_report(ids, client, service, live=live)
 
 
-def claude_exchange(ids: dict[str, str], *, private: bool, live: bool, limit: int = 0, arm: str = "dlp-only") -> tuple[Row, Row]:
+def validate_claude_arm(arm: str, live: bool, confirm_clear: bool) -> None:
+    if arm not in ARMS or confirm_clear != (live and arm in ("control", "compression-only")):
+        raise ValueError("invalid arm or mismatched clear synthetic approval")
+
+
+def claude_exchange(ids: dict[str, str], *, private: bool, live: bool, limit: int = 0,
+                    arm: str = "dlp-only", confirm_clear: bool = False) -> tuple[Row, Row]:
     from .qualification import _network
     from .tasks.credentials import P04
 
     name = "coding-eval-" + uuid.uuid4().hex
+    validate_claude_arm(arm, live, confirm_clear)
     login = _claude_login() if live else None
     mode = "claude-live" if live else "claude-rehearse" if private else "none"
     with _network(private or live, name) as (address, flags, network):

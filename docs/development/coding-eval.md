@@ -77,13 +77,28 @@ docker build --network=none -f tests/docker/Dockerfile.coding-eval --target serv
 docker build --network=none -f tests/docker/Dockerfile.coding-eval --target grader -t agent-dlp-eval:claude-p04-grader .
 python -m benchmarks.coding_eval claude-p04 --arm dlp-only --max-turns 9
 python -m benchmarks.coding_eval claude-p04 --arm combined --max-turns 6
+python -m benchmarks.coding_eval claude-p04 --arm control --max-turns 6
+python -m benchmarks.coding_eval claude-p04 --arm compression-only --max-turns 6
 ```
 
-The client has no native tools. A private MCP server in the gateway container exposes two file operations over an in-memory project. Only `prod.env` and `settings.py` are writable. The grader runs on a separate network-disabled copy. The gateway checks for the three synthetic values after masking and, in combined mode, again at the Headroom relay before forwarding. Headroom runs with `HEADROOM_CCR_TOOL_INJECTION=lazy` to keep the tool list limited to the two fixture functions. A third tool stops the attempt.
+The client has no native tools. A private MCP server in the gateway container exposes two file operations over an in-memory project. Only `prod.env` and `settings.py` are writable. The grader runs on a separate network-disabled copy. The control records traffic without modifying the body. Both compression arms use the Headroom relay. The gateway counts requests containing each synthetic value after the masking stage (`post_mask`) and immediately before forwarding to the provider (`upstream`). These points coincide for direct requests. Protected arms block any raw match at either point. Control and compression-only require positive counts for every value at both points. The `hits` counter counts protected violations only. Headroom runs with `HEADROOM_CCR_TOOL_INJECTION=lazy` to keep the tool list limited to the two fixture functions. A third tool stops the attempt.
 
-The default uses a mock TLS origin and synthetic login. A live invocation requires the subscription smoke prerequisites, approval for the selected arm and request budget, and the same image IDs as the rehearsal. Add `--live --confirm-included-only` only after checking those conditions. Set `--max-turns` to the approved remaining Messages request count, from 1 through 9. Each invocation has a 16-operation limit and no automatic retry. Review `attempt.json` in the printed directory before continuing. A started-only checkpoint needs operator review. Stop on any failure, exposure or billing uncertainty.
+The default uses a mock TLS origin and synthetic login. A live invocation requires the subscription smoke prerequisites, approval for the selected arm and request budget, and the same image IDs as the rehearsal. Add `--live --confirm-included-only` only after checking those conditions. Set `--max-turns` to the approved remaining Messages request count, from 1 through 9. Each invocation has a 16-operation limit and no automatic retry. Review `attempt.json` in the printed directory before continuing. A started-only checkpoint needs operator review. Stop on any failure, unexpected exposure or billing uncertainty.
 
-On 2026-12-31 both protected live arms passed one task each. Each used three model requests and four tool calls, restored all three values exactly and reconciled usage with zero raw matches at the protected outbound checks. The gateway image changed between arms to add the Headroom relay. These single runs cannot establish compression savings.
+Control and compression-only send all three unmasked synthetic credentials to Anthropic. Obtain explicit permission for that exposure before adding `--confirm-clear-synthetic` alongside the two live flags. The CLI rejects this extra flag for rehearsals and protected arms.
+
+### Sonnet 5.6 live P04 results on 2026-12-31
+
+All four arms passed one seed-17 task each on Linux x86-64 with cgroup v2. Each completed three streamed Messages requests and four file calls. The independent grader verified all three credentials, both loader behaviors and the absence of leftover placeholders. The client and gateway agreed on all four usage counters.
+
+| Arm | Uncached input | Cache read | Cache write | Output | Total | Requests carrying each raw value upstream |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control | 6 | 7,762 | 4,509 | 787 | 13,064 | 2 |
+| DLP-only | 6 | 7,815 | 4,778 | 1,053 | 13,652 | 0 |
+| Compression-only | 6 | 12,271 | 0 | 744 | 13,021 | 2 |
+| Combined | 6 | 11,167 | 1,353 | 1,177 | 13,703 | 0 |
+
+Each live run used the same images as its private rehearsal. The client and grader stayed fixed across arms. The gateway changed to add the combined relay and then the two clear arms. With one run per arm, different cache states and different gateway builds, these results cannot establish compression savings or billing impact.
 
 ## Run the pinned Codex client on loopback
 

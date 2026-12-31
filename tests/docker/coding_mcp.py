@@ -25,7 +25,8 @@ def _schema(name: str) -> Row:
 
 
 class Fixture:
-    def __init__(self) -> None:
+    def __init__(self, arm: str = "dlp-only") -> None:
+        self.arm = arm
         self.values = P04.values(17, 1)
         self.workspace = Workspace(P04.seed(self.values), ["prod.env", "settings.py"])
         self.workspace.check_isolation()
@@ -34,6 +35,8 @@ class Fixture:
         self.failed = False
         self.exposed: set[str] = set()
         self.masked: set[str] = set()
+        self.post_mask = dict.fromkeys(self.values, 0)
+        self.upstream = dict.fromkeys(self.values, 0)
         self.hits = 0
         self.completed = 0
         self.stage = "initial"
@@ -45,11 +48,22 @@ class Fixture:
             data = data.replace(f'"name": "{action}"'.encode(), f'"name": "{PREFIX}{name}"'.encode())
         return kind, data
 
-    def inspect(self, data: bytes, mapping: dict[str, str] | None = None) -> None:
+    def inspect(self, data: bytes, mapping: dict[str, str] | None = None, *, relay: bool = False) -> None:
         hits = {key for key, count in observe(data, self.values).items() if count}
         if mapping is None:
             self.exposed.update(hits)
             return
+        for key in hits:
+            if not relay:
+                self.post_mask[key] += 1
+            if relay or self.arm in ("control", "dlp-only"):
+                self.upstream[key] += 1
+        if self.arm in ("control", "compression-only"):
+            require(not mapping, "unexpected masking")
+            return
+        self._protected(data, mapping, hits)
+
+    def _protected(self, data: bytes, mapping: dict[str, str], hits: set[str]) -> None:
         self.hits += len(hits)
         require(not self.hits, "protected exposure")
         for key, value in self.values.items():

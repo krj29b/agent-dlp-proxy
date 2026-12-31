@@ -1,4 +1,4 @@
-"""Single-request Claude Code smoke gateway with a local TLS rehearsal origin."""
+"""Claude Code smoke and P04 gateway with a local TLS rehearsal origin."""
 
 import asyncio
 from contextlib import nullcontext
@@ -15,7 +15,7 @@ from mitmproxy.tools.dump import DumpMaster
 from agent_dlp.dlp.usage import UsageTracker
 from agent_dlp.proxy.addon import DLP
 from agent_dlp.proxy.session import create_session, verify_proxy_authorization
-from benchmarks.coding_eval.schedule import Row
+from benchmarks.coding_eval.schedule import ARMS, Row
 from benchmarks.coding_eval.scripted import PATH
 from tests.docker.codex_gateway import RELAY, ROOT, _backend, _block, _config, emit
 from tests.docker.coding_mcp import PORT, TOOLS, Fixture
@@ -69,6 +69,7 @@ class ClaudeGateway(DLP):
         super().__init__()
         self.mock = mock
         self.fixture = fixture
+        self.control = fixture is not None and fixture.arm == "control"
         self.limit = limit or 1
         self.failed = False
         self.stage = "initial"
@@ -126,7 +127,8 @@ class ClaudeGateway(DLP):
         self.stage = "fixture"
         if self.fixture:
             require(not self.fixture.failed, "failed tool")
-            self.fixture.inspect(raw, self.mappings.get(flow.id, {}) if after else None)
+            self.fixture.inspect(raw, self.mappings.get(flow.id, {}) if after else None,
+                                 relay=flow.client_conn.sockname[1] == RELAY)
 
     def _relay(self, flow: http.HTTPFlow) -> None:
         self.stage = "relay"
@@ -156,7 +158,8 @@ class ClaudeGateway(DLP):
             require(_authorized(request, self.mock is None), "authentication")
             self._inspect(flow, after=False)
             self.stage = "dlp"
-            await super().request(flow)
+            if not self.control:
+                await super().request(flow)
             require(flow.response is None and self._destination(request), "proxy rejection")
             self._inspect(flow, after=True)
             self.stage = "admitted"
@@ -188,7 +191,8 @@ class ClaudeGateway(DLP):
     async def _validate_reply(self, flow: http.HTTPFlow) -> None:
         try:
             self.status = flow.response.status_code if flow.response else 0
-            await super().response(flow)
+            if not self.control:
+                await super().response(flow)
             if not flow.response or flow.response.status_code != 200:
                 raise ValueError("provider failure")
             counts = _usage(flow.response.get_content() or b"", SMOKE_MODEL, coding=self.fixture is not None)
@@ -210,14 +214,14 @@ class ClaudeGateway(DLP):
         if self.fixture:
             f = self.fixture
             result.update(stage=self.stage, mcp=f.stage, files=f.workspace.files, tools=f.calls, exposed=len(f.exposed), masked=len(f.masked),
-                          hits=f.hits, completed=f.completed, tool_error=f.failed)
+                          arm=f.arm, post_mask=f.post_mask, upstream=f.upstream, hits=f.hits, completed=f.completed, tool_error=f.failed)
         return result
 
 
 def _options() -> tuple[str, str, int, str]:
     mode, address, count, arm = sys.argv[1:]
     limit = int(count)
-    require(arm == "dlp-only" or (arm == "combined" and limit > 0), "invalid arm")
+    require(arm == "dlp-only" or (arm in ARMS and limit > 0), "invalid arm")
     require(0 <= limit <= 9, "request limit")
     require(mode in ("none", "claude-rehearse", "claude-live"), "invalid mode")
     isolated(1000, network="none" if mode == "none" else "gateway")
@@ -226,7 +230,7 @@ def _options() -> tuple[str, str, int, str]:
 
 async def serve() -> None:
     mode, address, limit, arm = _options()
-    fixture = Fixture() if limit else None
+    fixture = Fixture(arm) if limit else None
     cfg = _config(arm)
     modes = [f"regular@{address}:8080"]
     if cfg.mode.uses_headroom:
