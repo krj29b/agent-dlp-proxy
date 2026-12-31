@@ -10,7 +10,7 @@ import time
 
 from agent_dlp.config import Mode, RoutePolicy
 from benchmarks.coding_eval.claude_provider import ClaudeScript
-from benchmarks.coding_eval.scripted import PATH as MESSAGES
+from benchmarks.coding_eval.scripted import ACTIONS, PATH as MESSAGES, _frames
 from benchmarks.coding_eval.codex_provider import PATH, Script
 from benchmarks.coding_eval.recorder import recorded
 from benchmarks.coding_eval.schedule import Row
@@ -110,6 +110,20 @@ def serve(arm: str, seed: int, repeat: int, routes: Path | None, task: str) -> R
         require(sys.stdin.readline() == "done\n", "incomplete run")
         time.sleep(0.5)
         return _summary(stack, arm, values, script)
+
+
+SMOKE_MODEL = "claude-sonnet-5-6"
+
+
+def _smoke_reply(path: str, body: Row) -> tuple[str, bytes]:
+    require(path == MESSAGES and body.get("stream") is True, "unexpected route")
+    require(body.get("model") == SMOKE_MODEL and not body.get("tools"), "unexpected model or tools")
+    require("integration-fixture" not in json.dumps(body), "unexpected fixture in body")
+    frames = _frames(len(ACTIONS), {})
+    frames[0]["message"]["model"] = SMOKE_MODEL
+    return "text/event-stream", b"".join(
+        f"event: {row['type']}\ndata: {json.dumps(row)}\n\n".encode() for row in frames
+    )
 
 
 def main() -> None:

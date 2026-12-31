@@ -279,6 +279,7 @@ class MockProvider(ThreadingHTTPServer):
         self.release_stream = Event()
         self.release_stalled_request = Event()
         self.stream_finished = Event()
+        self.require_fixture_bearer = False
         self.auth_at_origin: list[tuple[str, bool]] = []
 
     def handle_error(self, request: Any, client_address: Any) -> None:
@@ -346,6 +347,8 @@ class ProviderHandler(BaseHTTPRequestHandler):
         pass
 
     def _fixture_auth(self, path: str) -> bool:
+        if self._provider.require_fixture_bearer and "x-api-key" in self.headers:
+            return False
         if path == "/v1/messages" and self.headers.get("x-api-key"):
             return self.headers.get("x-api-key") == "integration-fixture"
         return self.headers.get("Authorization") == "Bearer integration-fixture"

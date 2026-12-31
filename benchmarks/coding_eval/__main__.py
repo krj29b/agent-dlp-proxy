@@ -28,6 +28,17 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
+    p04 = actions.add_parser("claude-p04", allow_abbrev=False, help="one protected P04 subscription task or private rehearsal")
+    p04.add_argument("--arm", choices=("dlp-only", "combined"), default="dlp-only")
+    p04.add_argument("--live", action="store_true")
+    p04.add_argument("--confirm-included-only", action="store_true")
+    p04.add_argument("--max-turns", type=int, required=True, choices=range(1, 10))
+    smoke = actions.add_parser("claude-preflight", allow_abbrev=False, help="one no-tools Sonnet 5.6 request")
+    smoke_mode = smoke.add_mutually_exclusive_group()
+    smoke_mode.add_argument("--private-rehearsal", action="store_true")
+    smoke_mode.add_argument("--live", action="store_true")
+    smoke.add_argument("--confirm-included-only", action="store_true",
+                       help="approve one subscription request with capacity remaining and overages disabled")
     check = actions.add_parser("check")
     check.add_argument("--task", choices=TASKS)
     check.add_argument("--seed", type=int, default=1)
@@ -243,6 +254,15 @@ def main() -> int:
     if args.action == "check":
         return _check(args)
     try:
+        if args.action == "claude-p04":
+            from .claude_task import run
+
+            return run(ROOT, args)
+        if args.action == "claude-preflight":
+            if args.live != args.confirm_included_only:
+                raise ValueError("live requires fresh included-only approval")
+            print(json.dumps(codex.claude_preflight(private=args.private_rehearsal, live=args.live), indent=2))
+            return 0
         if args.action == "report":
             print(json.dumps(report(*load(args.folder)), indent=2))
             return 0

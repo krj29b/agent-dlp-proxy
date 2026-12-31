@@ -39,7 +39,8 @@ class ClaudeScript:
     task = P04
     requests = len(scripted.ACTIONS) + 1
 
-    def __init__(self) -> None:
+    def __init__(self, *, root: str = "/work/repo/") -> None:
+        self.root = root
         self.turn = 0
         self.tools = 0
         self.usage = dict.fromkeys(("input_tokens", "output_tokens", "cache_read_input_tokens",
@@ -62,7 +63,7 @@ class ClaudeScript:
             raise ValueError("failed or mismatched tool")
         if self.turn == 2:
             results[0] = dict(results[0], content=_settings(results[0]["content"]))
-        response = scripted.reply(path, {"messages": [{"content": results}]}, root="/work/repo/")
+        response = scripted.reply(path, {"messages": [{"content": results}]}, root=self.root)
         self._record(response[1])
         self.tools = len(results)
         return response

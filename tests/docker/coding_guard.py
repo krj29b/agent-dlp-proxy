@@ -32,10 +32,14 @@ def isolated(uid: int = 65534, *, network: str = "none") -> None:
 
 def _check_network(uid: int, network: str, mounts: dict[str, list[str]]) -> None:
     if network == "gateway":
-        require(uid == 1000 and not Path("/work/auth.json").exists(), "unexpected credential")
+        require(uid == 1000 and not Path("/work/auth.json").exists() and "/run/claude-login.json" not in mounts, "unexpected credential")
         return
-    require(uid == 65534 and network == "client", "unexpected networking")
-    require("ro" in mounts["/work/auth.json"][3].split(","), "login must be read only")
+    require(uid == 65534 and network in {"client", "claude-rehearse", "claude-live"}, "unexpected networking")
+    if network == "claude-rehearse":
+        require(not Path("/run/claude-login.json").exists(), "unexpected credential")
+    else:
+        target = "/work/auth.json" if network == "client" else "/run/claude-login.json"
+        require("ro" in mounts[target][3].split(","), "login must be read only")
     routes = Path("/proc/net/route").read_text().splitlines()[1:]
     require(all(row.split()[1] != "00000000" for row in routes), "default route")
     with socket.socket() as test:
