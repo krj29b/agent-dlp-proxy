@@ -83,7 +83,7 @@ def _scripted(slot: Slot, seed: int) -> Outcome:
 
 def _tasks(args: argparse.Namespace) -> tuple[str, ...]:
     tasks = tuple(TASKS) if args.task == "all" or (args.simulate and not args.task) else (args.task or P04.task_id,)
-    if args.offline and args.client != "codex" and tasks != (P04.task_id,):
+    if args.offline and args.client == "scripted" and tasks != (P04.task_id,):
         raise ValueError("only P04 has a scripted provider")
     return tasks
 

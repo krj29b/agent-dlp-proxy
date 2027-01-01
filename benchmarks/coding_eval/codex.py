@@ -81,6 +81,7 @@ def _claude_engine() -> None:
 
 
 def claude_profile() -> Row:
+    from .claude_provider import actions
     from .scripted import MODEL as fixture_model, PATH as fixture_path
 
     _claude_engine()
@@ -91,7 +92,7 @@ def claude_profile() -> Row:
         "model": fixture_model,
         "route": fixture_path,
         "authentication": "synthetic-api-key",
-        "turn_limit": 5,
+        "turn_limit": {key: len(actions(task)) + 1 for key, task in TASKS.items()},
         "container_seconds": {"service": 180, "client": 90, "grader": 25},
     }
 
@@ -258,7 +259,9 @@ def _run(slot: Slot, seed: int, ids: dict[str, str], *, claude: bool = False) ->
         cmd.append("claude")
     with _service(cmd) as (proc, config):
         task = TASKS[slot.task]
-        config.update(files=task.seed(task.values(seed, slot.repeat)), prompt=task.prompt, steps=steps(task),
+        from .claude_provider import actions
+
+        config.update(files=task.seed(task.values(seed, slot.repeat)), prompt=task.prompt, steps=actions(task) if claude else steps(task),
                       label=slot.task[:3].upper(), allowed=task.allowed)
         try:
             client = _child("client", ids["client"], config, "container:" + name)

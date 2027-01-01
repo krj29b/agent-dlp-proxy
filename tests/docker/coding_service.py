@@ -59,7 +59,7 @@ def _authenticated(stack: RunningStack, count: int) -> bool:
 
 def _evidence(script: Script | ClaudeScript, checks: dict[str, bool]) -> Row:
     if isinstance(script, ClaudeScript):
-        checks["tool_followups"] = script.tools == 4 and script.turn == script.requests
+        checks["tool_followups"] = script.tools == len(script.actions) and script.turn == script.requests
         return {"fixture_usage": script.usage, "tool_calls": script.tools}
     checks["bearer_relayed"] = checks.pop("auth_relayed")
     return {}
@@ -92,7 +92,7 @@ def _summary(stack: RunningStack, arm: str, values: dict[str, str], script: Scri
 
 def serve(arm: str, seed: int, repeat: int, routes: Path | None, task: str) -> Row:
     mode = Mode.DLP_ONLY if arm == "control" else Mode(arm)
-    script = Script(TASKS[task]) if routes else ClaudeScript()
+    script = Script(TASKS[task]) if routes else ClaudeScript(TASKS[task])
     values = script.task.values(seed, repeat)
     with running_stack(
         mode=mode,

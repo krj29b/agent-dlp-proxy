@@ -5,6 +5,7 @@ approach is abandoned, with enough detail that the next agent won't try it again
 
 | Date | Approach Tried | Why It Failed | Files Touched |
 |------|----------------|---------------|---------------|
+| 2026-12-31 | Parse the entire Claude Read result after stripping line prefixes | P06 timed out in the compression-only and combined arms. Unnumbered notices can follow numbered file lines. Extract only the numbered lines for native reads and keep plain MCP results intact. | `benchmarks/coding_eval/claude_provider.py` |
 | 2026-12-31 | Use eager Headroom tool injection with a two-tool Claude fixture | The relay observed three tools and rejected the request. Lazy injection kept the two expected tools in P04. Keep the final allowlist check. | `tests/docker/codex_gateway.py`, `tests/docker/claude_gateway.py` |
 | 2026-12-31 | Rename a tool argument by replacing bytes across serialized SSE events | The name crossed two input JSON deltas. The file tool now accepts the original field and maps it after parsing. | `tests/docker/coding_mcp.py` |
 | 2026-12-29 | Route account-authenticated Codex through a Headroom base URL override alone | An account header made Headroom select the ChatGPT endpoint directly. The loopback restriction blocked the connection and the relay saw zero requests. The [authenticated CONNECT relay](coding-eval.md#headroom-relay-diagnostics) passed the same offline fixture with direct egress still blocked. | `tests/docker/codex_gateway.py` |
