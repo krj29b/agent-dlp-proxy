@@ -371,6 +371,31 @@ class CodingEvalTests(unittest.TestCase):
                 self.assertEqual(script.tools + 1, script.requests)
                 self.assertEqual(sum(script.usage.values()), 15 * script.requests)
 
+    def test_claude_numbered_service_account_stream(self) -> None:
+        script = ClaudeScript(P05, root="")
+        scanner = Scanner(Policy())
+        values = P05.values(17, 1)
+        files = P05.seed(values)
+        results = []
+        for action, path in script.actions:
+            body = {"stream": True, "messages": [{"role": "user", "content": results}]}
+            sent, mapping = scanner.sanitize(body)
+            self.assertFalse(any(observe(json.dumps(sent).encode(), values).values()))
+            if results:
+                self.assertTrue(set(values.values()) <= set(mapping.values()))
+            data = script.reply(PATH, sent)[1]
+            stream = SSE(dict(mapping), protocol=StreamProtocol.ANTHROPIC, require_terminal=True)
+            block = parse(stream(data) + stream(b""))
+            self.assertTrue(stream.terminal)
+            self.assertEqual((block["name"], block["input"]["file_path"]), (action, path))
+            if action == "Read":
+                content = "\n".join(f"{i}\u2192{line}" for i, line in enumerate(files[path].splitlines(), 1))
+            else:
+                files[path] = block["input"]["content"]
+                content = "Saved"
+            results.append({"type": "tool_result", "tool_use_id": block["id"], "content": content})
+        self.assertTrue(files == P05.seed(values) | P05.solve(values))
+
     def test_claude_incident_limits(self) -> None:
         files = P08.seed(P08.values(17, 1))
         write(self.root, files)

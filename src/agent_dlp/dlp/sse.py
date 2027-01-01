@@ -20,6 +20,7 @@ from agent_dlp.dlp.embedded import (
     MAX_EMBEDDED_JSON_STRUCT_DEPTH,
     EmbeddedJsonBudget,
     looks_like_json_container,
+    numbered_key_field,
     restore_embedded_json,
     restore_fenced_json,
 )
@@ -579,7 +580,8 @@ def restore(
     """Replace placeholder tokens in ``text`` using ``mapping``, respecting active budgets."""
     if _MASK_PREFIX not in text:
         return text
-    if not json_escaped and count is None and _ACTIVE.get() is None:
+    numbered = '"private_key"' in text and ("\t" in text or "\u2192" in text)
+    if not numbered and not json_escaped and count is None and _ACTIVE.get() is None:
         return TOKEN.sub(lambda match: mapping.get(match[0], match[0]), text)
 
     def replace(match: re.Match[str]) -> str:
@@ -588,13 +590,17 @@ def restore(
             if count is not None and match[0] in count.expected_missing:
                 count.missing += 1
             return match[0]
+        escape = json_escaped or (
+            original.startswith(("-----BEGIN PRIVATE KEY-----\n", "-----BEGIN PRIVATE KEY-----\r\n"))
+            and numbered_key_field(text, match.start(), match.end())
+        )
         if budget := _ACTIVE.get():
-            budget.charge(original, json_escaped)
+            budget.charge(original, escape)
         if count is not None:
             count.total += 1
             if count.on_restore is not None:
                 count.on_restore(original)
-        return dump(original)[1:-1].decode() if json_escaped else original
+        return dump(original)[1:-1].decode() if escape else original
 
     return TOKEN.sub(replace, text)
 

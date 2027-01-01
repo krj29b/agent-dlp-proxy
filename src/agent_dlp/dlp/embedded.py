@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any, Literal
 
-from agent_dlp.dlp.secrets import child_secret_key, is_secret_value, may_hold_secret
+from agent_dlp.dlp.secrets import MAX_PEM_LEN, child_secret_key, is_secret_value, may_hold_secret
 from agent_dlp.dlp.types import Span
 
 
@@ -76,6 +76,32 @@ class _WalkOptions:
     depth: int
     transform_value: EmbeddedValueCallback | None
     check_preserved: EmbeddedPreservedCallback | None
+
+
+# Claude Read prefixes each file line, so the surrounding text is no longer JSON.
+_NUMBERED_KEY = re.compile(r'^[ \t]{0,16}[0-9]{1,6}[ ]{0,8}[\t\u2192][ \t]{0,64}"private_key"[ \t]{0,8}:[ \t]{0,8}"\Z', re.M)
+_KEY_END = re.compile(r'"[ \t]{0,8},?[ \t]{0,8}\r?$', re.M)
+_ESCAPED_PEM = re.compile(
+    "-----BEGIN "
+    r"PRIVATE KEY-----(?:\\r)?\\n(?:[a-zA-Z0-9+/=]+(?:\\r)?\\n)+"
+    "-----END "
+    r"PRIVATE KEY-----(?:(?:\\r)?\\n)?"
+)
+
+
+def numbered_key_field(text: str, start: int, end: int) -> bool:
+    """Check only the bounded field delimiters around a value or its placeholder."""
+    prefix = _NUMBERED_KEY.search(text, max(0, start - 144), start)
+    return prefix is not None and _KEY_END.match(text, end) is not None
+
+
+def logical_secret(text: str, span: Span) -> str:
+    """Decode one JSON layer for a complete PEM, preserving literal escapes elsewhere."""
+    value = text[span.start:span.end]
+    if (len(value) <= MAX_PEM_LEN and _ESCAPED_PEM.fullmatch(value)
+            and numbered_key_field(text, span.start, span.end)):
+        return value.replace(r"\r", "\r").replace(r"\n", "\n")
+    return value
 
 
 def looks_like_json_container(text: str) -> bool:

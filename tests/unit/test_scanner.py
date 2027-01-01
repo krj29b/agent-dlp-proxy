@@ -1340,6 +1340,32 @@ class CredentialCoverageTests(unittest.TestCase):
             with self.subTest(unit=unit):
                 self.assertLess(time.process_time() - started, 5)
 
+    @staticmethod
+    def _synthetic_pem(character: str, newline: str) -> str:
+        # Construct the delimiters at runtime so source scans see no PEM block.
+        label = "PRIVATE KEY"
+        return newline.join((f"-----BEGIN {label}-----", character * 64, f"-----END {label}-----", ""))
+
+    def test_numbered_json_private_key_round_trip(self) -> None:
+        for separator in ("\t", "\u2192"):
+            for newline in ("\n", "\r\n"):
+                key = self._synthetic_pem("A", newline)
+                line = '  "private_key": ' + json.dumps(key) + ","
+                text = f"1{separator}{{\n   2{separator}{line}\n3{separator}\"active\":true\n4{separator}}}\nnotice"
+                mapping = self._masked({"content": text}, "A" * 64)
+                self.assertTrue(list(mapping.values()) == [key])
+
+    def test_numbered_json_private_key_non_matches(self) -> None:
+        value = self._synthetic_pem("B", r"\n")
+        for prefix in ("", "step2\u2192", "1234567\t", "1\t" + " " * 100000):
+            text = prefix + '"private_key": "' + value + '"'
+            mapping = self._masked({"content": text}, "B" * 64)
+            self.assertTrue(all("\n" not in item for item in mapping.values()))
+        malformed = value.replace("B" * 64, "B" * 63 + "!")
+        self._masked({"content": '1\t"private_key": "' + malformed + '"'}, "B" * 63)
+        clean = '1\t  "private_key": null,\n2\t  "description": "example"'
+        self.assertFalse(self._masked({"content": clean}))
+
     def test_numbered_read_assignment_boundaries(self) -> None:
         for name in ("DB_PASSWORD", "SMTP_PASSWORD", "access_token"):
             for prefix in ("1\u2192", "  123456\u2192", "header\r\n  42 \u2192"):
