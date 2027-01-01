@@ -13,6 +13,7 @@ from typing import Any, Literal
 from agent_dlp.dlp.embedded import (
     EmbeddedJsonBudget,
     find_json_fences,
+    logical_secret,
     looks_like_json_container,
     transform_embedded_json,
     transform_fenced_json,
@@ -771,7 +772,8 @@ class _RequestMasker:
 
     def mask_span(self, text: str, span: Span) -> str:
         """Mask one detected span and record how it was found."""
-        placeholder = self.mask(span.kind, text[span.start:span.end])
+        value = logical_secret(text, span) if span.kind == "SECRET" else text[span.start:span.end]
+        placeholder = self.mask(span.kind, value)
         if span.normalized:
             self.normalized.add(placeholder)
         if span.encoded:
